@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use portal_types::quota::QuotaKind;
 use portal_types::HostGroup;
 use serde_json::json;
 
@@ -13,6 +14,7 @@ use crate::ports::UserRow;
 use crate::vo::{check_passwd_path, check_password, check_text, CryptHash, Gid, SshPublicKey, Uid, Username};
 
 use super::account::AccountService;
+use super::quota::QuotaService;
 use super::{authorize_any, AuditScope, Cx};
 
 /// Keys one user may have; a typo-proof ceiling, not a policy.
@@ -442,7 +444,10 @@ impl UserService {
     }
 
     /// Takes the user group, keys and memberships with it; the Account stays (DESIGN §2.5).
-    /// Refused while the user's own group still has live volumes (§10.6 invariant 2).
+    /// Refused while the user's own group still has live volumes (§10.6 invariant 2), and
+    /// while files on the NAS still have the uid or the own group's gid: the next user or
+    /// project given them would own those files (§2.5). Files of the uid count wherever they
+    /// are, the home folder and archived volumes included.
     pub fn delete(cx: &mut Cx<'_>, actor: &Actor, id: UserId) -> Result<()> {
         let user = cx.store.user_get(id)?;
         let team = cx.store.team_get(user.team_id)?;
@@ -451,19 +456,42 @@ impl UserService {
             team: team.id,
         };
         authorize(actor, Action::ManageUsers(scope))?;
-        if let Some(group) = cx.store.group_find_by_name(team.id, user.username.as_str())? {
-            let live: Vec<String> = cx
-                .store
-                .volumes_of_group(group.id)?
+        let own = cx.store.group_find_by_name(team.id, user.username.as_str())?;
+        let volumes = match &own {
+            Some(group) => cx.store.volumes_of_group(group.id)?,
+            None => Vec::new(),
+        };
+        let live: Vec<&str> = volumes
+            .iter()
+            .filter(|v| !v.is_archived())
+            .map(|v| v.path.as_str())
+            .collect();
+        if !live.is_empty() {
+            return conflict(format!(
+                "the user's own group still has volumes; hand them over or archive them first: {live:?}"
+            ));
+        }
+        let uid = user.uid.0;
+        let mut left: Vec<String> =
+            QuotaService::files_left(cx, team.id, QuotaKind::User, uid, |m| m.quota_users, &[])?
                 .into_iter()
-                .filter(|v| !v.is_archived())
-                .map(|v| v.path)
+                .map(|s| format!("uid {uid}: {s}"))
                 .collect();
-            if !live.is_empty() {
-                return conflict(format!(
-                    "the user's own group still has volumes; hand them over or archive them first: {live:?}"
-                ));
-            }
+        if let Some(group) = &own {
+            let gid = group.gid.0;
+            left.extend(
+                QuotaService::files_left(cx, team.id, QuotaKind::Group, gid, |m| m.quota_user_groups, &volumes)?
+                    .into_iter()
+                    .map(|s| format!("gid {gid}: {s}")),
+            );
+        }
+        if !left.is_empty() {
+            return conflict(format!(
+                "files on the NAS still belong to this user: {}; move them away or give them to \
+                 somebody else first, the home folder too, or lock the user instead (the NAS is \
+                 read about every 5 minutes)",
+                left.join("; ")
+            ));
         }
         cx.store.user_delete(id)?;
         cx.audit(

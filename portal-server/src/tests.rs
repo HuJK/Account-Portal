@@ -4419,6 +4419,87 @@ async fn group_delete_checks_nas_usage() {
     t.delete(&format!("/api/v1/groups/{kept}"), &t.root).await.is(204);
 }
 
+/// Neither is a user whose uid, or whose own group's gid, files on the NAS still have: the
+/// next user given the uid would own them, home folder and all (§2.5).
+#[tokio::test]
+async fn user_delete_checks_nas_usage() {
+    const GIB: u64 = 1 << 30;
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let machine = t.machine_token(team, "portal").await;
+    let m = t
+        .post(
+            &format!("/api/v1/teams/{team}/mounts"),
+            &t.root,
+            json!({ "nfs_host": "10.0.0.7", "nfs_path": "/mnt" }),
+        )
+        .await
+        .is(201)
+        .id();
+    let settings = format!("/api/v1/mounts/{m}/quotas");
+    t.patch(&settings, &t.root, json!({ "dataset": "tank/DS", "user_groups": true }))
+        .await
+        .ok();
+    let quotas = format!("/sync/v1/quotas/{m}");
+    let report = |uid: &Value, uid_used: u64, gid: &Value, gid_used: u64| {
+        json!({ "rows": [{ "kind": "user", "id": uid, "used": uid_used, "quota": 0 },
+                         { "kind": "group", "id": gid, "used": gid_used, "quota": 0 }] })
+    };
+    let (carol, _) = t.member(team, "carol").await;
+    let u = t
+        .get(&format!("/api/v1/teams/{team}/users/{carol}"), &t.root)
+        .await
+        .ok()
+        .body;
+    let (uid, gid) = (u["uid"].clone(), u["gid"].clone());
+    let user = format!("/api/v1/teams/{team}/users/{carol}");
+
+    // the uid's files, the home folder among them: refused, saying where and how much
+    t.post(&quotas, &machine, report(&uid, 3 * GIB, &gid, 0)).await.is(204);
+    let r = t.delete(&user, &t.root).await.is(409);
+    let error = r.body["error"].as_str().unwrap();
+    assert!(
+        error.contains(&format!("uid {uid}: 3.0 GB on 10.0.0.7:/mnt")),
+        "{error}"
+    );
+    assert!(error.contains("lock the user instead"), "{error}");
+    // the same through the list, naming the user
+    let r = t.bulk(team, "delete", vec![json!(carol)]).await.is(409);
+    let error = r.body["error"].as_str().unwrap();
+    assert!(error.contains("carol: files on the NAS"), "{error}");
+    // files with only the own group's gid hold it up as well
+    t.post(&quotas, &machine, report(&uid, 0, &gid, 2048)).await.is(204);
+    let r = t.delete(&user, &t.root).await.is(409);
+    let error = r.body["error"].as_str().unwrap();
+    assert!(error.contains(&format!("gid {gid}: 2.0 KB")), "{error}");
+    assert!(!error.contains("uid "), "{error}");
+    // a mount point that does not read users or own groups cannot tell
+    t.post(&quotas, &machine, report(&uid, 3 * GIB, &gid, 2048))
+        .await
+        .is(204);
+    t.patch(&settings, &t.root, json!({ "users": false, "user_groups": false }))
+        .await
+        .ok();
+    let (dave, _) = t.member(team, "dave").await;
+    let d = t
+        .get(&format!("/api/v1/teams/{team}/users/{dave}"), &t.root)
+        .await
+        .ok()
+        .body;
+    t.post(&quotas, &machine, report(&d["uid"], GIB, &d["gid"], GIB))
+        .await
+        .is(204);
+    t.delete(&format!("/api/v1/teams/{team}/users/{dave}"), &t.root)
+        .await
+        .is(204);
+    // once the NAS counts nothing, the user goes
+    t.patch(&settings, &t.root, json!({ "users": true, "user_groups": true }))
+        .await
+        .ok();
+    t.post(&quotas, &machine, report(&uid, 0, &gid, 0)).await.is(204);
+    t.delete(&user, &t.root).await.is(204);
+}
+
 /// What a team tells its people about projects (§2.9): Markdown per language, written by
 /// whoever looks after the team's groups, read by everybody in the team.
 #[tokio::test]

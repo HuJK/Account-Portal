@@ -13,6 +13,7 @@ use crate::authz::{authorize, Action, Actor};
 use crate::entity::*;
 use crate::error::{invalid, DomainError, Result};
 
+use super::volume::MountService;
 use super::{AuditScope, Cx, GroupService};
 
 #[derive(Default)]
@@ -475,6 +476,65 @@ impl QuotaService {
         Ok(out)
     }
 
+    /// Where files on the NAS still have `id` as their owner (`User`) or group (`Group`),
+    /// going by what the NAS last reported: a deleted uid or gid is free again, and whoever
+    /// is given it next would own them (§2.5). `covered` says which mount points read it.
+    /// What `archived` (volumes of that group) holds is in the trash, out of everybody's
+    /// reach, and does not count. A mount point that does not read it cannot tell, and
+    /// neither can one whose archived volumes are not measured yet.
+    pub(crate) fn files_left(
+        cx: &Cx<'_>,
+        team: TeamId,
+        kind: QuotaKind,
+        id: u32,
+        covered: impl Fn(&MountPoint) -> bool,
+        archived: &[Volume],
+    ) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for mount in cx.store.mount_list(team)? {
+            if !Self::measured(&mount) || !covered(&mount) {
+                continue;
+            }
+            let used = cx
+                .store
+                .quota_usage(mount.id)?
+                .into_iter()
+                .find(|u| u.kind == kind && u.id == id)
+                .map_or(0, |u| u.used);
+            if used == 0 {
+                continue;
+            }
+            let mut trash = Some(0u64);
+            for v in archived.iter().filter(|v| v.is_archived()) {
+                let storage = cx.store.storage_get(v.storage)?;
+                if MountService::covering(cx, &storage)?.is_some_and(|m| m.id == mount.id) {
+                    trash = trash.zip(v.trash_bytes).map(|(a, b)| a + b);
+                }
+            }
+            let Some(trash) = trash else { continue };
+            // The NAS and a walk of the directory count a little differently.
+            let slack = if trash == 0 { 0 } else { trash / 100 + (1 << 20) };
+            if used.saturating_sub(trash) <= slack {
+                continue;
+            }
+            let ago = mount.quota_seen_at.map_or(String::new(), |at| {
+                format!(", read {} min ago", (cx.now - at).max(0) / 60)
+            });
+            let trash = if trash == 0 {
+                String::new()
+            } else {
+                format!(", {} of it in its archived volumes", size(trash))
+            };
+            out.push(format!(
+                "{} on {}:{}{trash}{ago}",
+                size(used),
+                mount.nfs_host,
+                mount.nfs_path
+            ));
+        }
+        Ok(out)
+    }
+
     /// The asker's own rows on every mount point of their teams that has a dataset: their
     /// user, their own group and the projects they are in.
     pub fn mine(cx: &Cx<'_>, actor: &Actor) -> Result<Vec<QuotaView>> {
@@ -561,4 +621,19 @@ impl QuotaKind2 {
             QuotaKind::Group => Self::Group,
         }
     }
+}
+
+/// Bytes the way people read them: `512 B`, `3.5 GB` (1 GB = 1024 MB).
+fn size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut v = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while v >= 1024.0 && unit + 1 < UNITS.len() {
+        v /= 1024.0;
+        unit += 1;
+    }
+    format!("{v:.1} {}", UNITS[unit])
 }

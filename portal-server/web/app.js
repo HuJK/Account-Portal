@@ -1319,8 +1319,8 @@ async function teamUsers(t, admin) {
     unlock: [tr('啟用', 'Enable'), tr('恢復這些人的密碼與 ssh key 登入。', 'Lets their passwords and ssh keys sign in again.'), tr('啟用', 'Enable'), tr('已啟用', 'Enabled')],
     link: [tr('綁定 portal 帳號', 'Link portal account'), tr('每個人綁定 login 與 username 相同的 portal 帳號：沒有就建立；已有但沒人在用的（例如刪掉的 user 留下的）就接回去，有人在用的會讓整批停下並說明是誰。帳號密碼與機器密碼相同。已綁定的人略過。',
       'Links each person to the portal account whose login equals the username: created if missing; an existing unused one (e.g. left by a deleted user) is reattached; one in use stops the whole batch and says by whom. The account password is the same as the machine password. People already linked are skipped.'), tr('綁定', 'Link'), tr('已綁定', 'Linked')],
-    delete: [tr('刪除', 'Delete'), tr('連同各自的 user group 一起刪除，portal 帳號保留；NAS 上的檔案不動。名下還有存放區的人會讓整批停下。',
-      'Deletes them together with their user groups; portal accounts are kept and files on the NAS are untouched. Anyone who still owns volumes stops the whole batch.'), tr('刪除', 'Delete'), tr('已刪除', 'Deleted')],
+    delete: [tr('刪除', 'Delete'), tr('連同各自的 user group 一起刪除，portal 帳號保留。名下還有存放區，或 NAS 上還有他的檔案（家目錄也算）的人，會讓整批停下。',
+      'Deletes them together with their user groups; portal accounts are kept. Anyone who still owns volumes, or still has files on the NAS (home folder included), stops the whole batch.'), tr('刪除', 'Delete'), tr('已刪除', 'Deleted')],
   };
   const runBulk = (action) => {
     const [title, message, verb, done] = BULK[action];
@@ -2003,10 +2003,10 @@ async function pageUser(teamId, userId) {
     sshKeysPanel(tr('SSH 公鑰', 'SSH public keys'), keys, `${base}/ssh-keys`),
     homePanel(t, u, base),
     panel(tr('刪除 user', 'Delete user'), null, h('div', { class: 'spread' },
-      h('p', { class: 'muted' }, tr('連同他的 user group 一起刪除。名下還有存放區時要先轉移或封存。NAS 上的檔案不動。',
-        'Deletes the user together with their user group. Volumes they own must first be transferred or archived. Files on the NAS are untouched.')),
+      h('p', { class: 'muted' }, tr('連同他的 user group 一起刪除。名下還有存放區時要先轉移或封存；NAS 上還有他的檔案（家目錄也算）時要先搬走或改給別人。只是不讓他登入的話，鎖定就好。',
+        'Deletes the user together with their user group. Volumes they own must first be transferred or archived, and files of theirs on the NAS (home folder included) moved away or given to somebody else. To only keep them from logging in, lock them.')),
       h('button', { class: 'danger', type: 'button', onclick: () => confirmAction({
-        title: tr(`刪除 ${u.username}？`, `Delete ${u.username}?`), message: tr('節點下一次同步時帳號會消失；檔案仍屬於這個 uid。', 'The account disappears at the next sync of the nodes; files still belong to this uid.'),
+        title: tr(`刪除 ${u.username}？`, `Delete ${u.username}?`), message: tr('節點下一次同步時帳號會消失，它的 uid 之後會再分配給新使用者，所以 NAS 上還有屬於它的檔案時會拒絕刪除（用量每 5 分鐘左右讀一次）。', 'The account disappears at the next sync of the nodes and its uid goes to a new user later, so it is refused while files on the NAS still belong to it (usage is read about every 5 minutes).'),
         confirmText: tr('刪除', 'Delete'), typed: u.username,
         onConfirm: async () => {
           await api('DELETE', base);

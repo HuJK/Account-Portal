@@ -11,8 +11,9 @@ use portal_types::quota::QuotaKind;
 use portal_types::storage::Visibility;
 
 use super::notice::{Notice, NoticeService};
+use super::quota::QuotaService;
 use super::user::UserService;
-use super::volume::{MountService, VolumeService};
+use super::volume::VolumeService;
 use super::{AuditScope, Cx};
 
 pub struct NewGroup {
@@ -558,7 +559,14 @@ impl GroupService {
                 "the group still has volumes; hand them over or archive them first: {live:?}"
             ));
         }
-        let left = Self::files_left(cx, team.id, group.gid, &volumes)?;
+        let left = QuotaService::files_left(
+            cx,
+            team.id,
+            QuotaKind::Group,
+            group.gid.0,
+            |m| m.quota_projects,
+            &volumes,
+        )?;
         if !left.is_empty() {
             return conflict(format!(
                 "files on the NAS still have this group's gid {}: {}; move them away or give them \
@@ -589,70 +597,4 @@ impl GroupService {
             json!({ "gid": group.gid.0, "primary_gid_reset": primary.len() }),
         )
     }
-
-    /// Where files on the NAS still have the gid, going by what the NAS last reported
-    /// (§10.11): a deleted gid is free again, and the next project given it would own them.
-    /// What the group's archived volumes hold is in the trash, out of everybody's reach, and
-    /// does not count. A mount point that does not measure projects cannot tell, and neither
-    /// can one whose archived volumes are not measured yet.
-    fn files_left(cx: &Cx<'_>, team: TeamId, gid: Gid, volumes: &[Volume]) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        for mount in cx.store.mount_list(team)? {
-            if mount.dataset.is_none() || mount.quota_mode == QuotaMode::Off || !mount.quota_projects {
-                continue;
-            }
-            let used = cx
-                .store
-                .quota_usage(mount.id)?
-                .into_iter()
-                .find(|u| u.kind == QuotaKind::Group && u.id == gid.0)
-                .map_or(0, |u| u.used);
-            if used == 0 {
-                continue;
-            }
-            let mut archived = Some(0u64);
-            for v in volumes.iter().filter(|v| v.is_archived()) {
-                let storage = cx.store.storage_get(v.storage)?;
-                if MountService::covering(cx, &storage)?.is_some_and(|m| m.id == mount.id) {
-                    archived = archived.zip(v.trash_bytes).map(|(a, b)| a + b);
-                }
-            }
-            let Some(archived) = archived else { continue };
-            // The NAS and a walk of the directory count a little differently.
-            let slack = if archived == 0 { 0 } else { archived / 100 + (1 << 20) };
-            if used.saturating_sub(archived) <= slack {
-                continue;
-            }
-            let ago = mount.quota_seen_at.map_or(String::new(), |at| {
-                format!(", read {} min ago", (cx.now - at).max(0) / 60)
-            });
-            let trash = if archived == 0 {
-                String::new()
-            } else {
-                format!(", {} of it in its archived volumes", size(archived))
-            };
-            out.push(format!(
-                "{} on {}:{}{trash}{ago}",
-                size(used),
-                mount.nfs_host,
-                mount.nfs_path
-            ));
-        }
-        Ok(out)
-    }
-}
-
-/// Bytes the way people read them: `512 B`, `3.5 GB` (1 GB = 1024 MB).
-fn size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut v = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while v >= 1024.0 && unit + 1 < UNITS.len() {
-        v /= 1024.0;
-        unit += 1;
-    }
-    format!("{v:.1} {}", UNITS[unit])
 }
