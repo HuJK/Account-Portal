@@ -1351,22 +1351,22 @@ async function teamUsage(t) {
   if (!views.length) return h('p', { class: 'muted' }, tr('這個 team 還沒有掛載點。', 'This team has no mount points yet.'));
   const showUserGroups = h('input', { type: 'checkbox' });
   const personalRows = [];
+  // The dataset as a whole, on the mount point's own line.
   const whole = (m) => {
     const s = m.space;
-    if (!s) return h('p', { class: 'muted' }, tr('還沒有整個 dataset 的用量：執行工作的機器下一輪回報時就會有。', 'No figures for the dataset as a whole yet: they come with the machine\'s next report.'));
+    if (!s) return h('span', { class: 'space-inline muted', title: tr('執行工作的機器下一輪回報時就會有', 'Comes with the machine\'s next report') }, tr('還沒有整體用量', 'no totals yet'));
     const total = s.used + s.available;
     const pct = total ? Math.round((s.used / total) * 100) : 0;
-    return h('div', { class: 'space' },
-      h('div', { class: 'space-figures' },
-        h('strong', null, sizeText(s.used)), ` / ${sizeText(total)}（${pct}%）`,
-        h('span', { class: 'muted' }, tr(` · 剩 ${sizeText(s.available)}`, ` · ${sizeText(s.available)} free`)),
-        s.snapshots ? h('span', { class: 'muted' }, tr(` · 其中快照 ${sizeText(s.snapshots)}`, ` · snapshots ${sizeText(s.snapshots)} of it`)) : null),
-      h('div', { class: 'usage-track space-track' }, h('div', { class: 'usage-fill' + (pct >= 95 ? ' over' : pct >= 85 ? ' near' : ''), vars: { '--pct': `${pct}%` } })));
+    return h('span', { class: 'space-inline' },
+      h('span', null, h('strong', null, sizeText(s.used)), ` / ${sizeText(total)}（${pct}%）`),
+      h('span', { class: 'usage-track' }, h('span', { class: 'usage-fill' + (pct >= 95 ? ' over' : pct >= 85 ? ' near' : ''), vars: { '--pct': `${pct}%` } })),
+      h('span', { class: 'muted' }, tr(`剩 ${sizeText(s.available)}`, `${sizeText(s.available)} free`),
+        s.snapshots ? tr(` · 快照 ${sizeText(s.snapshots)}`, ` · snapshots ${sizeText(s.snapshots)}`) : null));
   };
   const parts = views.map((v) => {
     const m = v.mount;
     const measured = m.dataset && m.quota_mode !== 'off';
-    const title = h('span', null, mono(`${m.nfs_host}:${m.nfs_path}`));
+    const title = h('span', { class: 'mount-title' }, mono(`${m.nfs_host}:${m.nfs_path}`), measured ? whole(m) : null);
     const sub = measured ? h('span', null, 'dataset ', mono(m.dataset), ` · ${QUOTA_MODE[m.quota_mode]}`) : null;
     const actions = v.all || isSys() ? link(`/quotas/${m.id}`, measured ? tr('設定與調整上限', 'Settings & limits') : tr('設定…', 'Set up…')) : null;
     if (!measured) {
@@ -1374,7 +1374,7 @@ async function teamUsage(t) {
         ? tr('這個掛載點的 quota 關閉了，不讀用量。', 'Quotas are off here, so usage is not read.')
         : tr('這個掛載點沒有設定 ZFS dataset，讀不到用量（由 system admin 設定）。', 'This mount point names no ZFS dataset, so usage cannot be read (a system admin sets it).')));
     }
-    const body = [whole(m)];
+    const body = [];
     if (m.quota_problem) body.push(h('p', { class: 'notice warn' }, tr(`上一次和 NAS 同步失敗（${fmtTime(m.quota_seen_at)}）：${m.quota_problem}`, `The last sync with the NAS failed (${fmtTime(m.quota_seen_at)}): ${m.quota_problem}`)));
     const byUse = (a, b) => (b.used || 0) - (a.used || 0);
     const users = v.rows.filter((r) => r.kind === 'user').sort(byUse);

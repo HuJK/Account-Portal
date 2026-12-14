@@ -313,10 +313,10 @@ a.button.small { padding: 3px 10px; font-size: 13px; }
 .usage-fill { height: 100%; width: var(--pct, 0%); background: var(--accent); }
 .usage-fill.near { background: var(--warn); }
 .usage-fill.over { background: var(--danger); }
-.space { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
-.space-figures { font-variant-numeric: tabular-nums; }
-.space-figures strong { font-size: 18px; }
-.space-track { height: 10px; border-radius: 5px; margin-top: 0; }
+.mount-title { display: flex; flex-wrap: wrap; align-items: center; column-gap: 16px; row-gap: 4px; }
+.space-inline { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.space-inline .usage-track { display: block; width: 120px; margin-top: 0; }
+.space-inline .usage-fill { display: block; }
 td.actions > * + * { margin-left: 6px; }
 .pre-wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
 
