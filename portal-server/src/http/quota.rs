@@ -1,10 +1,12 @@
 //! Quotas per user and per project on the dataset behind a mount point (DESIGN §10.11).
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use portal_core::entity::*;
-use portal_core::service::{Cx, Limit, QuotaService, QuotaSettings, QuotaView, TokenService};
+use portal_core::service::{
+    Cx, Limit, QuotaRow, QuotaService, QuotaSettings, QuotaView, Tally, TokenService, UsageAsk, UsageSummary, MAX_PAGE,
+};
 use portal_core::DomainError;
 use portal_types::quota::{QuotaKind, QuotaReport};
 use serde::{Deserialize, Deserializer};
@@ -17,15 +19,32 @@ fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Optio
     T::deserialize(d).map(Some)
 }
 
+fn row(r: &QuotaRow) -> Value {
+    json!({
+        "kind": r.kind.as_str(), "id": r.subject, "name": r.name, "label": r.label, "xid": r.xid,
+        "limit": r.limit, "own": r.own, "used": r.used, "on_nas": r.on_nas,
+        "personal": r.personal.is_some(), "private": r.private,
+    })
+}
+
 fn view(v: &QuotaView) -> Value {
     json!({
         "mount": views::mount_point(&v.mount),
         "all": v.all,
-        "rows": v.rows.iter().map(|r| json!({
-            "kind": r.kind.as_str(), "id": r.subject, "name": r.name, "label": r.label, "xid": r.xid,
-            "limit": r.limit, "own": r.own, "used": r.used, "on_nas": r.on_nas,
-            "personal": r.personal.is_some(), "private": r.private,
-        })).collect::<Vec<_>>(),
+        "rows": v.rows.iter().map(row).collect::<Vec<_>>(),
+    })
+}
+
+fn tally(t: &Tally) -> Value {
+    json!({ "count": t.count, "others": t.others, "used": t.used })
+}
+
+fn summary(s: &UsageSummary) -> Value {
+    json!({
+        "mount": views::mount_point(&s.mount),
+        "all": s.all,
+        "users": tally(&s.users),
+        "groups": tally(&s.groups),
     })
 }
 
@@ -36,12 +55,77 @@ pub async fn get(State(app): State<AppRef>, headers: HeaderMap, Path(mount): Pat
     .await
 }
 
-/// Every mount point of the team with the usage the asker may see (DESIGN §10.11).
+/// Every mount point of the team, with how many rows the asker may see there and what they
+/// use together; the rows come a page at a time (DESIGN §10.11).
 pub async fn team(State(app): State<AppRef>, headers: HeaderMap, Path(team): Path<i64>) -> Api {
     app.read_as(&headers, move |cx, who| {
         Ok(Json(json!(QuotaService::team(cx, &who.actor, TeamId(team))?
             .iter()
-            .map(view)
+            .map(summary)
+            .collect::<Vec<_>>())))
+    })
+    .await
+}
+
+/// One mount point the same way.
+pub async fn mount_usage(State(app): State<AppRef>, headers: HeaderMap, Path(mount): Path<i64>) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        Ok(Json(summary(&QuotaService::mount_summary(
+            cx,
+            &who.actor,
+            MountId(mount),
+        )?)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct RowsQuery {
+    /// `user` or `group`.
+    kind: QuotaKind,
+    /// In the name or the label, or the uid / gid itself.
+    q: Option<String>,
+    /// `1`: other people's own groups too.
+    others: Option<String>,
+    /// Bytes: only those above it by the default (no limit of their own).
+    above: Option<u64>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+/// A page of a mount point's users or groups, largest first.
+pub async fn usage_rows(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(mount): Path<i64>,
+    Query(q): Query<RowsQuery>,
+) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        let limit = q.limit.unwrap_or(50).clamp(1, MAX_PAGE);
+        let offset = q.offset.unwrap_or(0);
+        let ask = UsageAsk {
+            kind: q.kind,
+            text: q.q,
+            others: matches!(q.others.as_deref(), Some("1" | "true")),
+            above: q.above,
+            limit,
+            offset,
+        };
+        let page = QuotaService::page(cx, &who.actor, MountId(mount), ask)?;
+        Ok(Json(json!({
+            "rows": page.rows.iter().map(row).collect::<Vec<_>>(),
+            "total": page.total, "limit": limit, "offset": offset,
+        })))
+    })
+    .await
+}
+
+/// One group on every mount point that measures it: the project page's usage.
+pub async fn group_usage(State(app): State<AppRef>, headers: HeaderMap, Path(group): Path<i64>) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        Ok(Json(json!(QuotaService::group(cx, &who.actor, GroupId(group))?
+            .iter()
+            .map(|(m, r)| json!({ "mount": views::mount_point(m), "row": row(r) }))
             .collect::<Vec<_>>())))
     })
     .await

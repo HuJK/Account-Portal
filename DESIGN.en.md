@@ -2139,7 +2139,11 @@ Behind every mount point is a ZFS dataset (e.g. `MainPool/DS`). The portal keeps
 ```
 GET    /mounts/{m}/quotas                        # {mount, all, rows: [{kind: user|group, id, name, label, xid, limit, own, used, on_nas}]}
                                                  #   a team admin: everybody; others: themselves, and the groups they may see by §2.9 (a private one: its members)
-GET    /teams/{team}/usage                       # the same for every mount point of the team; mount also has space: {used, available, snapshots} (v0.24)
+GET    /teams/{team}/usage                       # every mount point of the team: {mount, all, users, groups}; mount also has space: {used, available, snapshots} (v0.24)
+                                                 #   users / groups are {count, others, used}: how many are seen, how many other people's user groups, bytes in all; no rows (since v0.26 they come a page at a time)
+GET    /mounts/{m}/usage                         # the same for one mount point (v0.26)
+GET    /mounts/{m}/usage/rows                    # ?kind=user|group&q=&others=1&above=&limit=&offset= → {rows, total, limit, offset}; largest first, at most 200 a page (v0.26)
+GET    /groups/{g}/usage                         # the group on every mount point that counts it: [{mount, row}]; for whoever may see the group (v0.26)
 PATCH  /mounts/{m}/quotas                        # {dataset?}: system admin; {mode?: off|observe|enforce, user_default?, group_default?}: team admin; bytes, null = no limit
 PUT    /mounts/{m}/quotas                        # {kind, id, limit?}: limit in bytes, null = none for this one, left out = back to the default; team admin
 GET    /me/quotas                                # what I use and may use on every mount point that has quotas
@@ -2175,6 +2179,15 @@ POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{k
   - The report itself is `zfs get userused@… / groupused@…`: ZFS keeps the usage of every uid / gid at all times, so reading it scans no files, and a few hundred ids take one ssh.
   - The dataset as a whole is `zfs get used,available,usedbysnapshots`, plain properties that need nothing delegated; one more ssh per dataset every 5 minutes.
   - The report gains `space`; when an older agent leaves it out, the last numbers stay.
+
+**Pages, folding, and the project's page (v0.26)**
+
+- **Pages**: the usage page no longer loads every row at once. It first gets a summary of each mount point (how many rows are seen, and what they add up to); a list shows 50 rows a page, largest first, turned with "Previous / Next". With more than 10 there is a search box, for a name or a uid / gid as such. Other people's user groups are listed only when asked for, filtered on the server. However many projects there are, only one page goes out at a time.
+- **Folding**: every mount point folds away under its title, leaving the address and the dataset as a whole. What is folded is remembered on this browser (localStorage), and a folded mount point loads no rows.
+- **Sums**: "what the listed rows add up to" and "the rest" are worked out by the server in the summary.
+- **The Quota settings page** pages the same way. Before switching to "enforce", how many are already above the default is counted by the server (`above`), so no list has to reach the browser whole.
+- **The project's page**: a project group's page (and a user group's) gains "Usage & quota": one row per mount point that counts it, with usage, limit, where the limit comes from (set for it on this mount point, the project's quota, or the mount point's default) and when it was reported; where a mount point only reads usage, it says the limit is not set on the NAS.
+- **Cost**: each request still works out the whole list from the database on the server and then takes one page of it; a few thousand groups take milliseconds, and only one page travels to the browser and gets drawn.
 
 ---
 

@@ -32,7 +32,7 @@ pub use import::ImportService;
 pub use job::{JobService, NewJobRequest, STALE_AFTER};
 pub use notice::{Notice, NoticeService, TodoItem};
 pub use org::{NewTeam, OrgService, TeamPatch, TeamService};
-pub use quota::{Limit, QuotaRow, QuotaService, QuotaSettings, QuotaView};
+pub use quota::{Limit, QuotaRow, QuotaService, QuotaSettings, QuotaView, Tally, UsageAsk, UsagePage, UsageSummary};
 pub use registration::{Application, Approval, RegistrationForm, RegistrationService, Submitted, MAX_PENDING};
 pub use role::RoleService;
 pub use sync::SyncService;

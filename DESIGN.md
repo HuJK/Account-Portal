@@ -1862,7 +1862,11 @@ POST   /sync/v1/files/{id}                       # 機器的回答：{entries, t
 ```
 GET    /mounts/{m}/quotas                        # {mount, all, rows: [{kind: user|group, id, name, label, xid, limit, own, used, on_nas}]}
                                                  #   team admin：全部；其他人：自己，與照 §2.9 看得到的群組（私密的只有成員）
-GET    /teams/{team}/usage                       # 同上，team 的每個掛載點一份；mount 多了 space: {used, available, snapshots}（v0.24）
+GET    /teams/{team}/usage                       # team 的每個掛載點：{mount, all, users, groups}；mount 多了 space: {used, available, snapshots}（v0.24）
+                                                 #   users / groups 是 {count, others, used}：看得到幾個、其他人的 user group 幾個、合計位元組；不含列（v0.26 起列分頁取）
+GET    /mounts/{m}/usage                         # 同上，一個掛載點（v0.26）
+GET    /mounts/{m}/usage/rows                    # ?kind=user|group&q=&others=1&above=&limit=&offset= → {rows, total, limit, offset}；用量多的在前，一頁最多 200（v0.26）
+GET    /groups/{g}/usage                         # 這個群組在每個有計入它的掛載點上：[{mount, row}]；看得到這個群組的人都能看（v0.26）
 PATCH  /mounts/{m}/quotas                        # {dataset?}：system admin；{mode?: off|observe|enforce, user_default?, group_default?}：team admin；位元組，null = 不限
 PUT    /mounts/{m}/quotas                        # {kind, id, limit?}：limit 是位元組，null = 這個不限，不給 = 回到預設；team admin
 GET    /me/quotas                                # 我在每個有 quota 的掛載點上的用量與上限
@@ -1898,6 +1902,15 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
   - 回報本身是 `zfs get userused@… / groupused@…`：ZFS 隨時為每個 uid / gid 記著用量，讀取不掃檔案，幾百個 id 一次 ssh 就讀完。
   - 整個 dataset 是 `zfs get used,available,usedbysnapshots`，一般屬性，不需要額外委派；每 5 分鐘每個 dataset 多一次 ssh。
   - 回報新增 `space`；舊版 agent 不送它時保留上一次的數字。
+
+**分頁、收合與專案頁（v0.26）**
+
+- **分頁**：用量頁不再一次載入所有列。先拿每個掛載點的摘要（看得到的數量與合計），列表一頁 50 列、用量多的在前，用「上一頁／下一頁」翻。超過 10 個時有搜尋框，可以找名稱，或直接打 uid / gid。其他人的 user group 勾選後才列出，在伺服器端篩選。專案再多，一次送出的也只有一頁。
+- **收合**：每個掛載點都可以按標題收合，收合後只留下位址與整個 dataset 的用量。收合狀態記在這個瀏覽器（localStorage），收合的掛載點不會去載入列。
+- **合計**：「列出的合計」與「其餘的部分」改由伺服器在摘要裡算好。
+- **Quota 設定頁**同樣分頁。切到「套用」前，「有幾個已經超過預設上限」改由伺服器數（`above`），不必把所有列拿到瀏覽器。
+- **專案頁**：專案群組（與 user group）的頁面多了「用量與 Quota」：每個有計入它的掛載點一列，寫出用量、上限、上限從哪裡來（這個掛載點個別設定、專案的容量上限，或掛載點的預設）與回報時間；掛載點只讀用量時註明上限沒有套用到 NAS。
+- **成本**：每次請求仍然在伺服器上從資料庫算出整份清單再切出一頁；幾千個群組是幾毫秒的事，傳給瀏覽器與畫出來的只有一頁。
 
 ---
 

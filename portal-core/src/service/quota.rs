@@ -69,6 +69,46 @@ pub struct QuotaView {
     pub rows: Vec<QuotaRow>,
 }
 
+/// How many rows of one kind the asker sees on a mount point, and what they use together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// Without other people's own groups, which are listed only when asked for.
+    pub count: u64,
+    /// Other people's own groups.
+    pub others: u64,
+    /// Bytes, every row seen counted, other people's own groups too.
+    pub used: u64,
+}
+
+/// A mount point without its rows: what the usage page shows before any is listed (§10.11).
+pub struct UsageSummary {
+    pub mount: MountPoint,
+    pub all: bool,
+    pub users: Tally,
+    pub groups: Tally,
+}
+
+/// One page of a mount point's usage list.
+pub struct UsageAsk {
+    pub kind: QuotaKind,
+    /// In the name or the label, or the uid / gid itself.
+    pub text: Option<String>,
+    /// Other people's own groups too; one's own is always listed.
+    pub others: bool,
+    /// Only those using more than this by the default: no limit of their own, and not a
+    /// person's own group (whose limit is not the mount point's default).
+    pub above: Option<u64>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+pub struct UsagePage {
+    /// Largest first.
+    pub rows: Vec<QuotaRow>,
+    /// How many match, of which `rows` is one page.
+    pub total: u64,
+}
+
 pub struct QuotaService;
 
 impl QuotaService {
@@ -291,11 +331,16 @@ impl QuotaService {
     /// list (DESIGN §2.9) and, of the users, only themselves.
     pub fn view(cx: &Cx<'_>, actor: &Actor, id: MountId) -> Result<QuotaView> {
         let mount = cx.store.mount_get(id)?;
+        let (all, rows) = Self::visible(cx, actor, &mount)?;
+        Ok(QuotaView { mount, all, rows })
+    }
+
+    fn visible(cx: &Cx<'_>, actor: &Actor, mount: &MountPoint) -> Result<(bool, Vec<QuotaRow>)> {
         let scope = cx.scope(mount.team_id)?;
         authorize(actor, Action::ViewTeam(scope))?;
         let all = authorize(actor, Action::ManageGroups(scope)).is_ok();
         let me = actor.user_in(mount.team_id);
-        let mut rows = Self::rows(cx, &mount)?;
+        let mut rows = Self::rows(cx, mount)?;
         if !all {
             let sees = GroupService::sees_all(actor, scope);
             rows.retain(|r| match r.kind {
@@ -303,25 +348,128 @@ impl QuotaService {
                 QuotaKind::Group => GroupService::may_see(actor, sees, GroupId(r.subject), r.private),
             });
         }
-        Ok(QuotaView { mount, all, rows })
+        Ok((all, rows))
     }
 
-    /// Every mount point of the team, with what the asker may see of it; the ones that
-    /// measure nothing (no dataset, or quotas off) without rows.
-    pub fn team(cx: &Cx<'_>, actor: &Actor, team: TeamId) -> Result<Vec<QuotaView>> {
-        let scope = cx.scope(team)?;
+    fn measured(mount: &MountPoint) -> bool {
+        mount.dataset.is_some() && mount.quota_mode != QuotaMode::Off
+    }
+
+    /// Somebody else's own group: listed only when asked for.
+    fn other_persons(actor: &Actor, mount: &MountPoint, r: &QuotaRow) -> bool {
+        r.personal.is_some() && r.personal != actor.user_in(mount.team_id)
+    }
+
+    /// A mount point with how many rows the asker may see there and what they use together,
+    /// without the rows: those come a page at a time ([`Self::page`]).
+    pub fn summary(cx: &Cx<'_>, actor: &Actor, mount: MountPoint) -> Result<UsageSummary> {
+        let scope = cx.scope(mount.team_id)?;
         authorize(actor, Action::ViewTeam(scope))?;
         let all = authorize(actor, Action::ManageGroups(scope)).is_ok();
+        let (mut users, mut groups) = (Tally::default(), Tally::default());
+        if Self::measured(&mount) {
+            for r in Self::visible(cx, actor, &mount)?.1 {
+                let tally = match r.kind {
+                    QuotaKind::User => &mut users,
+                    QuotaKind::Group => &mut groups,
+                };
+                if Self::other_persons(actor, &mount, &r) {
+                    tally.others += 1;
+                } else {
+                    tally.count += 1;
+                }
+                tally.used += r.used.unwrap_or(0);
+            }
+        }
+        Ok(UsageSummary {
+            mount,
+            all,
+            users,
+            groups,
+        })
+    }
+
+    pub fn mount_summary(cx: &Cx<'_>, actor: &Actor, id: MountId) -> Result<UsageSummary> {
+        let mount = cx.store.mount_get(id)?;
+        Self::summary(cx, actor, mount)
+    }
+
+    /// Every mount point of the team, each with what the asker may see of it; the ones that
+    /// measure nothing (no dataset, or quotas off) count nothing.
+    pub fn team(cx: &Cx<'_>, actor: &Actor, team: TeamId) -> Result<Vec<UsageSummary>> {
+        let scope = cx.scope(team)?;
+        authorize(actor, Action::ViewTeam(scope))?;
+        cx.store
+            .mount_list(team)?
+            .into_iter()
+            .map(|m| Self::summary(cx, actor, m))
+            .collect()
+    }
+
+    /// One page of the users or the groups of a mount point the asker may see, largest
+    /// first, so thousands of projects never go out at once.
+    pub fn page(cx: &Cx<'_>, actor: &Actor, id: MountId, ask: UsageAsk) -> Result<UsagePage> {
+        let mount = cx.store.mount_get(id)?;
+        let (_, rows) = Self::visible(cx, actor, &mount)?;
+        if !Self::measured(&mount) {
+            return Ok(UsagePage {
+                rows: Vec::new(),
+                total: 0,
+            });
+        }
+        let text = ask
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_lowercase);
+        let mut rows: Vec<QuotaRow> = rows
+            .into_iter()
+            .filter(|r| r.kind == ask.kind)
+            .filter(|r| ask.others || !Self::other_persons(actor, &mount, r))
+            .filter(|r| {
+                text.as_deref().is_none_or(|t| {
+                    r.name.to_lowercase().contains(t) || r.label.to_lowercase().contains(t) || r.xid.to_string() == t
+                })
+            })
+            .filter(|r| {
+                ask.above
+                    .is_none_or(|b| !r.own && r.personal.is_none() && r.used.is_some_and(|u| u > b))
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.used
+                .unwrap_or(0)
+                .cmp(&a.used.unwrap_or(0))
+                .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+        });
+        let total = rows.len() as u64;
+        let rows = rows.into_iter().skip(ask.offset).take(ask.limit).collect();
+        Ok(UsagePage { rows, total })
+    }
+
+    /// One group on every mount point that measures it (§10.11): what the project page shows.
+    pub fn group(cx: &Cx<'_>, actor: &Actor, id: GroupId) -> Result<Vec<(MountPoint, QuotaRow)>> {
+        let g = cx.store.group_get(id)?;
+        let scope = cx.scope(g.team_id)?;
+        authorize(actor, Action::ViewTeam(scope))?;
+        GroupService::check_visible(actor, scope, &g)?;
+        let personal = matches!(g.kind, GroupKind::User { .. });
         let mut out = Vec::new();
-        for mount in cx.store.mount_list(team)? {
-            if mount.dataset.is_some() && mount.quota_mode != QuotaMode::Off {
-                out.push(Self::view(cx, actor, mount.id)?);
+        for mount in cx.store.mount_list(g.team_id)? {
+            let covered = if personal {
+                mount.quota_user_groups
             } else {
-                out.push(QuotaView {
-                    mount,
-                    all,
-                    rows: Vec::new(),
-                });
+                mount.quota_projects
+            };
+            if !Self::measured(&mount) || !covered {
+                continue;
+            }
+            let row = Self::rows(cx, &mount)?
+                .into_iter()
+                .find(|r| r.kind == QuotaKind::Group && r.subject == id.0);
+            if let Some(row) = row {
+                out.push((mount, row));
             }
         }
         Ok(out)

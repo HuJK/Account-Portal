@@ -436,6 +436,9 @@ fn management() -> Router<AppRef> {
         )
         .route("/me/quotas", get(quota::mine))
         .route("/teams/{team}/usage", get(quota::team))
+        .route("/mounts/{mount}/usage", get(quota::mount_usage))
+        .route("/mounts/{mount}/usage/rows", get(quota::usage_rows))
+        .route("/groups/{group}/usage", get(quota::group_usage))
         .route("/volume-templates", get(storage::templates))
         .route(
             "/volume-templates/{key}",

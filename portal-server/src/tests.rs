@@ -4272,6 +4272,8 @@ async fn private_groups_and_usage() {
         { "kind": "group", "id": gid("open", &all), "used": 3 * GIB, "quota": 0 } ],
         "space": { "used": 900 * GIB, "available": 100 * GIB, "snapshots": 20 * GIB } });
     t.post(&format!("/sync/v1/quotas/{m}"), &machine, report).await.is(204);
+    // the page lists mount points with how many rows each has and what they use together;
+    // the rows come a page at a time, largest first
     let usage = format!("/api/v1/teams/{team}/usage");
     let u = t.get(&usage, &bob_s).await.ok().body;
     assert_eq!(u.as_array().unwrap().len(), 2);
@@ -4279,26 +4281,63 @@ async fn private_groups_and_usage() {
         u[0]["mount"]["space"],
         json!({ "used": 900 * GIB, "available": 100 * GIB, "snapshots": 20 * GIB })
     );
+    // bob: lab-admin, open and his own group; alice's own group only when asked for
+    assert_eq!(u[0]["groups"], json!({ "count": 3, "others": 1, "used": 3 * GIB }));
     assert_eq!(
-        (u[1]["mount"]["space"].clone(), u[1]["rows"].clone()),
-        (Value::Null, json!([]))
+        (u[1]["mount"]["space"].clone(), u[1]["groups"]["count"].clone()),
+        (Value::Null, json!(0))
     );
-    let shown = names(&u[0]["rows"], "name");
-    assert!(shown.contains(&"open".to_string()) && shown.contains(&"bob".to_string()));
-    assert!(!shown.contains(&"secret".to_string()));
-    let u = t.get(&usage, &alice_s).await.ok().body;
-    let row = u[0]["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["name"] == "secret")
-        .cloned()
-        .unwrap();
+    let rows = format!("/api/v1/mounts/{m}/usage/rows");
+    let page = |who: &str, query: &str| {
+        let (t, who, url) = (&t, who.to_string(), format!("{rows}?kind=group&{query}"));
+        async move { t.get(&url, &who).await.ok().body }
+    };
     assert_eq!(
-        (row["used"].clone(), row["private"].clone()),
-        (json!(7 * GIB), json!(true))
+        names(&page(&bob_s, "").await["rows"], "name"),
+        ["open", "bob", "lab-admin"]
     );
-    assert!(names(&t.get(&usage, &rev).await.ok().body[0]["rows"], "name").contains(&"secret".to_string()));
+    assert_eq!(
+        names(&page(&bob_s, "others=1").await["rows"], "name"),
+        ["open", "alice", "bob", "lab-admin"]
+    );
+    let p = page(&alice_s, "").await;
+    assert_eq!(
+        (
+            p["total"].clone(),
+            p["rows"][0]["name"].clone(),
+            p["rows"][0]["used"].clone(),
+            p["rows"][0]["private"].clone()
+        ),
+        (json!(4), json!("secret"), json!(7 * GIB), json!(true))
+    );
+    let p = page(&alice_s, "limit=1&offset=1").await;
+    assert_eq!(
+        (p["total"].clone(), names(&p["rows"], "name")),
+        (json!(4), vec!["open".to_string()])
+    );
+    assert_eq!(names(&page(&alice_s, "q=SEC").await["rows"], "name"), ["secret"]);
+    let open_gid = gid("open", &all);
+    assert_eq!(
+        names(&page(&alice_s, &format!("q={open_gid}")).await["rows"], "name"),
+        ["open"]
+    );
+    assert_eq!(names(&page(&rev, "").await["rows"], "name")[0], "secret");
+    // the settings ask how many are above a default
+    assert_eq!(page(&t.root, &format!("above={}", GIB)).await["total"], json!(2));
+    assert_eq!(page(&t.root, &format!("above={}", 5 * GIB)).await["total"], json!(1));
+
+    // the project's own page: the group on every mount point that measures it
+    let mine = format!("/api/v1/groups/{secret}/usage");
+    let g = t.get(&mine, &alice_s).await.ok().body;
+    assert_eq!(
+        (
+            g.as_array().unwrap().len(),
+            g[0]["mount"]["id"].clone(),
+            g[0]["row"]["used"].clone()
+        ),
+        (1, json!(m), json!(7 * GIB))
+    );
+    t.get(&mine, &bob_s).await.is(404);
 
     // once bob is in it, it is there for him too; nobody outside the team sees anything
     t.put(
@@ -4310,8 +4349,11 @@ async fn private_groups_and_usage() {
     .ok();
     assert!(sees(&t.get(&groups, &bob_s).await.ok().body, "secret"));
     t.get(&format!("/api/v1/groups/{secret}/volumes"), &bob_s).await.ok();
+    t.get(&mine, &bob_s).await.ok();
+    assert_eq!(names(&page(&bob_s, "").await["rows"], "name")[0], "secret");
     let outsider = t.account("outsider").await;
     t.get(&usage, &outsider).await.is(403);
+    t.get(&format!("{rows}?kind=group"), &outsider).await.is(403);
 }
 
 /// A group whose gid files on the NAS still have is not deleted (§2.5): the gid would be
