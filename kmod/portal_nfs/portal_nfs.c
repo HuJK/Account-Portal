@@ -1870,4 +1870,4 @@ module_exit(pn_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Group-limit fix and per-directory group and permission rules for NFS clients");
-MODULE_VERSION("0.2.0");
+MODULE_VERSION("0.3.0");

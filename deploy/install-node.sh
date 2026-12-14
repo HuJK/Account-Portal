@@ -279,6 +279,12 @@ if ! /usr/local/bin/portal-agent sync --dry-run; then
 fi
 
 START=$YES
+# Run again on a machine that already syncs: an upgrade. It goes on syncing, with the new
+# agent, and at once, which also hands a module that was just reloaded its list again.
+if systemctl is-enabled --quiet account-agent-follow.service 2>/dev/null ||
+	systemctl is-enabled --quiet account-agent.timer 2>/dev/null; then
+	START=1
+fi
 if [ "$START" = 0 ] && have_tty; then
 	printf '上面是這台機器第一次同步會做的變更。要開始同步嗎？[y/N] ' >/dev/tty
 	read -r answer </dev/tty || answer=""
