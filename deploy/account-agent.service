@@ -1,0 +1,7 @@
+[Unit]
+Description=Account Portal agent (one sync run)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/portal-agent sync

@@ -1,0 +1,380 @@
+//! Groups: normal groups (projects) and the user groups that follow their users. The rules
+//! that differ between the two are a `match` on [`GroupKind`] (DESIGN §2.4, §9.2).
+
+use serde_json::json;
+
+use crate::authz::{authorize, Action, Actor, TeamScope};
+use crate::entity::*;
+use crate::error::{conflict, invalid, DomainError, Result};
+use crate::vo::{check_text, Gid, GroupName};
+use portal_types::storage::Visibility;
+
+use super::user::UserService;
+use super::volume::VolumeService;
+use super::{AuditScope, Cx};
+
+pub struct NewGroup {
+    /// The POSIX group name (the id): `^[a-z_][a-z0-9_-]{0,31}$`.
+    pub name: String,
+    /// What people call it: free text, may be empty.
+    pub display_name: String,
+    /// Default `other_mode` of its volumes.
+    pub visibility: Visibility,
+    /// `None` → lowest free gid in range. Admins only.
+    pub gid: Option<u32>,
+    /// Username. Admins only; a user creating a project owns it.
+    pub owner: Option<String>,
+}
+
+#[derive(Default)]
+pub struct GroupPatch {
+    pub name: Option<String>,
+    pub gid: Option<u32>,
+    /// The owner may change these two as well; name and gid are admin only.
+    pub display_name: Option<String>,
+    pub visibility: Option<Visibility>,
+}
+
+/// Longest display name in bytes: 100 CJK characters.
+const MAX_DISPLAY_NAME: usize = 300;
+
+fn display_name(raw: &str) -> Result<String> {
+    let v = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    check_text("display name", &v, MAX_DISPLAY_NAME)?;
+    Ok(v)
+}
+
+/// A group with its role lists as usernames.
+#[derive(Debug, Clone)]
+pub struct GroupDetail {
+    pub group: Group,
+    pub owner: Option<String>,
+    pub admins: Vec<String>,
+    pub members: Vec<String>,
+}
+
+pub struct GroupService;
+
+impl GroupService {
+    fn target(team: &Team, name: &str) -> String {
+        format!("team:{}/group:{name}", team.name)
+    }
+
+    fn load(cx: &Cx<'_>, id: GroupId) -> Result<(Group, Team, TeamScope)> {
+        let group = cx.store.group_get(id)?;
+        let team = cx.store.team_get(group.team_id)?;
+        let scope = TeamScope {
+            org: team.org_id,
+            team: team.id,
+        };
+        Ok((group, team, scope))
+    }
+
+    /// Usernames → users of the team, in the order given, without duplicates.
+    fn resolve(cx: &Cx<'_>, team: TeamId, usernames: &[String]) -> Result<Vec<User>> {
+        let mut out: Vec<User> = Vec::new();
+        for name in usernames {
+            let user = cx
+                .store
+                .user_find_by_username(team, name)?
+                .ok_or_else(|| DomainError::NotFound(format!("user {name}")))?;
+            if !out.iter().any(|u| u.id == user.id) {
+                out.push(user);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list(cx: &Cx<'_>, actor: &Actor, team: TeamId) -> Result<Vec<Group>> {
+        authorize(actor, Action::ViewTeam(cx.scope(team)?))?;
+        cx.store.group_list(team)
+    }
+
+    pub fn get(cx: &Cx<'_>, actor: &Actor, id: GroupId) -> Result<GroupDetail> {
+        let (group, _, scope) = Self::load(cx, id)?;
+        authorize(actor, Action::ViewTeam(scope))?;
+        let name = |id: UserId| cx.store.user_get(id).map(|u| u.username.as_str().to_string());
+        let owner = match group.kind {
+            GroupKind::User { user_id } => Some(name(user_id)?),
+            GroupKind::Normal { owner } => owner.map(name).transpose()?,
+        };
+        let names = |ids: Vec<UserId>| ids.into_iter().map(name).collect::<Result<Vec<_>>>();
+        Ok(GroupDetail {
+            owner,
+            admins: names(cx.store.group_admins(id)?)?,
+            members: names(cx.store.group_members(id)?)?,
+            group,
+        })
+    }
+
+    /// Team admins create any group. Everybody else creates a project of their own: they
+    /// become the owner and the first member, the gid is allocated, and `max_owned_groups`
+    /// caps how many they may hold so the gid range cannot be drained (DESIGN §10.1).
+    pub fn create(cx: &mut Cx<'_>, actor: &Actor, team: TeamId, new: NewGroup) -> Result<Group> {
+        let team = cx.store.team_get(team)?;
+        let scope = TeamScope {
+            org: team.org_id,
+            team: team.id,
+        };
+        let mut join = None;
+        let owner = if authorize(actor, Action::ManageGroups(scope)).is_ok() {
+            match &new.owner {
+                Some(name) => Some(Self::resolve(cx, team.id, std::slice::from_ref(name))?.remove(0).id),
+                None => None,
+            }
+        } else {
+            authorize(actor, Action::CreateOwnGroup { team: team.id })?;
+            let me = actor.user_in(team.id).ok_or(DomainError::Forbidden)?;
+            if new.gid.is_some() || new.owner.is_some() {
+                return Err(DomainError::Forbidden);
+            }
+            if cx.store.groups_owned_count(me)? >= team.max_owned_groups {
+                return conflict(format!(
+                    "a user may own at most {} groups in this team",
+                    team.max_owned_groups
+                ));
+            }
+            // Owning a group is a portal role; being in it is what counts on the machines.
+            // Somebody who starts a project means to use it.
+            if team
+                .max_groups_per_user
+                .is_some_and(|limit| cx.store.memberships_count(me).is_ok_and(|n| n >= limit))
+            {
+                return conflict("you are already in as many groups as this team allows");
+            }
+            join = Some(me);
+            Some(me)
+        };
+
+        let name = GroupName::new(new.name)?;
+        let shown = display_name(&new.display_name)?;
+        if cx.store.group_find_by_name(team.id, name.as_str())?.is_some() {
+            return conflict(format!("group name {} is taken", name.as_str()));
+        }
+        let ranges = cx.store.team_ranges(team.id)?;
+        let in_use = UserService::ids_in_use(cx, team.id)?;
+        let gid = match new.gid {
+            Some(gid) => {
+                if !ranges.contains_gid(Gid(gid)) {
+                    return invalid(format!("gid {gid} is outside the team's gid ranges"));
+                }
+                if in_use.contains(&gid) {
+                    return conflict(format!("gid {gid} is taken"));
+                }
+                Gid(gid)
+            }
+            None => ranges
+                .lowest_free_gid(|id| in_use.contains(&id))
+                .ok_or_else(|| DomainError::Conflict("the team's gid ranges are used up".into()))?,
+        };
+        let id = cx
+            .store
+            .group_insert(team.id, name.as_str(), &shown, new.visibility, gid, owner)?;
+        if let Some(me) = join {
+            cx.store.group_set_members(id, &[me])?;
+        }
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "group.create",
+            Self::target(&team, name.as_str()),
+            json!({ "gid": gid.0, "display_name": shown, "visibility": new.visibility.as_str(),
+                    "owner": owner.map(|o| o.0), "joined": join.is_some() }),
+        )?;
+        cx.store.group_get(id)
+    }
+
+    /// Name and gid of a normal group. Users whose primary gid it is follow the new gid.
+    pub fn update(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, patch: GroupPatch) -> Result<Group> {
+        let (group, team, scope) = Self::load(cx, id)?;
+        if matches!(group.kind, GroupKind::User { .. }) {
+            return invalid("a user group takes its name and gid from its user");
+        }
+        // Display name and visibility are the owner's to choose; renaming on the machines is not.
+        if patch.display_name.is_some() || patch.visibility.is_some() {
+            authorize(actor, Action::EditGroupAdmins { scope, group: id })?;
+            let shown = match &patch.display_name {
+                Some(raw) => display_name(raw)?,
+                None => group.display_name.clone(),
+            };
+            let visibility = patch.visibility.unwrap_or(group.visibility);
+            if shown != group.display_name || visibility != group.visibility {
+                cx.store.group_set_profile(id, &shown, visibility)?;
+                // Stricter now: what others could reach so far comes down with it.
+                let lowered = if visibility.max_other() < group.visibility.max_other() {
+                    VolumeService::lower_to(cx, id, visibility.max_other())?
+                } else {
+                    0
+                };
+                cx.audit(
+                    actor,
+                    AuditScope::Team(scope),
+                    "group.set_profile",
+                    Self::target(&team, group.name.as_str()),
+                    json!({ "display_name": shown, "visibility": visibility.as_str(), "volumes_lowered": lowered }),
+                )?;
+            }
+            if patch.name.is_none() && patch.gid.is_none() {
+                return cx.store.group_get(id);
+            }
+        }
+        authorize(actor, Action::ManageGroups(scope))?;
+        let name = match patch.name {
+            Some(n) => GroupName::new(n)?,
+            None => group.name.clone(),
+        };
+        if name != group.name && cx.store.group_find_by_name(team.id, name.as_str())?.is_some() {
+            return conflict(format!("group name {} is taken", name.as_str()));
+        }
+        let gid = Gid(patch.gid.unwrap_or(group.gid.0));
+        let followers = if gid != group.gid {
+            if !cx.store.team_ranges(team.id)?.contains_gid(gid) {
+                return invalid(format!("gid {} is outside the team's gid ranges", gid.0));
+            }
+            if UserService::ids_in_use(cx, team.id)?.contains(&gid.0) {
+                return conflict(format!("gid {} is taken", gid.0));
+            }
+            cx.store.users_with_primary_gid(team.id, group.gid)?
+        } else {
+            Vec::new()
+        };
+        cx.store.group_update(id, name.as_str(), gid)?;
+        for user in &followers {
+            cx.store.user_set_primary_gid(*user, gid)?;
+        }
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "group.update",
+            Self::target(&team, group.name.as_str()),
+            json!({ "name": name.as_str(), "gid": gid.0, "primary_gid_of": followers.len() }),
+        )?;
+        cx.store.group_get(id)
+    }
+
+    pub fn set_owner(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, owner: Option<&str>) -> Result<GroupDetail> {
+        let (group, team, scope) = Self::load(cx, id)?;
+        authorize(actor, Action::ManageGroups(scope))?;
+        if matches!(group.kind, GroupKind::User { .. }) {
+            return invalid("a user group is owned by its user");
+        }
+        let owner_id = match owner {
+            Some(name) => Some(Self::resolve(cx, team.id, &[name.to_string()])?.remove(0).id),
+            None => None,
+        };
+        cx.store.group_set_owner(id, owner_id)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "group.set_owner",
+            Self::target(&team, group.name.as_str()),
+            json!({ "owner": owner }),
+        )?;
+        Self::get(cx, actor, id)
+    }
+
+    pub fn set_admins(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, usernames: &[String]) -> Result<GroupDetail> {
+        let (group, team, scope) = Self::load(cx, id)?;
+        authorize(actor, Action::EditGroupAdmins { scope, group: id })?;
+        let users = Self::resolve(cx, team.id, usernames)?;
+        cx.store
+            .group_set_admins(id, &users.iter().map(|u| u.id).collect::<Vec<_>>())?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "group.set_admins",
+            Self::target(&team, group.name.as_str()),
+            json!({ "admins": users.iter().map(|u| u.username.as_str()).collect::<Vec<_>>() }),
+        )?;
+        Self::get(cx, actor, id)
+    }
+
+    /// Replaces the member list. With `max_groups_per_user` set, nobody is added past it
+    /// (the fallback for NFS servers that only see 16 groups, DESIGN §10.5).
+    pub fn set_members(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, usernames: &[String]) -> Result<GroupDetail> {
+        let (group, team, scope) = Self::load(cx, id)?;
+        authorize(actor, Action::EditMembers { scope, group: id })?;
+        let users = Self::resolve(cx, team.id, usernames)?;
+        let before = cx.store.group_members(id)?;
+        if let Some(limit) = team.max_groups_per_user {
+            let mut over = Vec::new();
+            for user in users.iter().filter(|u| !before.contains(&u.id)) {
+                if cx.store.memberships_count(user.id)? >= limit {
+                    over.push(user.username.as_str().to_string());
+                }
+            }
+            if !over.is_empty() {
+                return conflict(format!(
+                    "a user may be in at most {limit} groups in this team; already there: {over:?}"
+                ));
+            }
+        }
+        let ids: Vec<UserId> = users.iter().map(|u| u.id).collect();
+        cx.store.group_set_members(id, &ids)?;
+        let names = |pick: &dyn Fn(&UserId) -> bool| -> Result<Vec<String>> {
+            let mut out = Vec::new();
+            for uid in before.iter().chain(ids.iter()).filter(|u| pick(u)) {
+                let name = cx.store.user_get(*uid)?.username.as_str().to_string();
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            Ok(out)
+        };
+        let added = names(&|u| !before.contains(u))?;
+        let removed = names(&|u| !ids.contains(u))?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "group.set_members",
+            Self::target(&team, group.name.as_str()),
+            json!({ "added": added, "removed": removed }),
+        )?;
+        Self::get(cx, actor, id)
+    }
+
+    /// A group that is somebody's primary gid is kept unless `force`, which first moves
+    /// those users back to their own group (invariant 7). Live volumes always block
+    /// (§10.6 invariant 2).
+    pub fn delete(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, force: bool) -> Result<()> {
+        let (group, team, scope) = Self::load(cx, id)?;
+        authorize(actor, Action::ManageGroups(scope))?;
+        if matches!(group.kind, GroupKind::User { .. }) {
+            return invalid("a user group goes away with its user");
+        }
+        // Archived ones do not block: their records stay and lose the group.
+        let live: Vec<String> = cx
+            .store
+            .volumes_of_group(id)?
+            .into_iter()
+            .filter(|v| !v.is_archived())
+            .map(|v| v.path)
+            .collect();
+        if !live.is_empty() {
+            return conflict(format!(
+                "the group still has volumes; hand them over or archive them first: {live:?}"
+            ));
+        }
+        let primary = cx.store.users_with_primary_gid(team.id, group.gid)?;
+        if !primary.is_empty() {
+            if !force {
+                return conflict(format!(
+                    "{} users have this group as their primary gid; use force to move them back to their own group",
+                    primary.len()
+                ));
+            }
+            for user in &primary {
+                let uid = cx.store.user_get(*user)?.uid;
+                cx.store.user_set_primary_gid(*user, Gid(uid.0))?;
+            }
+        }
+        cx.store.group_delete(id)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "group.delete",
+            Self::target(&team, group.name.as_str()),
+            json!({ "gid": group.gid.0, "primary_gid_reset": primary.len() }),
+        )
+    }
+}

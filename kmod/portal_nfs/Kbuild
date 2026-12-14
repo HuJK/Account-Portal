@@ -1,0 +1,3 @@
+obj-m := portal_nfs.o
+# The recursion test in pn_thunk() needs every call to the original to be a real call.
+ccflags-y += -fno-optimize-sibling-calls

@@ -1,0 +1,1671 @@
+# Account Portal 架構設計書
+
+多機器中心化帳號系統：中央 portal 管理 org / team / group / user，
+Linux 客戶端定期拉取所屬 team 的快照，合併生成本機 `passwd` / `shadow` / `group` / `authorized_keys`。
+
+English version: [`DESIGN.en.md`](DESIGN.en.md)
+
+---
+
+## 1. 目標與範圍
+
+- **Server**：單一 binary，提供 Management API（portal 網頁 + 管理操作）與 Sync API（機器拉取帳號資料）。
+- **Client**（linux agent）：單一 static binary + systemd timer，拉快照、範圍內合併寫回本機檔案。
+- **NAS daemon**（`portal-nasd`，v0.4）：跑在 NAS 上，同步帳號群組、建立存放區目錄、修正權限（§10）。
+- **資料庫**：SQLite 單檔（詳見 §7），單一寫入者、低寫入量、讀取為 N 台機器輪詢，完全符合 SQLite 甜蜜點。
+
+非目標（v1 不做）：NSS/PAM 即時查詢、跨 team 帳號共享、sudoers 檔管理（docker / sudo 只管本機群組成員，§2.8）、HA 多寫。
+
+---
+
+## 2. 核心概念與資料模型
+
+### 2.1 兩層身分：Account 與 User
+
+這是整個設計最重要的拆分。原始需求裡「user」其實混了兩個概念：
+
+| 概念 | 是什麼 | 唯一性 |
+|---|---|---|
+| **Account** | portal 登入身分（人）。承載角色：system admin / org admin / team admin | 全域唯一 login |
+| **User** | team 內的 POSIX 帳號資源：username / uid / gid / crypt hash / ssh keys | team 內唯一 username、uid |
+
+理由：
+- org admin、system admin 不隸屬任何 team，沒有 uid，無法塞進 posix user 表。
+- 從 passwd 批量匯入的 user 沒有 email、沒登入過 portal，必須能獨立存在。
+- 同一個人可以在多個 team 各有一個 posix user（`users.account_id` 可連結，nullable）。
+
+User 的密碼即機器登入密碼（存 crypt(3) 相容 hash，直接進 shadow）。有連結 Account 的 user，
+portal 自助服務（改密碼/ssh key/基本資料）透過 Account 登入操作；未連結者由 team admin 代管，
+之後可由 team admin 綁定 Account「認領」。
+
+密碼演算法（v0.2 起）：Account 與 User 的密碼都存 crypt(3) 格式，系統生成一律 yescrypt（§8）；
+批量匯入可選只建 User，或同時建 Account 並綁定（§5）。
+
+### 2.2 實體與階層
+
+```
+Org ──< Team ──< User ──(1:1)── UserGroup（特殊 group）
+              └─< Group（normal）──< members / admins（皆為同 team 的 User）
+Resource（org_id / team_id / group_id，皆 nullable；kind='storage' 為資源池，§10）
+Storage ──< Volume ──< Volume ──< …       一棵樹；每個 Volume 歸屬同 team 的一個 Group
+```
+
+### 2.3 Team ranges
+
+- `team_ranges(team_id, kind: 'uid'|'gid', lo, hi)`，一個 team 可有多段（v1 UI 可先限制各一段）。
+- **同 team 內所有 range（不分 kind）兩兩不相交**。因為 user group 的 gid == uid，
+  uid range 事實上同時是「user gid 空間」，uid/gid range 重疊必然撞號。
+- 下限強制 `lo >= 1000`（保護系統帳號；可設全域常數）。
+- 縮小 range 時若有現存 uid/gid 落到範圍外 → 拒絕（先清理再縮）。
+- 不同 team 之間 range **允許重疊**：team 是獨立命名空間，一台機器只訂閱一個 team。
+
+### 2.4 不變量（invariants）總表
+
+全部由 DB constraint + trigger 強制（§7），app 層是第一道、DB 是保底：
+
+1. `UNIQUE(team_id, uid)`、`UNIQUE(team_id, username)` on users；
+   `UNIQUE(team_id, gid)`、`UNIQUE(team_id, name)` on groups（user group 也存在 groups 表，
+   所以「user group gid vs normal group gid」「username vs group name」的碰撞天然被同一組 unique index 擋掉）。
+2. `user.uid` ∈ team 的 uid ranges；normal group 的 `gid` ∈ gid ranges。
+3. `user.gid` == 自己的 uid（預設，即 user private group）**或** 同 team 某個 normal group 的 gid。
+   不允許指到別人的 user group。
+4. **User group**：user 建立時自動建立（`name=username, gid=uid, kind='user', owner=該 user`）；
+   username/uid 變更自動連動 group name/gid（user.gid 原本等於舊 uid 的也連動）；
+   user 存在期間不可刪除、不可改 gid/owner；user 刪除時自動刪除。
+   允許加 members（等同開放自己 home 的分享語意，owner 自己管理）。
+5. group members / admins / owner 必須是**同 team** 的 user。
+6. normal group 的 owner nullable；owner user 被刪 → `SET NULL`，由 team admin 重新指派
+   （與 resource 的懸空語意一致）。
+7. 刪除 normal group 時，若有 user 以它為 primary gid → 拒絕；`force` 模式則把那些 user 的
+   gid 重設為各自的 uid 後再刪。
+8. Resource 範圍鏈：`group_id` 非空 ⇒ `team_id` = 該 group 的 team；`team_id` 非空 ⇒
+   `org_id` = 該 team 的 org。父層被刪 → 對應欄位 `SET NULL`（不能跨即由此保證）。
+
+### 2.5 刪除語意
+
+| 操作 | 行為 |
+|---|---|
+| 刪 org | 有 team 時拒絕（RESTRICT）；resource.org_id → NULL |
+| 刪 team | CASCADE 刪 users/groups/ranges/machine tokens；resource.team_id → NULL（group_id 隨 group 刪除一併 NULL）。UI 要求輸入 team 名確認 |
+| 刪 user | CASCADE 刪 user group、ssh keys、group memberships；group.owner → NULL；Account 不動 |
+| 刪 group | 見不變量 7；memberships CASCADE；resource.group_id → NULL |
+| 刪 account | posix users 的 account_id → SET NULL（posix 帳號不消失，回到未認領狀態） |
+
+### 2.6 User 欄位
+
+```
+username, uid, gid, crypt_hash, locked(bool),
+home (nullable → 用 team.home_pattern 如 /home/{username}),
+shell (nullable → team.default_shell),
+password_changed_at (→ shadow lastchg),
+-- user editable（白名單）：
+full_name, student_id, email, phone,
+extra(JSON：聯絡方式 line_id、line_display_name、facebook_id、telegram_id、whatsapp_id …)
+-- admin 專用（team admin 以上才能讀寫）：
+admin_extra(JSON：note、submitted_at（表單填寫時間）、vpn …), host_groups(docker / sudo，§2.8)
+```
+
+> extra 的五個聯絡欄位是固定名稱（`portal-types::profile::CONTACT_KEYS`），網頁、註冊表單與試算表匯入都用同一組；
+> 其他 key 也能存，只是網頁不會逐欄顯示。這組欄位來自實驗室原本人工維護的 Google 表單。
+>
+> 原需求沒提 home/shell，但客戶端生成 passwd 必須有。設計為 team 級預設 + per-user 覆寫，
+> 匯入 passwd 時保留原值（等於預設值時存 NULL）。
+
+**學號／員工編號**（v0.12）：實驗室一直拿它當 uid，所以規則跟著 uid 走——
+必填、只能是數字、要在 team 的 uid 範圍內、不能是同 team 其他 user 的學號，也不能是別人已用掉的 uid／gid。
+自助註冊、管理者新增 user、修改這個欄位時檢查；沒有改到它就不檢查（匯入留下的空值不擋其他欄位存檔）。
+註冊時也不能和還在等候審核的申請重複。核准與管理者新增時，**uid 預設就是學號**，可以另外指定。
+自動配 uid 時跳過別人當學號的數字。批量匯入不檢查（舊名冊有字母與範圍外的值，見 §5.4）。
+
+**檔案注入防護**：所有會寫進 passwd/group 的欄位嚴格驗證字元集——
+username/group name 符合 `^[a-z_][a-z0-9_-]{0,31}$`；GECOS（由 full_name 生成）剝除 `:`、換行與控制字元。
+這不是格式潔癖：GECOS 裡一個換行就能在下游 passwd 偽造任意帳號行。
+
+### 2.7 自助註冊（team 可選開放）
+
+`teams.registration_mode`：`closed`（預設）/ `approval` / `open`；
+可另設 `registration_code`（邀請碼，非 NULL 時申請必填）。
+
+流程（approval 模式）：
+
+1. 申請人開 team 的註冊頁 `/register/{team}`（closed 時 404）。未登入者填 login、
+   密碼（即時以 yescrypt 雜湊，不存明文）、期望 username、基本資料，建立 Account；
+   已有 Account 者登入後直接掛申請。
+2. 產生 `registration_requests` 一筆 pending；同一 account 對同一 team 僅一筆 pending
+   （partial unique index 強制）。此時**尚無 User、不佔 uid**。
+3. team admin 在佇列審核：可改 username、指定或自動配 uid → 核准。
+   核准 = 呼叫與手動建 user 完全相同的 service（含 bind account），
+   並把 Account 的 yescrypt hash 複製為 User 的初始 crypt_hash——
+   申請時設的密碼直接可登機器。拒絕：記理由；Account 保留（可再申請其他 team）。
+4. `open` 模式：第 2 步直接自動核准（自動配號），仍走同一條 service 路徑。
+
+防濫用：註冊端點 rate limit（每個來源位址 5 分鐘內 10 次）、`registration_code`、
+每個 team 的 pending 上限（v1 固定 200 筆）。
+
+實作細節（v0.11）：
+
+- 註冊頁是 `/#/register/{team}`，team 設定頁會顯示這個連結與邀請碼。表單欄位與原本的 Google 表單相同：
+  username、密碼、姓名、學號、電話、Email、Line ID、Line 顯示名稱、Facebook ID、Telegram ID、WhatsApp ID、備註。
+  必填的是 username、密碼、姓名、學號／員工編號（v0.12，規則見 §2.6）、Email。
+- 未登入者申請時，新 Account 的 **login 就是 username**，不另外填；同名的 Account 已存在就請他先登入再申請。
+  送出後直接以新帳號登入，總覽頁看得到申請的狀態與拒絕理由。
+- 已登入者申請不用再設密碼，核准時複製的是這個 Account 現有的 hash。
+- 聯絡方式存進 `extra`；備註存進 `admin_extra.note`，申請時間存進 `admin_extra.submitted_at`。
+- `open` 模式的自動核准以「系統」身分記稽核（沒有 account）。
+
+### 2.8 主機群組屬性：docker 與 sudo
+
+team admin 以上可以替 user 勾選兩個屬性：`docker`、`sudo`。它們不是 team 裡的 group、沒有 gid，
+只代表「這個人在運算節點上要加入本機的對應群組」：
+
+| 屬性 | 節點上加入的本機群組 | 效果 |
+|---|---|---|
+| `docker` | `docker` | 不必 sudo 就能用 Docker |
+| `sudo` | `sudo`（Ubuntu）或 `wheel`（Fedora） | 可以 sudo |
+
+- 屬性隨快照下發。agent 在每台節點上找對應的本機群組：**存在就把人加進去，不存在就略過**，不會替你建群組（§6.3）。
+- 兩個屬性都等同該節點的 root（docker 群組可以把主機根目錄掛進容器）。所以只有 team admin 以上能設，
+  每次變更都記 audit；自助註冊、批量匯入、user 本人都設不了。
+- 屬性是 team 層級的：勾了就在這個 team 的每台節點生效。個別節點要排除，在該節點的 agent 設定關掉（§6.1）。
+- `docker`、`sudo`、`wheel` 列為保留字，不能當 username 或 group name，否則節點的 `/etc/group` 會出現兩個同名群組。
+
+---
+
+## 3. 角色與權限矩陣
+
+角色向下繼承：上層 admin 擁有其 scope 內所有下層能力。
+
+| 能力 | system | org admin | team admin | group owner | group admin | user 本人 |
+|---|---|---|---|---|---|---|
+| Org CRUD、指派 org admin | ✅ | | | | | |
+| Team CRUD、指派 team admin、**設定 ranges** | ✅ | ✅ | | | | |
+| resource.team_id 重新指派（team 懸空後） | ✅ | ✅ | | | | |
+| User CRUD（可指定 uid/gid）、重設密碼、綁定 Account | ✅ | ✅ | ✅ | | | |
+| Group CRUD、指派 owner/admins、機器 token、批量匯入 | ✅ | ✅ | ✅ | | | |
+| 審核註冊申請（approve / reject、改 username、配 uid） | ✅ | ✅ | ✅ | | | |
+| 設定 user 的 docker / sudo 屬性（§2.8） | ✅ | ✅ | ✅ | | | |
+| resource.group_id 重新指派（group 懸空後） | ✅ | ✅ | ✅ | | | |
+| 管理 group admins 名單 | ✅ | ✅ | ✅ | ✅ | | |
+| 管理 group members | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| 管理 group 的存放區：建立、改權限、封存、解除封存（§10.6） | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| 把存放區轉給別的 group | ✅ | ✅ | ✅ | ✅（兩邊都是 owner） | | |
+| 自己 user group 的 members | | | | | | ✅（身為 owner） |
+| 改自己密碼 / ssh keys / 基本資料 | | | | | | ✅ |
+
+設計決策：**ranges 由 org admin 設定**（team 建立/編輯時），team admin 只能在範圍內操作——
+range 是 org 分配給 team 的資源，讓 team admin 自己改等於沒有隔離。
+
+角色儲存：`accounts.is_system_admin` flag + `org_admins(org_id, account_id)` +
+`team_admins(team_id, account_id)`；group owner/admins 參照 **User**（他們本來就得是 team 成員），
+其 portal 權限經由 user → account 連結生效。
+
+---
+
+## 4. API 設計
+
+### 4.1 Management API（`/api/v1`，session cookie 或 PAT，RBAC 全在 server 端）
+
+```
+POST   /auth/login  /auth/logout
+GET/PATCH /me                        # 基本資料
+PUT    /me/password                  # 改密碼（需舊密碼）
+GET/POST/DELETE /me/ssh-keys
+GET/POST/PATCH/DELETE /accounts                  # Account（portal 登入身分）；system admin。PUT /accounts/{a}/password 重設
+
+# 自助註冊（team registration_mode 開啟時，§2.7）
+GET    /register/{team}                   # 註冊頁 metadata（mode、需填欄位）
+POST   /register/{team}                   # 申請：未登入者同時建 Account
+GET    /teams/{team}/registrations        # pending 佇列
+POST   /teams/{team}/registrations/{id}   # {action: approve|reject, uid?, username?}
+
+# 依角色 scope 過濾
+GET/POST/PATCH/DELETE /orgs
+GET/POST/PATCH/DELETE /orgs/{org}/teams          # PATCH 含 ranges、home_pattern、default_shell
+PUT    /teams/{team}/admins
+GET/POST/PATCH/DELETE /teams/{team}/users        # POST 可帶 uid/gid，省略則自動配號（range 內最小可用）
+PUT    /teams/{team}/users/{u}/password          # admin 重設
+POST   /teams/{team}/users/bulk                 # {action: lock|unlock|delete|link, users: [id…]}，同一交易，一人失敗整批不動；link = 綁定 login 同 username 的帳號（沒有就建、沒人在用的接回）
+PUT    /teams/{team}/users/{u}/host-groups       # {host_groups: ["docker","sudo"]}，team admin 以上（§2.8）
+PUT    /teams/{team}/users/{u}/account           # {login} 綁定 Account，null 解除
+GET/POST/DELETE /teams/{team}/users/{u}/ssh-keys # 代管未認領 user 的 ssh key
+GET/POST/PATCH/DELETE /teams/{team}/groups       # user group 拒絕 DELETE/改 gid/改 owner
+                                                 # name = id（節點上的群組名稱，^[a-z_][a-z0-9_-]{0,31}$）；display_name = 名稱，可有大寫、空白、. 與中文，owner 也能改
+PUT    /groups/{g}/members  /groups/{g}/admins  /groups/{g}/owner
+GET/POST/PATCH/DELETE /resources                 # 指派時檢查範圍鏈
+# storage、存放區、模板的端點見 §10.6
+GET/POST/DELETE /teams/{team}/tokens             # 機器 token，明文只顯示一次
+POST   /teams/{team}/import/preview              # body: {source: posix|sheet, …, target}，textbox 貼上的純文字（§5.1、§5.4）
+POST   /teams/{team}/import/commit               # 重送同一份文字 + plan_digest + decisions（§5.3）
+GET    /audit?scope=...
+```
+
+- 路徑裡的 `{team}`、`{u}`、`{g}` 是數字 id。集合用 `GET` / `POST`，單一項目用 `/…/{id}` 的 `GET` / `PATCH` / `DELETE`。成員以 username 指名，Account 以 login 指名。
+- 登入後的 session 是一個隨機 token：瀏覽器走 cookie（`HttpOnly`、`SameSite=Strict`、`Secure`），腳本可以把同一個 token 放進 `Authorization: Bearer`。資料庫只存它的 SHA-256，12 小時到期。PAT 尚未實作。
+- `PUT /me/password` 同時改 Account 的密碼與它連結的每個 user 的機器密碼，並結束其他 session。admin 重設 user 密碼只改機器密碼，不動連結的 Account：否則 team admin 重設一個 user 就能登入別人的 portal 帳號。
+- 建 user 時可以帶 `new_account`，一併建立 Account 並綁定，兩邊是同一個密碼。一個 Account 在一個 team 只能連結一個 user。
+
+### 4.2 Sync API（機器用，`/sync/v1`，Bearer team token）
+
+單一快照端點，整包下發：
+
+```
+GET /sync/v1/snapshot
+Authorization: Bearer apt_xxxxxxxx
+If-None-Match: "42"          → 304 Not Modified（serial 未變）
+```
+
+```json
+{
+  "serial": 42,
+  "team": {
+    "name": "nlplab",
+    "uid_ranges": [[5000, 5999]],
+    "gid_ranges": [[6500, 6599]],
+    "home_pattern": "/home/{username}",
+    "default_shell": "/bin/bash"
+  },
+  "users": [
+    {"username": "alice", "uid": 5001, "gid": 5001,
+     "crypt_hash": "$6$rounds=...$...", "locked": false,
+     "gecos": "Alice Wang", "home": null, "shell": null,
+     "password_changed_days": 20659,
+     "ssh_keys": ["ssh-ed25519 AAAA... alice@laptop"],
+     "host_groups": ["docker"]}
+  ],
+  "groups": [
+    {"name": "alice", "gid": 5001, "kind": "user", "members": []},
+    {"name": "gpu",   "gid": 6501, "kind": "normal", "members": ["alice", "bob"]}
+  ]
+}
+```
+
+- `serial`：team 級單調遞增版本號，users/groups/members/ssh_keys/host_groups/ranges 任何異動由 trigger +1，
+  同時當 ETag 用，客戶端輪詢成本趨近於零。
+- Token：`apt_` + 32 bytes random，DB 只存 SHA-256，可撤銷、記 `last_used_at` 供稽核。
+- 快照含 shadow hash，**必須全程 TLS**。
+
+---
+
+## 5. 批量匯入（貼上試算表或 passwd / shadow / group）
+
+兩段式：`preview`（純解析、不落庫）→ 管理者勾選 → `commit`（單一 transaction）。
+輸入一律是**貼進 textbox 的純文字**，沒有檔案上傳端點。
+
+來源有兩種，同一頁以分頁切換：**passwd / shadow / group**（§5.1–5.3）與**試算表**（§5.4）。兩種都能選匯入目標（只建 User，或同時建 Account 並綁定），遇到已存在的 user 都要詢問後才覆寫（§5.5）。
+
+### 5.1 匯入頁：textbox 直接貼上
+
+portal 匯入頁 `/teams/{team}/import`（team admin 以上，§3）有三個 textbox。
+管理者在舊機器上 `cat /etc/passwd`、`sudo cat /etc/shadow`，整份複製貼上即可：
+
+```
+匯入帳號 · team nlplab
+════════════════════════════════════════════════════════
+/etc/passwd
+│ root:x:0:0:root:/root:/bin/bash
+│ daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
+│ alice:x:5001:5001:Alice Wang:/home/alice:/bin/bash
+│ bob:x:5002:5002::/home/bob:/bin/zsh
+
+/etc/shadow
+│ root:*:20000:0:99999:7:::
+│ daemon:*:20000:0:99999:7:::
+│ alice:$y$j9T$Fq3...$Wk1...:20659:0:99999:7:::
+│ bob:!:20400:0:99999:7:::
+│ carol:$6$Xy9...                    ← 第 5 行：欄位數不符
+
+/etc/group（選填）
+│
+
+匯入目標  (•) 只建 User   ( ) 同時建 Account 並綁定      [ 預覽 ]
+```
+
+- 三個 textbox 各自獨立、任一可空。最常見的是只貼 passwd + shadow：group 留空時，
+  每個 user 只會有自己的 user group，primary gid 不是自己 uid 的依 §5.2 第 4 點處理。
+- **整份貼上，不必先過濾**：`root`、`daemon`、`nobody` 這類系統帳號與範圍外的行，
+  preview 會歸為 `skipped_out_of_range`，列出但不可勾。
+- 只貼 passwd、不貼 shadow：全部 user 匯入成**沒有密碼**（hash 為 `!`），但**不鎖定**：仍可用 ssh key 登入，之後由 admin 重設密碼。
+- shadow 行在本次 passwd 找不到同名 user → `orphan_shadow`，列出警告、不可勾。
+  要更新現存 user 的 hash，就連同它的 passwd 行一起貼上，並在 `conflict` 選 `update_password`（§5.5）。
+- passwd 第 2 欄不是 `x` 而是 hash（沒用 shadow 的舊系統）→ 當作該 user 的 hash；
+  兩邊都有時以 shadow 為準。
+- 可以把檔案拖進 textbox：前端用 FileReader 讀成文字填入，仍然是同一個 textbox。
+  後端只收文字，不存在第二條上傳路徑。
+- textbox 一律設 `spellcheck="false"`、`autocomplete="off"`：瀏覽器的雲端拼字檢查
+  會把欄位內容送到第三方，shadow 不能這樣流出去。
+
+**解析容錯**：去 BOM、CRLF → LF、忽略空行與 `#` 開頭的註解行；NIS 相容行（`+`/`-` 開頭）
+略過並警告。欄位數不對的行不會讓整批失敗，而是記為 `parse_error` 並回報「哪個 textbox、第幾行」，
+UI 直接標在該 textbox 旁。
+
+**上限**：三個 textbox 合計 ≤ 1 MiB、≤ 20,000 行，超過回 422；preview 端點有 rate limit。
+
+Preview 的 request 與 response：
+
+```
+POST /api/v1/teams/{team}/import/preview
+{
+  "source": "posix",
+  "passwd": "root:x:0:0:root:/root:/bin/bash\n...\nbob:x:5002:5002::/home/bob:/bin/zsh\n",
+  "shadow": "root:*:20000:0:99999:7:::\n...\ncarol:$6$Xy9...\n",
+  "group":  "",
+  "target": "user_only"
+}
+
+200 OK
+{
+  "plan_digest": "sha256:9f2c...",
+  "items": [
+    {"id": "passwd:1", "username": "root",  "uid": 0,
+     "classification": "skipped_out_of_range", "selectable": false},
+    {"id": "passwd:3", "username": "alice", "uid": 5001,
+     "classification": "new", "action": "create",
+     "hash": {"scheme": "yescrypt", "locked": false}},
+    {"id": "passwd:4", "username": "bob",   "uid": 5002,
+     "classification": "conflict", "action": "skip", "options": ["skip", "update_password", "update_all"],
+     "hash": {"scheme": null, "locked": true},
+     "problems": ["username 已存在（uid 5002）"]}
+  ],
+  "parse_errors": [
+    {"file": "shadow", "line": 5, "reason": "expected 9 fields, got 2"}
+  ]
+}
+```
+
+回應**不回傳 hash 本身**，只回 scheme 與是否鎖定；hash 只留在管理者自己貼上的 textbox 裡。
+
+### 5.2 Preview 分類邏輯
+
+依序處理（三段文字可同時存在，任一可空）：
+
+1. 先解析 group，再 passwd，最後 shadow（hash 依 username 掛回 user）。
+   只差在大寫的名稱（`Alyson`）在三個檔裡一律先轉成小寫——username、shadow 的名稱、群組名稱與成員——所以 shadow 與群組成員仍對得到人；home 照 passwd 寫的（`/home/Alyson`），preview 註明改名。
+2. **passwd 行**：uid ∉ uid ranges → `skipped_out_of_range`（列出但不可勾）；
+   username 已存在 → `conflict`，預設 skip，可改選 `update_password` 或 `update_all`（§5.5）；username 是新的但 uid 被別的 user 佔用 → `conflict`，只能 skip。
+3. **group 行**：
+   - gid ∈ gid ranges → normal group 候選。
+   - gid ∈ uid ranges 且 `name == 某匯入/現存 user 的 username` 且 `gid == 其 uid`
+     → 視為該 user 的 **user group**，members 併入（不另建 group）。
+   - 其他落在 uid ranges 的 → `skipped_out_of_range`。
+4. **user 的 gid**：== 自己 uid ✅；∈ gid ranges 且該 group 本次會存在 ✅；
+   否則提供選項：`remap_to_uid`（預設勾選）或 skip 該 user。
+5. **shadow**：hash 原樣匯入（`$6$`/`$y$`/`$5$` 接受，`$1$` 警告）；
+   空白、`*`、`!`、`!!` 或無 shadow 行 → 沒有密碼（不鎖定）；`!` 加上一個 hash（舊機器上被 `passwd -l` 鎖住）→
+   保留 hash、`locked=true`，解鎖就恢復原密碼。欄位 3（lastchg）換算回 `password_changed_at`。
+6. members 中不存在於 team 的 username → 該成員個別剔除並警告（不整行作廢）。
+7. **匯入目標**：`user_only`（預設）或 `account_and_user`——後者以 username 為 login
+   建 Account 並綁定，匯入的 hash 同時作為兩者密碼；login 已存在 → 該列**只建 User**，preview 附上說明，
+   需要時到 user 頁手動綁定（名字相同不代表是同一個人，不自動綁定別人的帳號）。對已存在的 user 選覆寫時，匯入目標同樣生效（§5.5）。
+
+
+### 5.3 Commit
+
+Preview 不落庫，server 也**不暫存**貼上的內容（shadow hash 不進任何 staging 表或 cache）。
+commit 時前端把同一份文字連同勾選結果再送一次，server 從頭重算：
+
+```
+POST /api/v1/teams/{team}/import/commit
+{
+  "input": {"source": "posix", "passwd": "...", "shadow": "...", "group": "", "target": "user_only"},
+  "plan_digest": "sha256:9f2c...",
+  "decisions": [
+    {"id": "passwd:3", "action": "create"},
+    {"id": "passwd:4", "action": "update_password"}
+  ]
+}
+```
+
+- 按下「預覽」後 textbox 轉唯讀；要改內容得按「修改」回到編輯狀態，preview 隨之清除。
+- server 重新解析、重新分類，算出的 `plan_digest` 必須等於 preview 時的值，否則回 409，UI 提示重新預覽。
+- `plan_digest = SHA-256(source ‖ 正規化後的貼上文字 ‖ 欄位對應 ‖ target ‖ team.serial)`。納入 `team.serial`：
+  preview 之後若有人改了 users / groups / ranges，舊的勾選直接作廢，不會套到過期的分類上。
+- item id 是「textbox:行號」，文字不變 id 就不變；不在 `decisions` 裡的 item 一律不動。
+
+Commit 對每個勾選項執行與手動建立完全相同的 service 函式（同一套驗證路徑，不開後門），
+全部包在一個 transaction，任一 DB 層不變量爆炸即整批回滾。
+
+稽核：`audit_log` 記一筆 `import.commit`（各 username 與 create / update），
+**不記 hash、不記原始文字**；import 端點的 request body 不進 access log。
+
+### 5.4 從試算表貼上
+
+在 Google 試算表選取含標題列的範圍、複製，貼進「試算表」分頁的 textbox。貼上的內容是 TSV
+（欄位以 Tab 分隔），第一列必須是標題：
+
+```
+Username	Your Name	Your Student ID	Phone number	Line ID	Line Display Name	Facebook ID	Telegram ID	Whatsapp ID	電子郵件地址	Note	時間戳記
+alice	王小明	R12922001	0912345678	alice_w	小明		@alicew	無	alice@example.edu	碩二	2023/7/13 下午 1:32:24
+bob	陳大文	R12922002	0987654321	bobchen					bob@example.edu		2023/7/14 上午 9:00:00
+```
+
+欄位依**標題名稱**對應：不看順序、不分大小寫、忽略前後空白。中文標題（姓名、學號、電話、電子郵件地址、備註）也認得。
+
+| 試算表標題 | 存到 | 說明 |
+|---|---|---|
+| Username | `users.username` | 必填；需符合 §2.6 的字元集。只差在大寫的（`Alyson`）轉成小寫，home 保留原本的大小寫（`/home/Alyson`）；其他不合的不自動改寫 |
+| Your Name | `users.full_name` | 建 Account 時也當 `display_name` |
+| Your Student ID | `users.student_id` | |
+| Phone number | `users.phone` | |
+| Email、電子郵件地址 | `users.email` | |
+| Line ID、Line Display Name、Facebook ID、Telegram ID、Whatsapp ID | `users.extra` 的 `line_id`、`line_display_name`、`facebook_id`、`telegram_id`、`whatsapp_id` | user 本人之後可改 |
+| Note、VPN | `users.admin_extra` 的 `note`、`vpn` | 只有 team admin 以上看得到、改得了 |
+| 時間戳記、Timestamp | `users.admin_extra` 的 `submitted_at` | Google 表單自動加的欄，原字串照存 |
+| Expire time、Expire ime、到期日 | `users.admin_extra` 的 `expire_at` | 原字串照存；portal 不會依它停用 user |
+
+- 內容是「無」、「沒有」、「none」、「N/A」、「-」的儲存格當成空白：表單上大家用它表示「沒有」，不該被存成 ID，也不會覆寫現值。
+- Email 不是信箱格式、或欄位太長的儲存格，preview 標出來並略過那一格，該列照常匯入。
+- 認不得的標題在 preview 列為「未對應」，預設忽略；管理者可逐欄指定存到 `extra` 的某個 key。對應結果以 `columns` 隨 request 送出。
+- 試算表沒有密碼。新 user 的 uid 有兩種來源，preview 前選定：
+  - **自動配**（預設）：range 內最小可用，preview 就顯示配到的號碼。
+  - **取自某一欄**（`uid_column`；舊名冊一直拿 Your Student ID 當 uid）：只收數字，開頭的 0 不算
+    （與 `useradd -u` 相同），preview 註明。該欄空白或不是數字的列**不建立**；uid 不在 team 的 uid range 的列歸為 `skipped_out_of_range`、
+    已被別的 user / 群組用掉的列歸為 `conflict`，兩者都不可勾。已存在的 user 不因這一欄改 uid，preview 只提示兩者不同。
+
+  gid = uid，home / shell 用 team 預設（上表大寫的例外），沒有密碼（不鎖定），等第二次貼上再設（§5.6）。
+- 匯入目標選 `account_and_user` 時，Account 的 login = username、`display_name` = Your Name，
+  密碼同樣是空的（無法登入 portal），之後跟著 user 一起設。
+- 分類：`new`；`conflict`（username 已存在，§5.5）；`invalid`（username 空白或不合字元集、uid 欄空白或不是數字，不可勾）；
+  `duplicate`（見下）。
+- 同一個 username（轉小寫後）、或用 uid 欄時同一個 uid 的列**互斥**，item 以 `exclusive_with` 列出彼此。
+  第一列照它原本的預設動作，後面的列歸為 `duplicate`、預設 skip，但可以改勾；改勾時 UI 把同組其他列改成 skip，
+  commit 時同組勾了兩列回 422。
+- 解析：儲存格含 Tab 或換行時 Google 試算表會用雙引號包住，依 TSV 引號規則解開；某列欄位比標題少就補空白，
+  比標題多記為 `parse_error`。整份沒有 Tab 但有逗號時當 CSV 解析。
+- 電話欄若在試算表裡是數字格式，開頭的 0 會不見（`0912…` 變 `912…`）。preview 對這種值給警告，不自動補。
+
+```
+POST /api/v1/teams/{team}/import/preview
+{
+  "source":  "sheet",
+  "sheet":   "Username\tYour Name\t...\nalice\t王小明\t...\n",
+  "columns": {"Lab": "extra.lab"},
+  "uid_column": "Your Student ID",
+  "target":  "account_and_user"
+}
+```
+
+item id 是 `sheet:列號`（標題列是第 1 列）。上限與 §5.1 相同。
+
+### 5.5 已存在的 user：詢問後覆寫
+
+兩種來源遇到 team 裡已有的 username 都歸為 `conflict`，**預設動作是 skip**，不會默默覆寫。
+preview 對每個衝突項附上 `diff`（現值 → 新值；密碼只顯示「會變更」與 scheme），管理者看過再選：
+
+| 來源 | 可選動作 | 覆寫範圍 |
+|---|---|---|
+| 試算表 | `update` | 表中**非空**的基本資料欄位。空白儲存格不會清掉現值；不動 uid、gid、密碼、docker / sudo 屬性 |
+| passwd + shadow | `update_password` | `crypt_hash`、`locked`、`password_changed_at` |
+| passwd + shadow | `update_all` | 上一列再加 uid、gid、home、shell；GECOS 只在 `full_name` 空白時填入 |
+
+- UI 可以整批設定（「已存在的全部：略過／只覆寫密碼／全部覆寫」）再逐列調整；送出前跳確認框，列出將被覆寫的 user 數與 diff。
+- **匯入目標對覆寫同樣生效**。選 `account_and_user` 時：user 尚未綁定 → 建 Account 並綁定，密碼取 user 覆寫後的 hash；
+  已綁定而 Account 還沒有密碼 → 一併設成同一個 hash；已綁定且 Account 已有自己的密碼 → 不動 Account。
+- `update_all` 改 uid 時，user group 由 trigger 連動（§7.3 c），但**節點與 NAS 上既有檔案的擁有者不會跟著變**，diff 會標出這一點。
+  目標 uid 被不在本批的 user 佔用時，該項只能選 `update_password`。
+  commit 先處理 uid 變更（批內互換以 range 內的空號中轉），再建立新 user。
+- 稽核：覆寫記下各欄位的舊值與新值，密碼只記「已變更」。
+
+### 5.6 典型流程：先貼試算表，再貼 passwd + shadow
+
+1. **試算表**分頁貼上名單，目標選 `account_and_user` → 建立 Account + User，帶基本資料，尚無密碼。
+2. **passwd / shadow** 分頁貼上舊機器的兩個檔案 → 名單上的人全部是 `conflict`，整批選 `update_password`
+   （或 `update_all`）→ 密碼寫入 User，也寫入第 1 步建的 Account；舊機器上鎖定的人匯入後維持鎖定。
+   passwd 裡有、名單上沒有的人是 `new`，可以不勾。
+
+要注意 uid：第 1 步預設自動配號，不會等於舊機器上的 uid。舊機器的 uid 若本來就是名冊上的某一欄（例如學號），第 1 步選那一欄當 uid 就對得上（§5.4）。
+舊機器或 NAS 上已有這些人的檔案時，第 2 步要選 `update_all` 把 uid 改回舊值。
+也可以把順序反過來：先貼 passwd + shadow 建 user（uid 直接沿用），再貼試算表以 `update` 補基本資料並建 Account。
+結果相同（有測試對兩種順序逐欄比對），而且不必改 uid。
+
+改 uid 時，目標 uid 若屬於另一個 user，那個人必須在同一批也選 `update_all` 一起搬走，否則 commit 回 422 並說明是誰擋住。
+
+---
+
+## 6. Linux 客戶端
+
+### 6.1 設定
+
+```toml
+# /etc/account-agent/config.toml
+server = "https://portal.example.edu"
+token_file = "/etc/account-agent/token"     # 0600 root
+# ca_file = "/etc/account-agent/ca.pem"    # portal 的憑證不是公開 CA 簽發時才需要
+authorized_keys_mode = "central"            # central | home
+min_users_guard = 1        # 快照 user 數低於此值時拒絕套用（防 server 端誤清空）
+
+[host_groups]              # 屬性 → 本機群組候選，取第一個存在的（§6.3）
+docker = ["docker"]
+sudo   = ["sudo", "wheel"] # Ubuntu 是 sudo，Fedora 是 wheel；這台不接受 sudo 屬性就設成 []
+
+[storage]                  # NAS 上的存放區（§10.4、§10.7）
+provision = true           # 透過這台的 NFS 掛載建立、修正、封存目錄；只使用、不負責建立的節點設 false
+kmod = "auto"              # auto | required | off：把存放區清單交給 portal_nfs
+```
+
+systemd service + timer（如每 2 分鐘，帶 jitter），也可 `account-agent sync --dry-run` 手動跑。
+
+**安裝**（v0.12）：portal 的「機器 token」頁給一行指令，在 Ubuntu 22.04 / 24.04（x86_64）節點上以 root 執行。
+portal 用自己的 CA 時（Caddy `tls internal`），指令先下載 CA、比對頁面上顯示的 sha256，之後只信任這個 CA：
+
+```
+curl -fsSk https://portal/install/files/ca.pem -o /tmp/portal-ca.pem \
+  && echo "<sha256>  /tmp/portal-ca.pem" | sha256sum -c \
+  && curl -fsS --cacert /tmp/portal-ca.pem https://portal/install/node.sh \
+     | sudo bash -s -- --server https://portal --ca /tmp/portal-ca.pem
+```
+
+腳本（`deploy/install-node.sh`）在終端機上詢問 token（不進 shell 歷史），安裝靜態的 `portal-agent`、寫設定檔、
+讓 sshd 讀 `/etc/ssh/authorized_keys.d/%u`、以 DKMS 編譯並載入 `portal_nfs`（用核心自己的編譯器版本），
+先 `--dry-run` 給人確認，再啟用 timer。每個下載都對 `/install/SHA256SUMS` 檢查。再跑一次就是升級，設定檔與 token 保留。
+選項：`--no-kmod`、`--no-provision`、`--token-file`、`--yes`。
+
+`--jobs`（v0.14）給 portal 自己那台，或任何一台掛著 NAS、保留 root 的機器：不同步帳號、不設定 sshd、不裝核心模組，
+只安裝並啟動 `account-agent-jobs.service`（`portal-agent jobs`），負責 NAS 上的工作（§10.8），包含自己掛載 portal 列出的掛載點（沒有 `mount.nfs` 時腳本會裝 `nfs-common`）。任何發行版都可以。裝在 portal 自己那台時，token 可以不經網頁，直接在本機簽發：`portal-server token <team id> <名稱>`（印出一次；稽核紀錄裡沒有帳號）。
+
+portal 提供的路徑都不需登入：`/install/node.sh`、systemd 單元、`/install/SHA256SUMS`、`/install/files/{portal-agent,portal_nfs.tar.gz,ca.pem}`。
+後三個檔案放在 `PORTAL_DOWNLOADS`（預設 `/usr/local/share/account-portal`），由 `deploy/build-downloads.sh` 產生，
+server 升級不必重編 agent。
+
+### 6.2 同步演算法（範圍內合併，非整檔覆蓋）
+
+```
+1. GET snapshot（帶 If-None-Match）；304 → 結束。
+   先看本機檔案裡 agent 自己那幾行的指紋是否與上次相同；被改過就不帶 If-None-Match，重新套用。
+2. 管理集合 M = uid_ranges ∪ gid_ranges ∪ state.last_ranges
+   （state 記上次套用的 ranges：range 縮小後，掉出範圍的舊條目仍要清掉，
+    否則變成無人管理的殭屍帳號）。
+3. passwd/shadow：保留本機所有 uid ∉ M 的行 → 追加快照內全部 user
+   （home/shell 為 null 者用 team 預設展開；locked 者 shadow hash 前綴 "!"，到期日設為 1，連 ssh key 與 cron 一併擋下）。
+   group 同理：保留 gid ∉ M 的行 → 追加快照 groups（user group + normal group）。
+4. 防呆：絕不動 uid/gid < 1000 的行（唯一例外是 §6.3 的群組成員欄）（server 端 range 下限已擋，客戶端再擋一次）；
+   套用前跑內建一致性檢查（重覆 uid、非法字元），失敗即中止不寫。
+   快照裡的名稱與範圍外的本機帳號或群組同名時也中止：那一行不歸 agent 管，只能請人處理。
+5. 原子寫入：同目錄 tempfile → fsync → rename，過程持有 /etc/.pwd.lock（passwd、useradd 用的同一把鎖）；
+   保留 .bak；各檔沿用原本的擁有者與權限（Debian / Ubuntu 的 shadow 是 root:shadow 0640）。
+6. authorized_keys：
+   - central 模式（建議）：寫 /etc/ssh/authorized_keys.d/<username>（root 擁有），
+     sshd_config 設 AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u —— 使用者弄壞不了，
+     agent 也不必碰 home。
+   - home 模式：寫 ~user/.ssh/authorized_keys（處理 chown/0600，home 不存在則跳過）。
+   - locked 的 user 兩種模式都不發 key。
+7. 寫回 state（serial、本次 ranges、agent 那幾行的指紋）。
+```
+
+刪除語意自動成立：user 在 server 端被刪 → 不在快照裡但 uid ∈ M → 合併時自然消失。
+
+### 6.3 主機群組：docker 與 sudo
+
+快照裡每個 user 帶 `host_groups`（§2.8）。agent 寫完 passwd / group 之後處理：
+
+1. 對設定檔 `[host_groups]` 的每個屬性，依序找候選名稱中**第一個存在於本機 `/etc/group` 的群組**。
+   都不存在（例如這台沒裝 Docker）→ 略過並記 log，**不建群組**。
+2. 應有成員 = 快照中帶該屬性的 username。新的成員欄 =（原成員 − agent 上次加進去的人）∪ 應有成員。
+3. 只改該行的成員欄，群組名稱、gid、密碼欄不動；`/etc/gshadow` 有對應行時同步成員欄。
+   這是「不動 gid < 1000 的行」的唯一例外。
+4. agent 把「自己加過誰」記在 state。管理員手動加進群組的本機帳號不在這份紀錄裡，永遠不會被移除；
+   取消屬性或刪除 user 後，下一輪同步就把那個人拿掉。
+5. 候選清單設成 `[]` 的屬性，agent 不處理，並把先前加過的人移除。
+
+群組成員在登入時才生效：新增要重新登入，移除不影響已開啟的 session。
+agent 不寫 sudoers；`sudo` 屬性靠發行版預設的 `%sudo` / `%wheel` 規則生效，sudo 時輸入的是 user 自己的密碼。
+
+---
+
+## 7. 資料庫：SQLite（結論與用法）
+
+### 7.1 選型結論
+
+| 選項 | 評估 |
+|---|---|
+| **SQLite（原生，建議）** | 單一寫入者、admin 操作為主的低寫入量、機器輪詢又被 ETag 消掉——就是 SQLite 的教科書場景。零維運、單檔備份、trigger/FK/STRICT 足以承載全部連動邏輯 |
+| Turso / libSQL | 價值在託管與 embedded replica（多地讀），本系統只有一台 server，徒增網路依賴與 auth 複雜度。日後真要多點讀取再遷移，SQL 相容成本低 |
+| Limbo（Turso 的 Rust 重寫） | 仍 beta，trigger 等特性未完備，**帳號系統不要當白老鼠** |
+
+啟用：`PRAGMA foreign_keys=ON`（每連線）、`journal_mode=WAL`、`synchronous=NORMAL`、
+`busy_timeout=5000`；全表 `STRICT`；寫入用 `BEGIN IMMEDIATE`。
+備份：cron `VACUUM INTO`（每日）＋可選 Litestream 連續複寫到 S3/MinIO。
+
+### 7.2 Schema（節錄核心）
+
+```sql
+CREATE TABLE orgs (
+  id   INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+) STRICT;
+
+CREATE TABLE teams (
+  id            INTEGER PRIMARY KEY,
+  org_id        INTEGER NOT NULL REFERENCES orgs(id) ON DELETE RESTRICT,
+  name          TEXT NOT NULL,
+  serial        INTEGER NOT NULL DEFAULT 0,
+  home_pattern  TEXT NOT NULL DEFAULT '/home/{username}',
+  default_shell TEXT NOT NULL DEFAULT '/bin/bash',
+  registration_mode TEXT NOT NULL DEFAULT 'closed'
+                    CHECK (registration_mode IN ('closed','approval','open')),
+  registration_code TEXT,                  -- 邀請碼，非 NULL 時申請必填
+  UNIQUE (org_id, name)
+) STRICT;
+
+CREATE TABLE team_ranges (
+  id      INTEGER PRIMARY KEY,
+  team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  kind    TEXT NOT NULL CHECK (kind IN ('uid','gid')),
+  lo      INTEGER NOT NULL CHECK (lo >= 1000),
+  hi      INTEGER NOT NULL,
+  CHECK (lo <= hi)
+) STRICT;
+
+CREATE TABLE accounts (
+  id              INTEGER PRIMARY KEY,
+  login           TEXT NOT NULL UNIQUE,
+  password_hash   TEXT NOT NULL,            -- crypt(3) 格式，系統生成 = yescrypt（§8）
+  display_name    TEXT NOT NULL DEFAULT '',
+  is_system_admin INTEGER NOT NULL DEFAULT 0 CHECK (is_system_admin IN (0,1))
+) STRICT;
+
+CREATE TABLE org_admins  (org_id  INTEGER NOT NULL REFERENCES orgs(id)  ON DELETE CASCADE,
+                          account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                          PRIMARY KEY (org_id, account_id)) STRICT;
+CREATE TABLE team_admins (team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                          account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                          PRIMARY KEY (team_id, account_id)) STRICT;
+
+CREATE TABLE registration_requests (
+  id         INTEGER PRIMARY KEY,
+  team_id    INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  username   TEXT NOT NULL,
+  detail     TEXT NOT NULL DEFAULT '{}',    -- 申請時填的基本資料
+  status     TEXT NOT NULL DEFAULT 'pending'
+             CHECK (status IN ('pending','approved','rejected')),
+  decided_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+  decided_at INTEGER,
+  created_at INTEGER NOT NULL
+) STRICT;
+-- 同一 account 對同一 team 僅一筆 pending
+CREATE UNIQUE INDEX reg_one_pending
+  ON registration_requests (team_id, account_id) WHERE status = 'pending';
+
+CREATE TABLE users (
+  id         INTEGER PRIMARY KEY,
+  team_id    INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+  username   TEXT NOT NULL,
+  uid        INTEGER NOT NULL,
+  gid        INTEGER NOT NULL,
+  crypt_hash TEXT NOT NULL DEFAULT '!',     -- crypt(3) 格式，機器登入用
+  locked     INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0,1)),
+  home       TEXT,                          -- NULL → team.home_pattern
+  shell      TEXT,                          -- NULL → team.default_shell
+  password_changed_at INTEGER,
+  full_name  TEXT NOT NULL DEFAULT '',
+  student_id TEXT NOT NULL DEFAULT '',
+  email      TEXT NOT NULL DEFAULT '',
+  phone      TEXT NOT NULL DEFAULT '',
+  extra      TEXT NOT NULL DEFAULT '{}',    -- JSON
+  admin_extra TEXT NOT NULL DEFAULT '{}',   -- JSON：note、vpn …，admin 專用（§2.6）
+  UNIQUE (team_id, username),
+  UNIQUE (team_id, uid)
+) STRICT;
+
+CREATE TABLE groups (
+  id            INTEGER PRIMARY KEY,
+  team_id       INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  name          TEXT NOT NULL,
+  gid           INTEGER NOT NULL,
+  kind          TEXT NOT NULL CHECK (kind IN ('normal','user')),
+  user_id       INTEGER REFERENCES users(id) ON DELETE CASCADE,   -- kind='user' 專用
+  owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,  -- normal group owner
+  UNIQUE (team_id, name),
+  UNIQUE (team_id, gid),
+  CHECK ((kind = 'user') = (user_id IS NOT NULL))
+) STRICT;
+
+CREATE TABLE group_members (
+  group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  user_id  INTEGER NOT NULL REFERENCES users(id)  ON DELETE CASCADE,
+  PRIMARY KEY (group_id, user_id)
+) STRICT;
+-- group_admins 同構
+
+CREATE TABLE ssh_keys (
+  id      INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  key     TEXT NOT NULL,
+  comment TEXT NOT NULL DEFAULT ''
+) STRICT;
+
+CREATE TABLE user_host_groups (            -- docker / sudo 屬性（§2.8）
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  key     TEXT NOT NULL CHECK (key IN ('docker','sudo')),
+  PRIMARY KEY (user_id, key)
+) STRICT;
+
+CREATE TABLE resources (
+  id       INTEGER PRIMARY KEY,
+  name     TEXT NOT NULL,
+  kind     TEXT NOT NULL DEFAULT 'generic' CHECK (kind IN ('generic','storage')),  -- 未來加 'gpu'（§10）
+  org_id   INTEGER REFERENCES orgs(id)   ON DELETE SET NULL,
+  team_id  INTEGER REFERENCES teams(id)  ON DELETE SET NULL,
+  group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL,
+  meta     TEXT NOT NULL DEFAULT '{}'
+) STRICT;
+
+CREATE TABLE machine_tokens (
+  id           INTEGER PRIMARY KEY,
+  team_id      INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  name         TEXT NOT NULL,
+  token_hash   BLOB NOT NULL UNIQUE,       -- SHA-256(token)
+  last_used_at INTEGER,
+  revoked_at   INTEGER
+) STRICT;
+
+CREATE TABLE audit_log (
+  id         INTEGER PRIMARY KEY,
+  at         INTEGER NOT NULL,
+  account_id INTEGER,
+  action     TEXT NOT NULL,
+  target     TEXT NOT NULL,
+  detail     TEXT NOT NULL DEFAULT '{}'
+) STRICT;
+```
+
+### 7.3 Trigger：讓 DB 自動處理連動（你提的 user group 連動就在這）
+
+CHECK 不能含子查詢，跨表不變量一律用 trigger `RAISE(ABORT, ...)`：
+
+```sql
+-- (a) uid 必須落在 team 的 uid ranges 內（groups 的 gid 檢查同構）
+CREATE TRIGGER users_uid_in_range
+BEFORE INSERT ON users BEGIN
+  SELECT RAISE(ABORT, 'uid out of managed_uid_range')
+  WHERE NOT EXISTS (SELECT 1 FROM team_ranges
+                    WHERE team_id = NEW.team_id AND kind = 'uid'
+                      AND NEW.uid BETWEEN lo AND hi);
+  -- gid：等於自己的 uid，或同 team 某 normal group 的 gid
+  SELECT RAISE(ABORT, 'invalid primary gid')
+  WHERE NEW.gid <> NEW.uid
+    AND NOT EXISTS (SELECT 1 FROM groups
+                    WHERE team_id = NEW.team_id AND gid = NEW.gid
+                      AND kind = 'normal');
+END;   -- BEFORE UPDATE OF uid, gid 版本同構，但放行「gid 仍等於舊 uid」的過渡狀態：
+      -- 改 uid 時 trigger (c) 緊接著會把 gid 帶到新 uid
+
+-- (b) 建 user 自動建 user group（連動核心）
+CREATE TRIGGER users_create_user_group
+AFTER INSERT ON users BEGIN
+  INSERT INTO groups (team_id, name, gid, kind, user_id, owner_user_id)
+  VALUES (NEW.team_id, NEW.username, NEW.uid, 'user', NEW.id, NEW.id);
+END;
+
+-- (c) username / uid 變更 → user group 連動改名改號；原 gid==舊 uid 的一併跟上
+CREATE TRIGGER users_sync_user_group
+AFTER UPDATE OF username, uid ON users BEGIN
+  UPDATE groups SET name = NEW.username, gid = NEW.uid WHERE user_id = NEW.id;
+  UPDATE users  SET gid = NEW.uid
+   WHERE id = NEW.id AND gid = OLD.uid AND NEW.uid <> OLD.uid;
+END;
+
+-- (d) user 還活著就不准動它的 user group；user 刪除的 CASCADE 則放行
+--     （CASCADE 執行時父列已先移除，EXISTS 為假 → 通過。以整合測試釘死此行為）
+--     刪 team 的 CASCADE 可能先刪到 groups，這時 user 還在，所以 team 已不存在時也放行
+CREATE TRIGGER user_group_no_delete
+BEFORE DELETE ON groups
+WHEN OLD.kind = 'user'
+ AND EXISTS (SELECT 1 FROM users WHERE id = OLD.user_id)
+ AND EXISTS (SELECT 1 FROM teams WHERE id = OLD.team_id) BEGIN
+  SELECT RAISE(ABORT, 'user group lifecycle is bound to its user');
+END;
+
+--     user 還在時不可變，唯一例外是 gid 跟著 user 的 uid 走（trigger c）。
+--     刪 user 時 owner 會先被 SET NULL 再 CASCADE 刪除，此時父列已不存在 → 放行
+CREATE TRIGGER user_group_immutable
+BEFORE UPDATE OF gid, kind, user_id, owner_user_id ON groups
+WHEN OLD.kind = 'user'
+ AND EXISTS (SELECT 1 FROM users WHERE id = OLD.user_id)
+ AND (NEW.kind <> 'user'
+      OR NEW.user_id IS NOT OLD.user_id
+      OR NEW.owner_user_id IS NOT OLD.owner_user_id
+      OR NEW.gid <> (SELECT uid FROM users WHERE id = OLD.user_id)) BEGIN
+  SELECT RAISE(ABORT, 'user group is immutable');
+END;
+
+-- (e) range 兩兩不相交（不分 kind），縮小時不得遺留現存 uid/gid
+CREATE TRIGGER ranges_no_overlap
+BEFORE INSERT ON team_ranges BEGIN
+  SELECT RAISE(ABORT, 'ranges overlap')
+  WHERE EXISTS (SELECT 1 FROM team_ranges
+                WHERE team_id = NEW.team_id
+                  AND NOT (hi < NEW.lo OR lo > NEW.hi));
+END;
+
+-- (f) group 成員必須同 team
+CREATE TRIGGER members_same_team
+BEFORE INSERT ON group_members BEGIN
+  SELECT RAISE(ABORT, 'member must be in the same team')
+  WHERE (SELECT team_id FROM groups WHERE id = NEW.group_id)
+     <> (SELECT team_id FROM users  WHERE id = NEW.user_id);
+END;
+
+-- (g) resource 範圍鏈（不能跨）
+CREATE TRIGGER resources_scope_chain
+BEFORE UPDATE OF org_id, team_id, group_id ON resources BEGIN
+  SELECT RAISE(ABORT, 'group not in resource team')
+  WHERE NEW.group_id IS NOT NULL
+    AND (SELECT team_id FROM groups WHERE id = NEW.group_id)
+        IS NOT NEW.team_id;
+  SELECT RAISE(ABORT, 'team not in resource org')
+  WHERE NEW.team_id IS NOT NULL
+    AND (SELECT org_id FROM teams WHERE id = NEW.team_id)
+        IS NOT NEW.org_id;
+END;   -- BEFORE INSERT 同構。UPDATE 版另外放行一個過渡狀態：刪 team 時 team_id 先被 SET NULL、
+      -- group_id 稍後才隨 group 清掉；這時 group 所屬的 team 已不存在
+
+-- (h) serial 遞增（users/groups/group_members/ssh_keys/user_host_groups/team_ranges 的 I/U/D 各一，形如）
+CREATE TRIGGER users_bump_serial
+AFTER INSERT ON users BEGIN
+  UPDATE teams SET serial = serial + 1 WHERE id = NEW.team_id;
+END;
+```
+
+分工原則：**app service 層是唯一寫入路徑**（好報錯、好測試、能寫 audit log），
+trigger 是保底防線——任何 bug 或手滑的 SQL 都撞不破不變量。
+「刪 normal group 時有 user 以其為 primary gid 則拒絕」這類需要 force 分支的邏輯放 app 層。
+
+---
+
+## 8. 安全性
+
+- 全站 TLS（快照含 shadow hash）；HSTS。
+- 密碼一律 crypt(3) 格式，**系統生成（註冊、改密碼、admin 重設）= yescrypt `$y$`**，
+  Account 與 User 同一套。驗證／匯入認得 `$y$`/`$6$`/`$5$`（`$1$` 匯入警告、登入拒絕）；
+  Account 以舊格式 hash 登入成功後透明 rehash 升級成 `$y$`
+  （User 的 hash 拿不到明文，於下次改密碼時升級）。
+- `$y$` 相容性：需 libxcrypt（Debian 11+ / Ubuntu 20.04+ / RHEL 9 / Fedora / Arch 皆可）；
+  CentOS 7、Alpine（musl）的 crypt 不認得 `$y$`——這類舊機器密碼登入會失效
+  （ssh key 不受影響），必要時見 §11 的降級開關。
+- 登入與改密碼 rate limit；改密碼要求舊密碼；admin 重設走另一權限。
+- Machine token 僅存 hash、可撤銷、稽核 last_used；一台機器一枚 token。
+- 所有寫入記 `audit_log`（誰、何時、對誰、做了什麼）。
+- 匯出欄位字元集白名單（見 §2.6，防 passwd/group 行注入）。
+- 匯入貼上的 shadow 文字只存在於該次 request：不暫存、不寫 log、audit 不記 hash，preview 回應也不回傳 hash；textbox 關閉 spellcheck／autocomplete（§5.1、§5.3）。
+- `docker` / `sudo` 屬性等同節點的 root：只有 team admin 以上能設、變更記 audit、匯入與自助註冊設不了，節點可在 agent 設定拒收（§2.8、§6.3）。代價要講清楚：portal 一旦被攻破，接受這些屬性的節點等於交出 root。
+- 客戶端以 root 執行：JSON 嚴格解析、絕不觸碰 uid/gid < 1000（§6.3 的成員欄除外）、min_users_guard 防誤清空。
+
+---
+
+## 9. 程式架構（OOP）與技術選型
+
+### 9.1 Workspace 佈局與依賴方向
+
+```
+portal/
+├── portal-types/    # wire 型別：snapshot JSON、API DTO（serde；server/agent 共用）
+├── portal-core/     # 領域層：value objects、entities、services、ports —— 零 IO、零 SQL
+├── portal-server/   # adapters：axum handlers、SQLite repos、session、static assets
+├── portal-agent/    # Linux 客戶端（只依賴 portal-types）
+└── portal-nasd/     # NAS daemon，Linux / FreeBSD（只依賴 portal-types，§10.4）
+```
+
+依賴單向：`server → core → types`、`agent → types`。
+core 不認識 axum 與 rusqlite，一切 IO 以 trait（port）反轉——
+整個領域邏輯（含註冊審核、匯入、權限矩陣）用 in-memory 假 repo 就能單元測試。
+
+### 9.2 領域層設計
+
+**Value objects（`core::vo`）——「建構即驗證」，非法值造不出來：**
+
+```
+Username / GroupName    字元集驗證（§2.6 的 regex 唯一居所）
+Uid / Gid               newtype(u32)
+IdRange { lo, hi }      contains() / overlaps()
+RangeSet                多段 range 的集合運算（§2.3 全部規則住這裡）
+CryptHash               解析 $y$/$6$/$5$/$1$ 與鎖定形式；scheme() / is_locked()
+HashScheme              Yescrypt | Sha512 | Sha256 | Md5Legacy
+```
+
+**Entities（`core::entity`）：**
+
+```
+Org / Team / Account / User / SshKey / Resource /
+MachineToken / RegistrationRequest
+enum HostGroup { Docker, Sudo }          // §2.8；User.host_groups: Set<HostGroup>
+
+Group { id, team_id, name, gid, kind: GroupKind }
+enum GroupKind {
+    User   { user_id: UserId },          // gid==uid、不可刪、owner 固定
+    Normal { owner: Option<UserId> },
+}
+```
+
+user group 用 sum type 而非繼承：兩者的差異是「規則」不是「多型行為」，
+`match kind` 讓每條規則有唯一居所，「改 user group 的 owner」這種操作在型別上就寫不出來。
+`RegistrationRequest.status` 同理：`Pending | Approved { user_id } | Rejected { reason }`。
+
+**密碼（`core::password`）：**
+
+```
+trait PasswordHasher   { fn hash(&self, plain: &str) -> CryptHash }
+trait PasswordVerifier { fn verify(&self, hash: &CryptHash, plain: &str) -> VerifyResult }
+
+YescryptHasher      // 唯一的生成實作（Account 與 User 共用）
+CryptVerifier       // 多格式驗證：$y$ / $6$ / $5$ / $1$
+
+PasswordPolicy {
+    hasher:          YescryptHasher,
+    login_accepts:   [$y$, $6$, $5$],       // $1$ 登入拒絕
+    import_accepts:  [$y$, $6$, $5$, $1$],  // $1$ 匯入警告
+    rehash_on_login: true,                  // 舊格式登入成功 → 透明升級 $y$
+}
+```
+
+實作建議：FFI 綁 libxcrypt 的 `crypt_r`（server 反正跑 Linux，所有格式一次到位）；
+純 Rust 的 yescrypt crate 存在但成熟度先驗證再信。trait 隔離讓這個選擇可事後替換。
+
+**權限（`core::authz`）——唯一判定點：**
+
+```
+Actor { account_id, is_system_admin,
+        org_admin_of: Set<OrgId>, team_admin_of: Set<TeamId>,
+        posix_users: Vec<(TeamId, UserId)> }
+
+enum Action { CreateTeam{org}, SetRanges{team}, CreateUser{team},
+              DecideRegistration{team}, SetHostGroups{team}, EditMembers{group},
+              EditGroupAdmins{group}, ChangeOwnPassword{user}, … }
+
+fn authorize(actor: &Actor, action: Action) -> Result<(), Forbidden>
+```
+
+§3 的權限矩陣＝這個函式的 match 表，一格對一個 arm，直接寫表格驅動測試。
+handler 一律先組 Actor 再呼叫 service；service 進門第一行就是 `authorize`。
+
+**Ports（`core::ports`，trait；SQLite 實作在 server）：**
+
+```
+OrgRepo / TeamRepo / UserRepo / GroupRepo / AccountRepo /
+RegistrationRepo / TokenRepo / AuditSink
+Tx      // unit of work：一個 use case = 一個 transaction
+```
+
+**Services（`core::service`）——唯一寫入路徑：**
+
+```
+AuthService          login（CryptVerifier 多格式 + rehash_on_login）、session
+RegistrationService  apply / approve / reject（§2.7）
+OrgService / TeamService（含 ranges；改 range 走 RangeSet 驗證）
+UserService          create（UidAllocator 配號）/ update / delete /
+                     reset_password / bind_account / set_host_groups
+GroupService         CRUD、members / admins / owner（規則 match 在 GroupKind 上）
+SelfService          改密碼 / ssh keys / metadata 白名單
+ImportService        preview(input) → ImportPlan／commit(input, digest, decisions)：
+                     commit 重新 plan 並比對 digest（§5.3）
+SyncService          組 snapshot、serial / ETag
+TokenService         簽發（明文一次）/ 撤銷 / 驗證
+```
+
+**匯入（`core::import`，純函式無 IO）：**
+
+```
+enum ImportInput {                      // portal-types DTO，就是匯入頁的兩個分頁
+    Posix { passwd, shadow, group: String, target },
+    Sheet { sheet: String, columns: ColumnMap, target },
+}
+PasswdFile / ShadowFile / GroupFile     // 逐行解析器（容錯、行號回報）
+SheetFile                               // TSV / CSV 解析，標題列 → ColumnMap（§5.4）
+ImportPlan { digest, items: Vec<ImportItem>, parse_errors }   // 就是 preview 的回傳值
+ImportItem { id: ItemRef, source, classification, chosen_action: ItemAction,
+             diff: Vec<FieldDiff>, problems }
+enum ItemAction { Create, Skip, Update, UpdatePassword, UpdateAll }   // §5.5
+ItemRef { file: SourceFile, line: u32 }          // 序列化為 "passwd:3"、"sheet:2"
+enum ImportTarget { UserOnly, AccountAndUser }   // §5 的匯入目標
+
+fn plan(input: &ImportInput, team: &TeamView) -> ImportPlan
+    // preview 與 commit 共用同一個函式，兩邊的分類結果不可能不一致
+```
+
+### 9.3 分層原則
+
+- **Handler 極薄**：parse DTO → 組 Actor → 呼叫 service；`DomainError` enum 對
+  HTTP status 的映射只寫一次。
+- **ImportService::commit 逐項呼叫 UserService / GroupService 的同一批方法**——
+  §5「批量與手動同一條驗證路徑」的承諾直接由呼叫圖保證。
+- **RegistrationService 不自己建 user**：approve = authorize + `UserService::create`
+  （bind account）+ 複製 Account hash 為 User 初始 hash + 標記 request——
+  沒有第二條建帳號的路。
+- **DB trigger（§7.3）依然保留**：service 是第一道，trigger 是保底；
+  兩邊規則同源（都出自 §2.4 不變量表），整合測試對著不變量表逐條打。
+
+### 9.4 技術選型
+
+- **Server**：Rust，`axum` + `rusqlite`（或 `sqlx` sqlite）+ `tower` middleware；
+  migration 用 `refinery` 或 sqlx migrate。前端是一個網頁加一支原生 JavaScript，
+  編進 server binary：沒有建置步驟、沒有外部套件，只呼叫 Management API，權限全由 service 判斷。
+  （v0.10 前寫的是 `askama` SSR + htmx；API 先完成了，網頁直接當它的客戶端，就不必為每個表單
+  再寫一份 server 端處理。）
+- **Client**：Rust static binary（musl；agent 只寫 hash 字串進 shadow、不驗證密碼，
+  musl 無 yescrypt 不影響 agent 本身），依賴 `portal-types`——
+  快照序列化/反序列化同一份型別，天然不漂移。
+- 部署：server 單 binary + 單 `.db` 檔 + systemd；client 單 binary + timer。
+
+## 10. 資源：Storage 與存放區
+
+資源分兩層：admin 註冊的**資源池**（目前只有 storage，未來加 GPU），以及資源池上一棵**存放區**的樹，
+每個存放區歸屬於一個 group。權限走純 POSIX：一個存放區就是一個目錄，只屬於一個 group，不使用 ACL。
+
+v0.13 起，storage 底下每一層都是同一種東西。之前是三種：系統自動建的模板目錄、存放區、子分區，
+層數固定，位置由模板決定；現在分區、分類、專案、`preprocessed/` 都是存放區，層數不限，位置就是在樹上建立它的地方。
+
+### 10.1 概念
+
+| 概念 | 定義 |
+|---|---|
+| **Storage** | `resources` 表 `kind='storage'` 的一列，以 **NAS 上的位置**登記：位址加路徑，例：`10.0.0.7` 與 `/mnt/MainPool/Storage`。運算節點把它掛在哪裡由各節點決定，portal 不記錄。必須綁定單一 team：不同 team 的 gid range 可以重疊，共用一台 NAS 會撞號。它是樹的根，自己沒有 group |
+| **專案** | 就是 group（網頁上稱「專案群組」，強調一個專案 = 一個群組）。一般 user 可以自建並成為 owner 與第一個成員，gid 自動配號；每人可擁有的 group 數受 `teams.max_owned_groups` 限制（預設 10），避免耗盡 gid range |
+| **存放區**（volume） | 樹上的一個節點，也就是 NAS 上的一個目錄。每一個都屬於一個 group，有自己的讀寫權限，以及「誰能在它底下建立下層」。路徑是上層的路徑加自己的名稱，例：`Dataset/Audio/AVSR` |
+| **分區、分類** | 不是另一種東西，只是慣用的稱呼：管理員建在 storage 第一層的存放區（`Dataset`、`ModelWeight`、`Code`、`Other`）叫分區，分區底下用來歸類的（`Audio`、`Image`、`LLM`）叫分類。它們屬於一個管理用的 group（例：`lab-admin`），那個 group 的 owner 與 admins 就是能調整結構的人 |
+| **模板** | `volume_templates` 的資料列：建立存放區時連同建立哪些下層。它不決定存放區放在哪裡。可以不用 |
+
+使用情境：
+
+```
+10.0.0.7:/mnt/MainPool/Storage/        storage：只有 team admin 能建第一層
+├── Dataset/         lab-admin         不開放；下層預設模板 dataset
+│   ├── Audio/       lab-admin         開放其他人建立下層
+│   │   └── AVSR/    avsr              ← 一般使用者建的，套 dataset 模板
+│   │       ├── raw/
+│   │       └── preprocessed/          開放建立下層，預設歸建立者自己
+│   │           └── alice/   alice（user group）
+│   └── Image/  Text/  Other/
+├── ModelWeight/     lab-admin         不開放；下層預設模板 model-weight
+│   └── LLM/         lab-admin         開放其他人建立下層
+│       └── Llama-3.1/   llama-3-1
+│           └── adapters/              開放建立下層，預設歸建立者自己
+│               └── bob/     bob
+└── Code/            lab-admin         開放其他人建立下層；不套模板
+    └── AVSR/        avsr
+```
+
+### 10.2 權限模型
+
+**讀寫**：每個存放區有 `group`、`group_mode`（`ro` / `rw`）、`other_mode`（`none` / `ro` / `rw`）。
+對應到目錄就是 `root:<group>` 加權限位元：
+
+| 位元 | 值 |
+|---|---|
+| 特殊位元 | setgid 一律設（新檔案繼承 group）；底下有存放區的目錄再加 sticky |
+| owner（固定 root） | `rwx` |
+| group | `ro` → `r-x`，`rw` → `rwx` |
+| other | `none` → `---`，`ro` → `r-x`，`rw` → `rwx` |
+
+- **有效權限**：`user ∈ group → group_mode，否則 other_mode`。POSIX 對 group 成員只看 group 位元，
+  所以強制 `other_mode ≤ group_mode`。portal 用同一個函式顯示「我對每個存放區的權限」。
+- **「所有人」就是 other 位元**，沒有 Everyone 群組。共享對象一律在 group 成員裡設定。
+- **不同群組要不同權限**：在底下另建一個存放區，或另建一個 group。一個目錄不能同時給兩個 group 不同權限。
+- **預設值**：群組成員可讀寫；其他人照群組的可見度。歸個人 user group 的存放區沒有可見度，其他人的權限照上一層。
+- **群組的可見度**（v0.12）：`public`（公開）、`public_read`（公開可讀，預設）、`private`（私密），
+  同時是該群組存放區 `other_mode` 的**預設值與上限**，分別是 `rw`（不超過 group_mode）、`ro`、`none`。
+  改成更嚴格時，該群組所有未封存的存放區一起降下來；會讓別的群組放在底下的存放區走不到時，拒絕這次修改。user group 沒有上限。
+  （v0.13 起上限只看存放區自己的 group，不再看上層的 group：上層其他人進不去時，下層本來就受下一條限制。）
+- **必須走得到**：上層 `other_mode = none` 時，下層只能用同一個 group，或上層 group 某個成員自己的 user group（那位成員以成員身分進得了上層）。
+- **sticky bit**：底下有存放區的目錄加 sticky，成員無法改名或刪除那些目錄；
+  副作用是該目錄這一層成員只能刪自己的檔案，子目錄內不受影響。
+
+**建立下層**：和讀寫分開的權限，每個存放區各自設定，storage 本身也有一份。
+
+| 設定 | 內容 |
+|---|---|
+| `child_policy` | 誰能在這裡建立下層：`managers`（預設，只有管理它的人）、`members`（加上 group 成員）、`everyone`（加上 team 內所有人）。網頁上是成員、其他人各一個勾選。storage 只有 `managers`（team admin）與 `everyone` |
+| `child_owner` | 在這裡建立的存放區預設歸誰：`project`（建立時選一個 group 或當場新建，預設）或 `creator`（建立者自己的 user group）。只是預設值 |
+| `child_template` | 在這裡建立時預設套用的模板，可以是空的（§10.3）|
+
+要建立一個存放區，兩個條件都要成立：
+
+1. **這個位置允許**：team admin、上層 group 的 owner 或 admin 一律可以；其他人看 `child_policy`。
+2. **能代表它要歸屬的 group**：自己的 user group、自己是 owner 或 admin 的 group，或當場新建的 group
+   （同一個請求裡建立，建立者是 owner，算進 `max_owned_groups`；存放區建不成時 group 也不會留下）。team admin 可以指定任何 group。
+   一般成員不能替 group 建立：要嘛當場開自己的專案，要嘛建在自己名下。
+
+其他規則：
+
+- **可寫但沒開放建立下層**：成員只能直接 `mkdir`，目錄屬於這個存放區的 group（setgid 與核心模組保證），不是一個獨立的存放區。
+- **唯讀，可建立下層**：`group_mode = ro` 加上開放。NAS 上目錄是 `r-x`，不能直接在裡面放檔案，只能放在自己建的下層裡。
+  下層目錄由 agent 以 root 建立（§10.4），所以上層不需要對這些人開放寫入。
+- `everyone` 只能用在其他人進得去的存放區（`other_mode ≠ none`）。之後其他人進不去了（改成 `none`，或 group 改成私密），自動降成 `members`。
+- **誰管理一個存放區**：它自己 group 的 owner 與 admins，以及 team admin。上層的管理者管不到別的 group 建在底下的存放區。
+  owner 與 admin 的差別：把存放區轉給別的 group 要兩邊的 owner（或 team admin），admin 不行。
+
+### 10.3 模板
+
+模板是一份 JSON，只描述建立存放區時**連同建立的下層**。建立時複製套用，之後修改模板不影響既有存放區：
+
+```
+{ "key": "dataset", "name": "Dataset", "group_mode": "rw",
+  "subs": [
+    {"name": "raw", "group_mode": "rw"},
+    {"name": "preprocessed", "group_mode": "rw",
+     "children": {"create": "everyone", "owner": "creator"}}
+  ] }
+```
+
+- `subs` 可以再帶自己的 `subs`，最多 4 層。連同建立的下層和新存放區同一個 group；其他人的權限照可見度，且不會比上一層寬。
+- `children` 是那一層的「建立下層」設定：`create` 對應 `child_policy`，`owner` 對應 `child_owner`。私密 group 套用時，`everyone` 變成 `members`。
+- **預設套哪個模板**：建立時可以任選模板或不用。沒指定時，位置有開放建立下層（`child_policy ≠ managers`）就套它的 `child_template`，
+  沒開放就不套。所以管理員在 `Dataset` 底下建分類 `Audio` 時不會多出 `preprocessed/`，使用者在 `Audio` 底下建專案時會。
+- **往下傳**：不套模板建出來的存放區，`child_template` 沿用上層的（可改）。在 `Dataset` 設一次 `dataset`，底下的分類都跟著用。
+  套模板建出來的，照模板寫的：預設沒有 `child_template`。被刪掉的模板不再是任何地方的預設。
+- **路徑建立時定案**：上層的路徑加名稱，裡面沒有 group。之後 group 改名，或把存放區改給別的 group，目錄都不搬。
+- **名稱在同一個上層底下只能用一次**，不分 group，先建先得，重複時 portal 拒絕建立。網頁預設填 group 的名稱。
+  封存的存放區目錄還在 NAS 上，名稱仍然被佔用（封存與解除見 §10.4、§10.6）。
+- 名稱是一個目錄名，可以有大寫、中文、中間的空白。不允許：空字串、以 `.` 開頭、
+  含 `/` 或控制字元、頭尾有空白、超過 255 位元組。
+- 模板由 system / org admin 維護，新增只要多一列。
+- 兩筆預設模板：`dataset` 帶 `raw/` 與 `preprocessed/`，`model-weight` 帶 `adapters/`。
+  **`preprocessed/` 與 `adapters/` 預設 team 內所有人都能建立下層，歸建立者自己**：例如大家都能讀 Llama 的權重，各自在 `adapters/` 底下開自己的存放區做微調。
+
+### 10.4 目錄的建立與維護
+
+NAS 上的目錄要有人以 root 建立並設定 group 與權限。有兩種做法，**目前採用節點端**；
+NAS 端 daemon 保留給不能在節點裝核心模組的環境。
+
+**節點端：`portal-agent` 加 `portal_nfs`**
+
+NAS 上不裝任何東西。NAS 的匯出對所有運算節點保留 root（§10.5），每個節點的 agent 透過自己的 NFS 掛載操作：
+
+1. **建立目錄**：使用者在 portal 新增存放區後，各節點的 agent 在下一輪同步看到，
+   以 root 執行 `mkdir`、`chown root:<gid>`、`chmod`，上層先於下層。每一層都是存放區，所以沒有需要另外建立的中間目錄。
+   多個節點會同時做同一件事：目錄已存在就不重建，
+   但仍然檢查擁有者、group、權限，不對就改正，所以中途失敗的那一次不會留下錯的目錄。
+   封存也由 agent 做：`chown root:root` 加 `chmod 000`，**永不刪資料**。解除封存後，下一輪把擁有者與權限改回來。
+2. **寫入節點清單**：把每個未封存的存放區寫成 NAS 上的完整位置，交給核心模組（§10.7）。
+3. **之後由模組維持**：使用者建檔、`chmod`、`chgrp`、搬移的當下，模組就套用所屬節點的 group 與權限，
+   不需要定期掃描。
+
+agent 用 storage 的位址與路徑在本機的掛載表裡找到掛載點。這個節點沒掛該 storage 時略過建立目錄，清單照寫。
+帳號不需要同步到 NAS：NAS 只看請求裡的數字 uid 與 gid，使用者屬於哪些 group 由節點判斷。
+
+agent 以 root 在使用者寫得到的目錄裡操作，所以每一步都相對於已開啟的目錄進行，遇到符號連結一律拒絕並回報。
+storage 的根目錄本身由管理員建立，不存在時 agent 不建立任何東西。只使用、不負責建立目錄的節點，
+在 agent 設定把 `provision` 關掉（§6.1）。模組的清單每一輪都比對，因為模組重新載入後清單是空的。
+
+代價：任何一台節點的 root 都等於 NAS 上資料的 root，有 `sudo` 屬性（§2.8）的使用者因此能讀寫所有人的資料。
+不能接受時，改成只對一台管理節點保留 root，目錄只由那台建立。
+
+**NAS 端：daemon（`portal-nasd`）**
+
+跑在 NAS 上的單一 binary（Synology = Linux，TrueNAS Core = FreeBSD），只依賴 `portal-types`。
+輪詢 `GET /sync/v1/storage`（storage token，ETag = team serial），做三件事：
+
+1. **同步帳號與群組**，讓 NAS 能在伺服器端查使用者的群組（§10.5）。
+   - 不直接改 `/etc/passwd`、`/etc/group`：兩台都是設備型系統，手改會被蓋掉。
+     TrueNAS 走 `midclt` API，Synology 走 `synouser` / `synogroup`，以 `AccountBackend` trait 隔開。
+   - 建出來的帳號一律鎖定、不可登入、沒有 home。快照不含 hash 與 ssh key。
+   - 只動 team ranges 內的 id；與 NAS 既有本機帳號撞名或撞號 → 跳過該筆並回報。
+   - 同步後清掉 NAS 的群組快取，成員異動才會立刻生效。
+2. **建立目錄**：`mkdir`、`chown root:<gid>`、`chmod`，上層先於下層。封存是 `chown root:root` 加 `chmod 000`，
+   **永不刪資料**；清除由 admin 手動處理。
+3. **修正權限**：定期掃描（預設 10 分鐘）。group 不對就 `chgrp`；group / other 權限位元補到
+   至少等於存放區設定（只加不減）；目錄補 setgid。`mv`、`cp -p`、`rsync -p` 帶進來的都靠它。
+
+修正是協作便利，不是安全邊界：檔案擁有者可以再把權限改回去，下次掃描會再修。
+
+快照與回報：
+
+```
+GET /sync/v1/storage
+Authorization: Bearer aps_xxxxxxxx
+If-None-Match: "57"
+
+{
+  "serial": 57,
+  "storage": {"name": "nas07"},
+  "users":  [{"username": "alice", "uid": 5001, "gid": 5001}],
+  "groups": [{"name": "alice",    "gid": 5001, "members": []},
+             {"name": "llm-proj", "gid": 6501, "members": ["alice", "bob"]}],
+  "volumes": [
+    {"id": 10, "path": "Dataset",                                         "gid": 6500, "mode": "3775", "state": "active"},
+    {"id": 11, "path": "Dataset/Audio",                                   "gid": 6500, "mode": "3775", "state": "active"},
+    {"id": 12, "path": "Dataset/Audio/imagenet",                          "gid": 6501, "mode": "3775", "state": "active"},
+    {"id": 13, "path": "Dataset/Audio/imagenet/raw",                      "gid": 6501, "mode": "2775", "state": "active"},
+    {"id": 14, "path": "Dataset/Audio/imagenet/preprocessed",             "gid": 6501, "mode": "3775", "state": "active"},
+    {"id": 15, "path": "Dataset/Audio/imagenet/preprocessed/alice-224px", "gid": 5001, "mode": "2775", "state": "active"}
+  ]
+}
+```
+
+daemon 套用後 `POST /sync/v1/storage/status` 回報已套用的 serial 與問題列表，portal 顯示在 storage 頁。
+
+### 10.5 NAS 與運算節點設定
+
+**節點端做法的匯出設定**
+
+- 對運算節點的網段保留 root：Linux 與 Synology 是 `no_root_squash`，TrueNAS 是 Maproot User 設為 `root`。
+- NAS 不要在伺服器端查群組（Linux NFS 服務的 `--manage-gids`、TrueNAS 的「Support >16 groups」），
+  除非 NAS 上有同一份帳號。開著的話 NAS 會丟掉請求帶來的附加群組，改用自己查到的。
+- NFSv4 用數字 id：TrueNAS 勾「NFSv3 ownership model for NFSv4」；Linux 客戶端預設就是。
+
+下面 TrueNAS Core 與 Synology 兩段是 NAS 端 daemon 做法的設定。
+
+**TrueNAS Core（NFSv4）**
+
+- 勾「Support >16 groups」，不勾「NFSv3 ownership model for NFSv4」（兩者在介面上互斥）。
+- 這是名稱對應模式：運算節點 `/etc/idmapd.conf` 的 `Domain` 要和 TrueNAS 的 NFSv4 網域一致。
+- 上線順序：先讓 daemon 同步完帳號 → 確認網域一致 → 再切換上面兩個選項。
+  順序反了，檔案會全部顯示成 `nobody`。
+- 可選：在 Tunables 加 `vfs.nfsd.enable_stringtouid=1`、`vfs.nfs.enable_uidtostring=1`
+  保留數字模式。這是介面不允許的組合，TrueNAS 升級後要重新驗證。
+
+**Synology（NFSv3）**
+
+- 需要開啟伺服器端查群組（Linux NFS 服務的 `--manage-gids`）。DSM 有沒有介面選項、
+  系統更新後會不會被還原，**待實機驗證**。
+- 開不了時的退路：節點裝 `portal_nfs`（§10.7），或設 `teams.max_groups_per_user`（建議 12），portal 拒絕超額加入。
+  NFS 預設只帶 16 個附加群組，節點本機群組也會佔名額。
+
+**運算節點**
+
+- NAS 照常掛載（fstab / autofs，不在 portal 管理範圍），掛在哪個路徑都可以：portal 與核心模組認的是 NAS 上的位置（§10.1、§10.7）。
+- umask 設 002（`pam_umask`）。每個 user 都有自己的 user group，所以 home 不會變成別人可寫。
+- 容器內預設 umask 是 022，要另外設；沒設的話靠 daemon 事後修正。
+
+**daemon 啟動**：試跑可以放 tmux；正式使用改成開機自動啟動
+（TrueNAS 的 Init Script、Synology 的排程任務），否則 NAS 重開後同步會停掉。
+
+### 10.6 權限、API、Schema
+
+| 能力 | 誰可以 |
+|---|---|
+| 註冊 storage（名稱、位址、路徑）、維護模板 | system、org admin |
+| 設定 storage 第一層的 `child_policy`、`child_template` | team admin 以上 |
+| 簽發 storage token | system、org admin、team admin |
+| 自建專案（受 `max_owned_groups` 限制） | team 內任何 user |
+| 建立存放區 | 位置允許（§10.2），而且能代表歸屬的 group |
+| 修改權限與建立下層的設定、封存、**解除封存** | team admin 以上、該 group 的 owner 與 admins |
+| 把存放區轉給別的 group | team admin 以上；兩邊 group 的 owner |
+| 解除封存並改給別的 group、刪除封存的紀錄 | team admin 以上 |
+
+```
+GET/POST/PATCH/DELETE /teams/{team}/storages     # resources kind='storage'；system / org admin
+PATCH  /storages/{s}                             # {name?, nfs_host?, nfs_path?}：org admin；{child_policy?: managers|everyone, child_template?}：team admin
+GET/POST/DELETE /storages/{s}/tokens             # storage token（給 portal-nasd），明文只顯示一次
+GET/POST/PATCH/DELETE /volume-templates          # system / org admin
+POST   /teams/{team}/groups                      # 一般 user 也可呼叫：自建專案，受 max_owned_groups 限制
+POST   /storages/{s}/volumes                     # 建在 storage 第一層
+POST   /volumes/{v}/children                     # 建在 v 底下
+                                                 #   兩者的內容相同：{name, group? | new_group?: {name, display_name?, visibility?},
+                                                 #   template?, group_mode?, other_mode?}
+                                                 #   group 與 new_group 都不給：位置的 child_owner 是 creator 時歸建立者自己，否則 422
+                                                 #   template 不給：位置的預設；null：不套
+                                                 #   回傳新存放區與模板連同建立的下層，新存放區在前；名稱已被使用回 409
+GET    /groups/{g}/volumes                       # 這個 group 的存放區，含封存的
+GET    /volumes/{v}                              # 含直接的下層 children
+PATCH  /volumes/{v}                              # {group?, group_mode?, other_mode?, child_policy?, child_owner?, child_template?}
+DELETE /volumes/{v}                              # 封存（不刪資料）；底下的要先封存
+POST   /volumes/{v}/restore                      # {group?}：解除封存。不給 group：回原本的 group，它的管理者可以做
+DELETE /volumes/{v}/record                       # 刪除已封存存放區的紀錄、釋出名稱，NAS 上的資料不動，team admin
+GET    /me/volumes                               # 我對每個存放區的有效權限
+
+GET    /sync/v1/storage                          # portal-nasd 拉快照（無 hash、無 ssh key）
+POST   /sync/v1/storage/status                   # portal-nasd 回報已套用 serial 與問題列表
+GET    /sync/v1/nodes                            # portal-agent 拉存放區清單：位址:/路徑、gid、權限、狀態（team token）
+```
+
+**封存與解除**：封存把目錄鎖成 `root:root 000`，紀錄留著並**保留原本的 group**，所以那個 group 的 owner 與 admins 可以自己解除封存，
+權限照封存前。上層也封存了的話要先解除上層。名稱在紀錄刪除前一直被佔用。team admin 可以**刪除紀錄**釋出名稱：
+portal 忘掉它，NAS 上的目錄與資料不動；要重用同一個名稱前，先在 NAS 上把舊目錄刪掉或改名，否則新存放區會接手裡面的舊資料。
+group 被刪掉時，它封存的存放區失去 group，之後只有 team admin 能解除封存，並且要指定新的 group。
+
+```sql
+-- resources 加上 kind（§7.2）；kind='storage' 時 team_id 必填，meta 存 NAS 位址與路徑（nfs_host、nfs_path）
+-- 以及第一層的 child_policy、child_template
+ALTER TABLE teams ADD COLUMN max_owned_groups    INTEGER NOT NULL DEFAULT 10;  -- 每人可擁有的 group 數
+ALTER TABLE teams ADD COLUMN max_groups_per_user INTEGER;                      -- 每人可加入的 group 數；NULL = 不限（§10.5 的退路）
+ALTER TABLE machine_tokens ADD COLUMN resource_id INTEGER
+      REFERENCES resources(id) ON DELETE CASCADE;       -- 非 NULL = storage token
+
+CREATE TABLE volume_templates (
+  key  TEXT PRIMARY KEY,                   -- 'dataset' | 'model-weight' | …
+  name TEXT NOT NULL,
+  spec TEXT NOT NULL                       -- JSON（§10.3）
+) STRICT;
+
+CREATE TABLE volumes (                     -- 每一層都在這張表
+  id          INTEGER PRIMARY KEY,
+  resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE RESTRICT,  -- storage
+  group_id    INTEGER REFERENCES groups(id) ON DELETE SET NULL,   -- 封存後仍保留；group 被刪時才清空
+  parent_id   INTEGER REFERENCES volumes(id) ON DELETE RESTRICT,  -- NULL = storage 第一層
+  template    TEXT NOT NULL DEFAULT '',    -- 建立時的模板 key 或 ''，僅記錄
+  name        TEXT NOT NULL,
+  path        TEXT NOT NULL,               -- 相對 storage 根目錄：上層的路徑加名稱；建立時定案
+  group_mode  TEXT NOT NULL CHECK (group_mode IN ('ro','rw')),
+  other_mode  TEXT NOT NULL CHECK (other_mode IN ('none','ro','rw')),
+  child_policy TEXT NOT NULL DEFAULT 'managers'
+               CHECK (child_policy IN ('managers','members','everyone')),
+  child_owner TEXT NOT NULL DEFAULT 'project' CHECK (child_owner IN ('project','creator')),
+  child_template TEXT,                     -- 在這裡建立下層時預設套用的模板
+  created_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  archived_at INTEGER,
+  UNIQUE (resource_id, path),              -- 封存的也算：名稱在同一個上層底下不分 group 唯一
+  CHECK (other_mode <> 'rw' OR group_mode = 'rw'),            -- other ≤ group
+  CHECK (group_id IS NOT NULL OR archived_at IS NOT NULL)     -- 未封存的一定有 group
+) STRICT;
+```
+
+不變量（比照 §2.4，app 層檢查加 trigger 保底）：
+
+1. volume 的 group 必須和 storage 同 team。
+2. group 名下有未封存的 volume → 不可刪（`ON DELETE SET NULL` 會撞上最後一條 CHECK）。user group 也算：刪 user 前，
+   先把他名下的存放區轉給其他 group 或封存。
+3. storage 有未封存的 volume → 不可刪；有 storage 的 team 不可刪。
+4. 封存的 volume 保留 `group_id`，不妨礙刪除那個 group：刪除時清成 NULL。
+5. volumes 的任何異動都讓 team serial +1。
+6. 同一個 storage 上 `path` 不重複，封存的也算：名稱在同一個上層底下不分 group 只能用一次（§10.3）。
+
+領域層（接 §9.2）：
+
+```
+enum ResourceKind { Generic, Storage { nfs_host, nfs_path, child_policy, child_template } }   // 未來加 Gpu { … }
+Volume { id, storage, group: Option<GroupId>, parent, path, group_mode: Rw, other_mode: OtherMode,
+         child_policy, child_owner, child_template, archived_at }
+TemplateSpec { key, name, group_mode, subs: Vec<SubSpec> }
+SubSpec { name, group_mode, children: Option<ChildSpec { create, owner }>, subs: Vec<SubSpec> }
+
+// core::storage —— 純函式，portal 顯示與 nasd 快照共用
+fn effective_access(is_member, group_mode, other_mode) -> Access        // None | ReadOnly | ReadWrite
+fn dir_mode(group_mode, other_mode, has_children: bool) -> u32          // 2750 … 3777
+fn volume_path(parent, name) -> String                                  // 上層的路徑加名稱；第一層就是名稱
+fn nfs_target(host, root, path) -> String                               // "位址:/路徑"，存放區在 NAS 上的位置
+fn kmod_nodes(host, root, rules: &[NodeRule]) -> String                 // 寫進 portal_nfs 的節點清單（§10.7）
+
+StorageService   註冊 storage、第一層的設定、token
+VolumeService    create(Place::Storage | Place::Below, NewVolume) / update / archive / restore / forget
+GroupService     create 多一條自建專案的 authorize 分支 + max_owned_groups 檢查；VolumeService::create 當場建 group 時也走它
+
+// portal-nasd
+trait AccountBackend { fn apply(&self, users, groups) -> Vec<Problem>; fn flush_group_cache(&self) }
+TrueNasBackend（midclt）/ SynologyBackend（synouser、synogroup）
+```
+
+### 10.7 運算節點核心模組 `portal_nfs`
+
+NFS 的 AUTH_SYS 每個請求只帶一個主要 gid 和最多 16 個附加群組。使用者加入的 group 超過這個數量時，
+排在後面的 group 的目錄會被 NAS 拒絕。`portal_nfs` 是裝在運算節點上的核心模組，從客戶端解決這件事，
+並且讓存放區底下的檔案一律帶著存放區設定的 group 與權限。
+**NAS 端不需要任何設定，也不需要 daemon 配合**。原始碼在 `kmod/portal_nfs/`。
+
+**節點清單**
+
+模組的設定是一份清單，每一層存放區各一行，寫的是 **NAS 上的位置**，不是節點上的掛載路徑：
+
+```
+# gid  group  other  位址:/NAS 上的路徑
+6501 rw none 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio
+6502 rw ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Video
+6501 rw ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Text
+6501 ro ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Text/raw
+6503 rw none 10.0.0.7:/mnt/MainPool/Storage/ModelWeight/llama
+6504 ro none 10.0.0.7:/mnt/MainPool/Storage/Code/trainer
+commit
+```
+
+- **清單是平的**：樹上每一層存放區都是寫出完整路徑的一行，順序不拘。這裡把清單裡的每一行稱為節點。
+- **一個檔案歸哪個節點管**：從它所在的位置往上找，第一個出現在清單裡的目錄。
+  `Dataset/Audio/a/b/x` 歸 `Dataset/Audio`；`Dataset/Text/raw/x` 歸 `Dataset/Text/raw`，
+  `Dataset/Text/notes.txt` 歸 `Dataset/Text`。往上找不到的不歸模組管，例如同一台 NAS 上的 `/home`。
+  分區與分類（`Dataset`、`Dataset/Audio`）也是存放區，同樣各有一行：直接放在裡面的檔案歸管理用的 group。
+- **為什麼寫 NAS 上的位置**：掛載之後，核心是用「伺服器位址、匯出路徑、掛載點以下的相對路徑」認得每個物件。
+  同一個匯出掛在哪裡、掛的是整個 storage 還是其中一個子目錄、容器裡又 bind mount 到哪裡，
+  算出來都是同一個位置。伺服器以實際連線的位址比對，掛載時寫主機名稱或 IP 都一樣。
+- **查找成本與清單長度無關**：清單在核心裡是一棵依路徑分段的樹，所有節點放在同一張雜湊表。
+  查找時沿著物件的路徑往下走，每一段查一次表，記住經過的最後一個節點，走出樹就停。
+  實測 7 筆與 100,007 筆的清單，每次查找檢查的表項數相同。
+- **寫入方式**：寫進 `/proc/fs/portal_nfs/nodes`，最後一行 `commit` 才整份取代舊清單。
+  有任何一行不合法，或沒有 `commit`，舊清單維持不變。由 agent 依快照寫入（§10.4）。
+
+**行為一：主要 gid 覆寫**
+
+使用者操作某個物件時，同時符合下面兩個條件，這次 NFS 請求就以該物件的 group 當主要 gid 送出：
+
+- 該 group 是清單裡某個節點的 group；
+- 使用者是該 group 的成員。這是用節點本機完整的群組清單判斷，沒有 16 個的限制。
+
+uid 永遠不變，所以擁有者檢查、other 權限、非成員的拒絕都仍然由 NAS 執行。
+不符合條件時請求原樣送出，行為和沒裝模組一樣。
+
+這一項只看 group，不看路徑。清單以外的目錄只要 group 是某個節點的 group，成員同樣進得去；
+但清單以外模組不會改任何東西，新檔案的 group 與權限照 NFS 原本的規則。
+
+| 操作 | 用誰的 group |
+|---|---|
+| 進入目錄、列目錄、讀寫既有檔案、`stat` | 該目錄或檔案自己的 group |
+| 刪除、連結 | 所在目錄的 group |
+| 在節點之下建立 | 節點的 group 當主要 gid，所在目錄的 group 保證排進附加群組 |
+| 在清單以外建立 | 主要 gid 不變，所在目錄的 group 保證排進附加群組 |
+| 跨目錄搬移 | 新目錄的 group 當主要 gid，舊目錄的 group 保證排進附加群組 |
+
+**行為二：節點的 group 與權限覆寫**
+
+物件在某個節點之下時（不論操作者是不是成員），下列操作的結果一律是該節點的設定：
+
+| 操作 | 結果 |
+|---|---|
+| 建立檔案 | group 是節點的 group；group 與 other 的讀寫位元依節點設定；執行位元只在擁有者有執行權時才給 |
+| 建立目錄 | group 是節點的 group；group 與 other 位元依節點設定；一律加 setgid |
+| `chmod` | 擁有者位元照使用者給的，group 與 other 位元改回節點的設定 |
+| `chgrp` | 改回節點的 group |
+| 從別的目錄搬進來 | 對被搬的那一個補一次修正；目錄裡原有的內容不動 |
+
+節點的 `group`、`other` 對應的位元與 §10.2 相同：`ro` 是目錄 `r-x`、檔案 `r--`，`rw` 是目錄 `rwx`、檔案 `rw-`，`none` 是全無。
+
+結果只看節點，不看上一層目錄現在的 group 與權限，所以舊資料夾的設定不對也不會傳給新檔案。
+umask 不影響結果，§10.5 要求節點與容器設 umask 002 這件事，在裝了模組的節點上不再需要。
+root 不受這些規則限制：agent 就是用 root 建立節點目錄並設定權限。
+
+**設定**
+
+| 項目 | 說明 |
+|---|---|
+| `/proc/fs/portal_nfs/nodes` | 節點清單。讀出來是目前生效的那一份 |
+| `enabled` | 總開關 |
+| `rewrite` | 行為二的開關 |
+| `stats`、`hooks` | 唯讀計數，供排查 |
+
+後四個在 `/sys/module/portal_nfs/parameters/`，可隨時修改。
+
+**實作**
+
+- 攔截的是 `nfs.ko` 裡 VFS 呼叫進來的函式（權限檢查、查找與重新驗證、建立、刪除、搬移、
+  `setattr`、開檔、開目錄、讀目錄、`getattr`），NFSv3 與 NFSv4 共用這一組。用 ftrace 把呼叫轉到
+  模組的包裝函式，包裝函式換上身分、改寫參數、呼叫原函式、再換回來。
+- 物件在 NAS 上的位置取自核心 NFS 客戶端自己的函式，也就是產生 `/proc/mounts` 來源欄的那一個。
+  只有會改變東西的操作（建立、`chmod`、`chgrp`、搬移）才計算；權限檢查這類頻繁的操作只做一次 gid 查表。
+- 換上的身分是目前身分的複本，只改 fsgid。複本有快取，權限檢查在不可睡眠的路徑上也能用；
+  快取沒命中時回報需要重試，由核心改走可睡眠的路徑。
+- 新版核心讀寫檔案與讀目錄用的是開檔當下 VFS 存在 `file` 上的身分，所以開檔時一併換掉。
+- 建檔時模式參數先改寫再送出。客戶端（NFSv3 帶 ACL 時）或伺服器（NFSv4.2）若又套一次 umask，
+  或目錄的 setgid 給了別的 group，模組在同一次呼叫內補一個 SETATTR。
+- 任何一個需要的函式找不到，模組拒絕載入，不會半套生效。模組出錯或被卸載時，結果是原本的 NFS 行為。
+
+**與其他部分的關係**
+
+- 裝了模組的節點不依賴 §10.5 的伺服器端查群組，也不依賴 `teams.max_groups_per_user` 的退路。
+- 節點目錄由 agent 以 root 建立（§10.4），模組不建立目錄、不封存。每一層存放區在清單裡是自己的一行，
+  底下用它自己的 group，所以「任何人可在這裡建立下層、歸建立者自己」可以實現。
+- 定期掃描修正權限（§10.4 的 NAS 端做法）在所有節點都裝了模組後不再必要。
+- 沒裝模組的節點、不是 Linux 的客戶端，行為不變。
+
+**限制**
+
+- 節點之下無法用 `chmod` 把單一檔案設成私有。
+- 硬連結進來的檔案、被搬進來的目錄裡既有的內容、加入清單之前就存在的資料，不會修正。
+- 清單裡的位址必須是節點實際連到的 NAS 位址，不接受主機名稱。NAS 有多個位址、節點又經由不只一個位址掛載時，
+  每個位址都要列：NFSv4.1 以後，同一台伺服器的第二個掛載會沿用第一個掛載的連線。
+- 路徑是掛載時寫的路徑（`/proc/mounts` 的來源欄）。NFSv4 伺服器若設了虛擬根目錄，掛載路徑和 NAS 上的實際路徑不同，
+  清單要用掛載路徑。
+- 以 file handle 而不是路徑開啟的物件，不套用行為二。
+- ACL、xattr 沒有處理。
+- 依賴 `nfs.ko` 內部函式的名稱與簽名，核心升級要重新編譯並跑測試；Secure Boot 的機器要簽章（DKMS + MOK）。
+- 卸載時會等進行中的 NFS 呼叫結束，NAS 無回應時會卡住。
+
+**驗證狀態**：在核心 6.8 與 7.0 上，對 Linux `nfsd` 以 NFSv3、v4.1、v4.2 各跑過一輪自動測試（`kmod/portal_nfs/test/`，378 項），全部通過，包含 Ubuntu 22.04、24.04、26.04 的映像。從 portal 建存放區、agent 建目錄並寫入清單、到使用者在節點上讀寫的整條線，另有一份在 QEMU 裡跑的測試（`test/e2e-vm.sh`，67 項），同樣在核心 6.8 與 7.0 上通過。Synology 與 TrueNAS 實機、6.3 以前的核心、x86_64 以外的架構都還沒測。
+
+### 10.8 NAS 上的工作：匯入舊資料夾與修正權限
+
+把 NAS 上既有的資料夾搬進存放區，以及把存放區裡現有內容的群組與權限改成存放區的設定，都要有人以 root 在 NAS 上動手。
+portal 只負責排工作與顯示進度；動手的是一台掛著 NAS、保留 root 的機器，執行 `portal-agent jobs`，通常就是 portal 自己那台。
+
+**`portal-agent jobs`**
+
+- 常駐的 systemd 服務（`account-agent-jobs.service`），每 5 秒問 portal 有沒有工作。安裝：安裝指令加 `--jobs`（§6.1）。
+- **不同步帳號**：不動本機的 `passwd` / `shadow` / `group`，也不放 ssh key、不裝核心模組，所以可以放在不是給使用者登入的機器上。
+- **存放區的目錄立刻建立**：存放區清單一有變動就照 §10.4 建立、修正、封存目錄，不必等運算節點的下一輪同步（`storage.provision = false` 可關掉）。
+- 任何發行版都可以，只需要靜態的 `portal-agent`。
+
+**掛載點**
+
+- team 的一份清單，每筆是 NAS 位址加路徑：NAS 實際分享出來、執行工作的機器掛載的那一層。例：storage 在 `/mnt/MainPool/DS/ManagedData`，掛載點是 `/mnt/MainPool/DS`。team 內所有人看得到；**只有 system admin 能新增、移除**：它決定執行工作的那台機器要掛載什麼，動到的是 portal 這一側的系統，不是 team 或 org 的事。
+- storage 的路徑在某個掛載點底下（同一台 NAS），就是被它涵蓋；有好幾個時取最深的。
+- **不檢查**清單和 storage 的關係：沒涵蓋任何 storage 的掛載點單純沒有作用，之後登記的 storage 只要在它底下就自動套用。
+- 遷移只能在同一個掛載點裡做（見下面的條件），所以它同時劃出「使用者可以從哪裡搬」的範圍。
+- **自動掛載**（v0.14）：機器同步存放區清單時一併拿到掛載點（`GET /sync/v1/nodes` 的 `mounts`）。`portal-agent jobs` 把還沒掛上的掛到 `/mnt/account-portal/{位址}/{路徑}`（`mount -t nfs -o rw,hard,nosuid,nodev,retry=0`），開機後第一輪就掛回來，所以不需要寫 fstab。已經由別的掛載（它本身或它的上層）看得到的不再掛。
+- **只在有權限時做**：行程是 root 而且有 `CAP_SYS_ADMIN`，機器上也有 `mount.nfs`，才會執行；否則整段略過，記一行原因，交給管理員手動掛載。掛不上（NAS 拒絕、連不到）時記下原因，每分鐘再試，其他掛載點與工作不受影響。**不自動卸載**：從清單移除的掛載點留在機器上。設定檔 `storage.automount = false` 可以關掉。
+
+**匯入舊資料夾**（team admin；有掛載點涵蓋 storage 時，存放區的管理者也可以）
+
+- 指定舊資料夾在 NAS 上的絕對路徑，以及搬什麼：`contents`（裡面的每一項，各自用原名搬進來，舊資料夾留下空殼）或 `folder`（整個資料夾，成為存放區裡的一個子資料夾）。
+- 每一項都是 NAS 上的一次 `rename`，不複製，所以和資料量無關，瞬間完成。條件：
+  - 舊資料夾和 storage 在 NAS 的**同一個檔案系統**（同一個 dataset）；
+  - 執行的機器用**同一個掛載**看得到兩邊（Linux 不能跨掛載點改名，同一個匯出掛兩次也不行）：掛它們共同的上層。
+  - 不符合就拒絕並說明原因，不會退回成複製。
+- 舊資料夾不能在 storage 裡面，也不能包住 storage：那裡的目錄歸 portal 管。
+- 存放區裡已經有同名的東西時，那一項留在原地並列為問題，不覆蓋。
+- 搬進來的東西保留原本的擁有者、群組、權限，立刻可用；群組與權限交給「修正權限」。
+- 決定的是「誰的資料變成誰的」。team admin 可以搬 storage 以外的任何資料夾。
+- 存放區的管理者（group 的 owner、admins）只在有掛載點涵蓋這個 storage 時可以搬，而且只能搬**同一個掛載點底下、擁有者是自己**的資料夾：portal 把申請人的 uid 交給執行的機器，機器確認舊資料夾的擁有者就是這個 uid 才動手。
+
+**修正權限**（該存放區的管理者：group 的 owner、admins，或 team admin）
+
+- 走過存放區底下的每一個檔案與資料夾，套用和核心模組（§10.7）對新檔案相同的規則：群組改成存放區的 group；
+  group 與 other 的權限位元照存放區設定；資料夾加 setgid；檔案只在擁有者有執行權時才給執行位元。**擁有者不動**（前提是舊資料的 uid 和 portal 的一致）。
+- 底下的存放區照它自己的設定；它的目錄本身由 §10.4 管，不在這裡改。封存的整個略過。
+- 可以重跑：已經對的只看不改。時間和檔案數量成正比，和資料大小無關。
+- 網頁上按下後顯示「修正中」與已處理的數量，直到跑完；可以按停止，已經改的保留。
+
+**安全**：和 §10.4 一樣，這是 root 在使用者寫得到的地方操作。每一步都相對於已開啟的目錄，不跟隨符號連結：
+連結本身只改群組，它指向的東西不碰；改權限前先握住該項目的 descriptor，名稱之後被換掉也改不到別的東西。
+
+**工作的生命週期**
+
+```
+queued ──claim──> running ──finish(ok)──> done
+   │                 │─────finish(有問題)─> failed       （problems 留前 20 筆）
+   └─取消─> cancelled <──要求停止後 finish─┘
+```
+
+- 一個存放區同時只有一個未結束的工作。
+- 執行中的機器每 3 秒回報進度；回應裡帶「要不要停」。
+- 機器超過 120 秒沒回報，工作可以被重新領取（同一台重啟後，或另一台）。兩種工作重跑都安全：已搬的不會再搬，已改的不會再改。
+- 存放區在工作開始前被封存，工作直接取消。
+
+```
+GET/POST /teams/{team}/mounts                    # 掛載點：{nfs_host, nfs_path}；新增、移除限 system admin
+DELETE /mounts/{m}
+GET    /storages/{s}                             # 多一個 mount_path：涵蓋它的掛載點，沒有是 null
+GET    /volumes/{v}/jobs                         # 最近 10 筆，新的在前；附 now 與 stale_after 供畫面判斷
+POST   /volumes/{v}/jobs                         # {kind: "repair"} 或 {kind: "import", source, mode?: contents|folder}；已有未結束的工作回 409
+DELETE /jobs/{j}                                 # 等待中：取消；執行中：要求停止
+
+POST   /sync/v1/jobs/claim                       # 機器領下一個工作（team token）；沒有回 204
+POST   /sync/v1/jobs/{j}/progress                # {scanned, changed} → {cancel}
+POST   /sync/v1/jobs/{j}/finish                  # {ok, scanned, changed, problems, message}
+```
+
+```sql
+CREATE TABLE volume_jobs (
+  id          INTEGER PRIMARY KEY,
+  team_id     INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  volume_id   INTEGER NOT NULL REFERENCES volumes(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL CHECK (kind IN ('import','repair')),
+  source      TEXT,                        -- import：舊資料夾在 NAS 上的絕對路徑
+  mode        TEXT CHECK (mode IN ('contents','folder')),
+  status      TEXT NOT NULL DEFAULT 'queued'
+              CHECK (status IN ('queued','running','done','failed','cancelled')),
+  cancel_requested INTEGER NOT NULL DEFAULT 0,
+  scanned     INTEGER NOT NULL DEFAULT 0,  -- 看過的項目數
+  changed     INTEGER NOT NULL DEFAULT 0,  -- 搬了或改了的項目數
+  problems    TEXT NOT NULL DEFAULT '[]',  -- JSON：前幾個問題
+  message     TEXT NOT NULL DEFAULT '',
+  created_by  INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+  worker_token_id INTEGER REFERENCES machine_tokens(id) ON DELETE SET NULL,
+  created_at  INTEGER NOT NULL,
+  started_at  INTEGER,
+  heartbeat_at INTEGER,                    -- 機器最後一次回報
+  finished_at INTEGER,
+  owner_uid   INTEGER,                     -- 匯入：舊資料夾必須屬於這個 uid；team admin 申請的是 NULL
+  CHECK ((kind = 'import') = (source IS NOT NULL))
+) STRICT;
+CREATE UNIQUE INDEX volume_jobs_open ON volume_jobs(volume_id) WHERE status IN ('queued','running');
+
+CREATE TABLE mount_points (                -- 掛載點；和 storage 沒有外鍵關係
+  id       INTEGER PRIMARY KEY,
+  team_id  INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  nfs_host TEXT NOT NULL,
+  nfs_path TEXT NOT NULL,
+  UNIQUE (team_id, nfs_host, nfs_path)
+) STRICT;
+```
+
+### 10.9 瀏覽與規模
+
+專案可能成千上萬，所以沒有任何畫面或 API 一次交出整棵樹。一般使用者的入口是側邊欄的「存放區」，像檔案總管一樣一次看一層。
+
+- **一層一頁**：列出 storage 第一層或某個存放區的直接下層，一頁 50 筆（最多 200），照名稱排序；每筆帶群組名稱、我的有效權限、下層數量、是否釘選。
+- **搜尋**：給了 `q` 就改成搜尋 `parent` 底下所有層（沒給 `parent` 是整個 storage），比對名稱、路徑、群組的 id 與名稱，不分大小寫。`mine=1` 只留我所屬群組（成員、owner 或 admin）的。
+- **存放區頁**：路徑列（storage 與上面每一層）取代整棵樹；內容、權限與設定、匯入與修正權限、封存各一個分頁，後三個只有管理它的人看得到。
+- **總覽只放和我有關的**：我所屬群組的存放區，加上我**釘選**的（別人的公開資料集之類）。釘選存在伺服器，跟著帳號。數量跟著自己參與的專案走，不隨全站成長。
+- **建立**：走到要放的那一層按「在這裡建立」；從專案群組頁按「建立存放區」會帶著那個群組去選位置。不再有列出所有位置的下拉。
+- **索引**：`volumes(parent_id)`、`volumes(group_id)`。給節點的清單產生時間與存放區數量成正比（v0.15 前是平方）。實測 1 萬個專案（3 萬個存放區、1 萬個群組）：建立一個 7 ms，資料庫 8 MB。
+- **還沒做**：team 的任何異動都讓每台機器重新下載整份清單並巡過每個目錄。上萬個存放區時要改成只處理變動的部分。
+
+```
+GET    /storages/{s}/volumes?parent=&q=&mine=1&archived=1&limit=&offset=
+                                                 # {items, total, limit, offset}；item 是存放區加上 group、group_label、access、child_count、pinned
+GET    /volumes/{v}                              # 同上的欄位，加上 storage 與 crumbs（上面每一層的 id、name）；不再附帶下層清單
+GET    /storages/{s}                             # 加上 volume_count、archived_count；不再附帶所有存放區
+PUT/DELETE /volumes/{v}/pin                      # 釘選到自己的總覽／取消
+GET    /me/volumes                               # 我所屬群組的存放區與我釘選的
+GET    /teams/{team}/groups?mine=1               # 只列我是成員、owner 或 admin 的群組
+```
+
+### 10.10 檔案瀏覽器
+
+側邊欄的「檔案」從掛載點開始，一次一個資料夾，列出 NAS 上實際的資料夾與檔案：名稱、類型、擁有者、群組、權限、大小、修改時間。只列出，不讀內容、不下載、不改任何東西。
+
+- **納管區與未納管區**：路徑在某個 storage 裡面就是納管區，資料夾若是存放區會標出來（附群組，連到存放區頁），其餘是一般資料夾與檔案。storage 以外是未納管區：只能看，storage 的根目錄會標成 Managed Storage。
+- **看得到什麼和在節點上一樣**：portal 把提問者的 uid 與所屬 group 的 gid 交給執行工作的機器；機器從掛載點往下，每一層都要有搜尋權、目標資料夾要有讀取權，照核心的規則用權限位元判斷（擁有者看 owner 位元，否則群組成員看 group 位元，否則 other）。team admin 不受限制。只看權限位元：NAS 上額外的 ACL 不會被算進去。
+- **匯入**：未納管區裡擁有者是自己的資料夾（team admin：任何資料夾）旁邊有「匯入」，條件是這個掛載點涵蓋某個 storage。目的地選自己管理的存放區，或當場新建一個（選開放的分類、群組、名稱，預設用資料夾名稱）。可以勾「搬完接著修正權限」：匯入成功後自動排一個修正權限的工作。規則與執行方式同 §10.8。
+- **即時**：portal 沒有掛載也沒有 root，問題交給 `portal-agent jobs`。它另開一條執行緒，用一個保持開啟的請求等問題（最多 25 秒一輪），一有人問立刻回答，不受正在跑的工作影響。實測一次列出約 10 ms（本機）。超過 60 秒沒有機器在等就直接回報離線；問了 12 秒沒回答算逾時。
+- **上限**：一次最多描述 1000 個項目（資料夾在前，再照名稱），其餘只回報總數。符號連結只顯示、不跟隨。
+
+```
+GET    /mounts/{m}/files?path=                   # path 相對於掛載點。回 {mount, path, nfs_path, zone: managed|unmanaged, storage, volume, covered,
+                                                 #   entries: [{name, kind: dir|file|link|other, size, mtime, uid, gid, mode, owner, group, volume?, storage?}],
+                                                 #   total, truncated, me: {uid, admin}, code?, message?}
+                                                 #   code：denied | not_found | not_a_directory | not_mounted | failed；沒有機器回應是 503（offline / timeout）
+GET    /storages/{s}/volumes?open=1              # 只列可以建專案存放區的位置（分類），給「匯入到新存放區」選
+POST   /volumes/{v}/jobs                         # import 多一個 then_repair: true
+POST   /sync/v1/files/claim?wait=25              # 機器等一個要列的資料夾（team token）；沒有回 204
+POST   /sync/v1/files/{id}                       # 機器的回答：{entries, total} 或 {code, message}
+```
+
+---
+
+## 11. 後續擴充（記錄，不做）
+
+- 事件推送（long-poll / webhook）取代輪詢；NSS/PAM 即時後端（SSSD 風格）。
+- per-host group 過濾、sudoers 匯出、快照簽章（server 私鑰簽、client 驗）。
+- libSQL embedded replica 做異地讀取。
+- team 級 `posix_hash_scheme` 降級開關（改生成 `$6$`），支援 CentOS 7 / musl 等
+  無 yescrypt 的舊機器。
+- GPU 資源：沿用 `resources.kind` 與「歸屬 group」的模型，配額表另立，不共用 volume 樹。
+- 同一目錄給多個 group 不同權限：需要 ACL，或在運算節點用 eBPF LSM 判定（NAS 端統一身分）。
+- `portal_nfs`（§10.7）改成與檔案系統無關的堆疊式檔案系統，讓同樣的規則也能套用在 NFS 以外的儲存。

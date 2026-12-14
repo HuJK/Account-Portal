@@ -1,0 +1,12 @@
+[Unit]
+Description=Account Portal agent: the portal's work on the NAS (directories, imports, repairs)
+After=network-online.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/portal-agent jobs
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

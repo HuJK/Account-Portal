@@ -1,0 +1,427 @@
+//! SQLite connection setup and migrations (DESIGN §7.1).
+
+use std::sync::{Mutex, MutexGuard};
+
+use anyhow::{Context, Result};
+use portal_core::DomainError;
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::store::SqliteStore;
+
+/// Applied in order; `PRAGMA user_version` records how many have run.
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_core", include_str!("../migrations/0001_core.sql")),
+    ("0002_triggers", include_str!("../migrations/0002_triggers.sql")),
+    ("0003_storage", include_str!("../migrations/0003_storage.sql")),
+    ("0004_auth", include_str!("../migrations/0004_auth.sql")),
+    ("0005_registration", include_str!("../migrations/0005_registration.sql")),
+    (
+        "0006_group_display_name",
+        include_str!("../migrations/0006_group_display_name.sql"),
+    ),
+    (
+        "0007_group_visibility",
+        include_str!("../migrations/0007_group_visibility.sql"),
+    ),
+    ("0008_volume_jobs", include_str!("../migrations/0008_volume_jobs.sql")),
+    ("0009_mount_points", include_str!("../migrations/0009_mount_points.sql")),
+    ("0010_mount_serial", include_str!("../migrations/0010_mount_serial.sql")),
+    ("0011_browse", include_str!("../migrations/0011_browse.sql")),
+    ("0012_then_repair", include_str!("../migrations/0012_then_repair.sql")),
+];
+
+/// Read connections kept around; more are opened on demand and dropped afterwards.
+const READERS_KEPT: usize = 8;
+
+/// One writer, many readers (DESIGN §7.1, work item DB-02). Writes queue on the writer's
+/// mutex and run as `BEGIN IMMEDIATE` transactions, so a request never sees `SQLITE_BUSY`
+/// from another request of this process. Readers are separate `query_only` connections:
+/// under WAL they are not blocked by the writer, which keeps the machines' polling cheap.
+pub struct Db {
+    writer: Mutex<Connection>,
+    readers: Mutex<Vec<Connection>>,
+    /// `None` for an in-memory database, where the writer serves reads as well.
+    path: Option<String>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic inside a transaction rolled it back when the transaction was dropped; the
+    // connection itself is fine.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn internal(e: impl std::fmt::Display) -> DomainError {
+    DomainError::Internal(e.to_string())
+}
+
+impl Db {
+    pub fn open(path: &str) -> Result<Self> {
+        Ok(Self {
+            writer: Mutex::new(open(path)?),
+            readers: Mutex::new(Vec::new()),
+            path: Some(path.to_string()),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn memory() -> Self {
+        let conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        migrate(&conn).unwrap();
+        Self {
+            writer: Mutex::new(conn),
+            readers: Mutex::new(Vec::new()),
+            path: None,
+        }
+    }
+
+    /// The bare connection, for tests that look at what is really stored.
+    #[cfg(test)]
+    pub fn raw<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+        f(&lock(&self.writer))
+    }
+
+    /// One unit of work: committed when `f` returns `Ok`, rolled back otherwise.
+    pub fn write<T>(
+        &self,
+        f: impl FnOnce(&mut SqliteStore<'_>) -> std::result::Result<T, DomainError>,
+    ) -> std::result::Result<T, DomainError> {
+        let mut conn = lock(&self.writer);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        let out = f(&mut SqliteStore::new(&tx))?;
+        tx.commit().map_err(internal)?;
+        Ok(out)
+    }
+
+    /// A consistent read-only view. Anything `f` tries to write fails.
+    pub fn read<T>(
+        &self,
+        f: impl FnOnce(&mut SqliteStore<'_>) -> std::result::Result<T, DomainError>,
+    ) -> std::result::Result<T, DomainError> {
+        let Some(path) = &self.path else {
+            let mut conn = lock(&self.writer);
+            let tx = conn.transaction().map_err(internal)?;
+            return f(&mut SqliteStore::new(&tx));
+        };
+        let pooled = lock(&self.readers).pop();
+        let mut conn = match pooled {
+            Some(c) => c,
+            None => {
+                let c = Connection::open(path).map_err(internal)?;
+                configure(&c).map_err(internal)?;
+                c.pragma_update(None, "query_only", "ON").map_err(internal)?;
+                c
+            }
+        };
+        let out = {
+            let tx = conn.transaction().map_err(internal)?;
+            f(&mut SqliteStore::new(&tx))
+        };
+        let mut pool = lock(&self.readers);
+        if pool.len() < READERS_KEPT {
+            pool.push(conn);
+        }
+        out
+    }
+}
+
+pub fn open(path: &str) -> Result<Connection> {
+    let conn = Connection::open(path).with_context(|| format!("open {path}"))?;
+    configure(&conn)?;
+    migrate(&conn)?;
+    Ok(conn)
+}
+
+fn configure(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    Ok(())
+}
+
+pub fn migrate(conn: &Connection) -> Result<()> {
+    let done: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(done) {
+        conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE;\n{sql}\nPRAGMA user_version = {};\nCOMMIT;",
+            i + 1
+        ))
+        .with_context(|| format!("migration {name}"))?;
+    }
+    Ok(())
+}
+
+/// Integration tests against the invariant table of DESIGN §2.4 / §10.6 (work item DB-03
+/// extends this to every row of the table).
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO orgs (id, name) VALUES (1, 'ntu');
+             INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'nlplab');
+             INSERT INTO team_ranges (team_id, kind, lo, hi) VALUES (1, 'uid', 5000, 5999), (1, 'gid', 6500, 6599);
+             INSERT INTO users (id, team_id, username, uid, gid) VALUES (1, 1, 'alice', 5001, 5001);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn err(conn: &Connection, sql: &str) -> String {
+        conn.execute_batch(sql).expect_err(sql).to_string()
+    }
+
+    fn one<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> T {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn migrate_is_idempotent() {
+        let conn = db();
+        migrate(&conn).unwrap();
+        assert_eq!(one::<i64>(&conn, "PRAGMA user_version"), MIGRATIONS.len() as i64);
+        assert_eq!(one::<i64>(&conn, "SELECT count(*) FROM volume_templates"), 2);
+    }
+
+    /// DESIGN §10.3: the default templates open one level for everybody's own volumes.
+    #[test]
+    fn default_templates_parse() {
+        use portal_core::entity::{ChildOwner, ChildPolicy};
+        use portal_core::storage::TemplateSpec;
+        let conn = db();
+        let mut open = Vec::new();
+        for key in ["dataset", "model-weight"] {
+            let spec: String = conn
+                .query_row("SELECT spec FROM volume_templates WHERE key = ?1", [key], |r| r.get(0))
+                .unwrap();
+            let spec: TemplateSpec = serde_json::from_str(&spec).unwrap();
+            assert_eq!(spec.key, key);
+            for sub in &spec.subs {
+                if let Some(c) = sub.children {
+                    assert_eq!((c.create, c.owner), (ChildPolicy::Everyone, ChildOwner::Creator));
+                    open.push(sub.name.clone());
+                }
+            }
+        }
+        assert_eq!(open, ["preprocessed", "adapters"]);
+    }
+
+    #[test]
+    fn user_group_is_created_and_follows_its_user() {
+        let conn = db();
+        assert_eq!(
+            one::<String>(
+                &conn,
+                "SELECT name || ':' || gid || ':' || kind FROM groups WHERE user_id = 1"
+            ),
+            "alice:5001:user"
+        );
+
+        conn.execute_batch("UPDATE users SET username = 'alicia', uid = 5010 WHERE id = 1")
+            .unwrap();
+        assert_eq!(
+            one::<String>(&conn, "SELECT name || ':' || gid FROM groups WHERE user_id = 1"),
+            "alicia:5010"
+        );
+        assert_eq!(one::<i64>(&conn, "SELECT gid FROM users WHERE id = 1"), 5010);
+    }
+
+    #[test]
+    fn user_group_cannot_be_touched_directly() {
+        let conn = db();
+        assert!(err(&conn, "DELETE FROM groups WHERE user_id = 1").contains("bound to its user"));
+        assert!(err(&conn, "UPDATE groups SET gid = 5002 WHERE user_id = 1").contains("immutable"));
+        assert!(err(&conn, "UPDATE groups SET owner_user_id = NULL WHERE user_id = 1").contains("immutable"));
+        // Deleting the user takes the group with it.
+        conn.execute_batch("DELETE FROM users WHERE id = 1").unwrap();
+        assert_eq!(one::<i64>(&conn, "SELECT count(*) FROM groups"), 0);
+    }
+
+    #[test]
+    fn ids_must_be_in_range_and_unique() {
+        let conn = db();
+        assert!(err(
+            &conn,
+            "INSERT INTO users (team_id, username, uid, gid) VALUES (1, 'bob', 4999, 4999)"
+        )
+        .contains("managed_uid_range"));
+        assert!(err(&conn, "UPDATE users SET uid = 7000 WHERE id = 1").contains("managed_uid_range"));
+        assert!(err(
+            &conn,
+            "INSERT INTO users (team_id, username, uid, gid) VALUES (1, 'bob', 5002, 6501)"
+        )
+        .contains("invalid primary gid"));
+        assert!(err(
+            &conn,
+            "INSERT INTO groups (team_id, name, gid, kind) VALUES (1, 'gpu', 5500, 'normal')"
+        )
+        .contains("managed_gid_range"));
+        // A normal group may not take a user's name; a user may not take a group's name.
+        assert!(err(
+            &conn,
+            "INSERT INTO groups (team_id, name, gid, kind) VALUES (1, 'alice', 6501, 'normal')"
+        )
+        .contains("UNIQUE"));
+        conn.execute_batch("INSERT INTO groups (team_id, name, gid, kind) VALUES (1, 'gpu', 6501, 'normal')")
+            .unwrap();
+        assert!(err(
+            &conn,
+            "INSERT INTO users (team_id, username, uid, gid) VALUES (1, 'gpu', 5002, 5002)"
+        )
+        .contains("UNIQUE"));
+        // Primary gid may point at a normal group.
+        conn.execute_batch("INSERT INTO users (team_id, username, uid, gid) VALUES (1, 'bob', 5002, 6501)")
+            .unwrap();
+    }
+
+    #[test]
+    fn ranges_do_not_overlap() {
+        let conn = db();
+        assert!(err(
+            &conn,
+            "INSERT INTO team_ranges (team_id, kind, lo, hi) VALUES (1, 'gid', 5999, 6100)"
+        )
+        .contains("overlap"));
+        assert!(err(
+            &conn,
+            "INSERT INTO team_ranges (team_id, kind, lo, hi) VALUES (1, 'uid', 500, 900)"
+        )
+        .contains("CHECK"));
+        // Another team is its own namespace.
+        conn.execute_batch(
+            "INSERT INTO teams (id, org_id, name) VALUES (2, 1, 'cvlab');
+             INSERT INTO team_ranges (team_id, kind, lo, hi) VALUES (2, 'uid', 5000, 5999);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn members_must_share_the_team() {
+        let conn = db();
+        conn.execute_batch(
+            "INSERT INTO teams (id, org_id, name) VALUES (2, 1, 'cvlab');
+             INSERT INTO team_ranges (team_id, kind, lo, hi) VALUES (2, 'uid', 5000, 5999);
+             INSERT INTO users (id, team_id, username, uid, gid) VALUES (2, 2, 'carol', 5001, 5001);
+             INSERT INTO groups (id, team_id, name, gid, kind) VALUES (100, 1, 'gpu', 6501, 'normal');",
+        )
+        .unwrap();
+        assert!(err(&conn, "INSERT INTO group_members (group_id, user_id) VALUES (100, 2)").contains("same team"));
+        conn.execute_batch("INSERT INTO group_members (group_id, user_id) VALUES (100, 1)")
+            .unwrap();
+    }
+
+    #[test]
+    fn serial_bumps_on_snapshot_changes() {
+        let conn = db();
+        let serial = || one::<i64>(&conn, "SELECT serial FROM teams WHERE id = 1");
+        let mut last = serial();
+        for sql in [
+            "INSERT INTO ssh_keys (user_id, key) VALUES (1, 'ssh-ed25519 AAAA')",
+            "INSERT INTO user_host_groups (user_id, key) VALUES (1, 'docker')",
+            "UPDATE users SET locked = 1 WHERE id = 1",
+            "DELETE FROM user_host_groups WHERE user_id = 1",
+        ] {
+            conn.execute_batch(sql).unwrap();
+            assert!(serial() > last, "{sql}");
+            last = serial();
+        }
+        assert!(err(&conn, "INSERT INTO user_host_groups (user_id, key) VALUES (1, 'root')").contains("CHECK"));
+    }
+
+    /// DESIGN §2.5: deleting a team takes its users, groups, ranges and tokens along, and
+    /// the user groups do not stand in the way.
+    #[test]
+    fn deleting_a_team_cascades() {
+        let conn = db();
+        conn.execute_batch(
+            "INSERT INTO users (id, team_id, username, uid, gid) VALUES (2, 1, 'bob', 5002, 5002);
+             INSERT INTO groups (id, team_id, name, gid, kind, owner_user_id) VALUES (100, 1, 'gpu', 6501, 'normal', 2);
+             INSERT INTO group_members (group_id, user_id) VALUES (100, 1), (100, 2);
+             INSERT INTO ssh_keys (user_id, key) VALUES (1, 'ssh-ed25519 AAAA');
+             INSERT INTO machine_tokens (team_id, name, token_hash) VALUES (1, 'node01', x'00');
+             INSERT INTO resources (id, name, org_id, team_id, group_id) VALUES (7, 'printer', 1, 1, 100);
+             DELETE FROM teams WHERE id = 1;",
+        )
+        .unwrap();
+        for table in [
+            "users",
+            "groups",
+            "group_members",
+            "ssh_keys",
+            "team_ranges",
+            "machine_tokens",
+        ] {
+            assert_eq!(
+                one::<i64>(&conn, &format!("SELECT count(*) FROM {table}")),
+                0,
+                "{table}"
+            );
+        }
+        // a generic resource stays, dangling (invariant 8)
+        assert_eq!(
+            one::<i64>(
+                &conn,
+                "SELECT count(*) FROM resources WHERE id = 7 AND team_id IS NULL AND group_id IS NULL"
+            ),
+            1
+        );
+        conn.execute_batch("DELETE FROM orgs WHERE id = 1").unwrap();
+    }
+
+    /// Invariant 8 outside of that cascade: a resource cannot keep a group while losing
+    /// the group's team.
+    #[test]
+    fn resource_scope_chain_holds_outside_the_cascade() {
+        let conn = db();
+        conn.execute_batch(
+            "INSERT INTO groups (id, team_id, name, gid, kind) VALUES (100, 1, 'gpu', 6501, 'normal');
+             INSERT INTO resources (id, name, org_id, team_id, group_id) VALUES (7, 'printer', 1, 1, 100);",
+        )
+        .unwrap();
+        assert!(err(&conn, "UPDATE resources SET team_id = NULL WHERE id = 7").contains("group not in resource team"));
+        conn.execute_batch("UPDATE resources SET team_id = NULL, group_id = NULL WHERE id = 7")
+            .unwrap();
+    }
+
+    #[test]
+    fn volumes_follow_the_storage_invariants() {
+        let conn = db();
+        conn.execute_batch(
+            "INSERT INTO groups (id, team_id, name, gid, kind) VALUES (100, 1, 'llm-proj', 6501, 'normal');
+             INSERT INTO resources (id, name, kind, org_id, team_id, meta) VALUES (1, 'nas07', 'storage', 1, 1, '{\"nfs_host\":\"10.0.0.7\",\"nfs_path\":\"/mnt/MainPool/Storage\"}');
+             INSERT INTO volumes (id, resource_id, group_id, template, name, path, group_mode, other_mode)
+               VALUES (1, 1, 100, 'dataset', 'imagenet', 'Dataset/imagenet', 'rw', 'ro');",
+        )
+        .unwrap();
+        assert!(err(
+            &conn,
+            "INSERT INTO resources (name, kind, org_id) VALUES ('nas08', 'storage', 1)"
+        )
+        .contains("CHECK"));
+        assert!(err(&conn, "INSERT INTO volumes (resource_id, group_id, template, name, path, group_mode, other_mode) VALUES (1, 100, '', 'x', 'Other/x', 'ro', 'rw')").contains("CHECK"));
+        // The path has no group in it: a name is taken for every group on the storage.
+        conn.execute_batch(
+            "INSERT INTO groups (id, team_id, name, gid, kind) VALUES (101, 1, 'vision', 6502, 'normal')",
+        )
+        .unwrap();
+        assert!(err(&conn, "INSERT INTO volumes (resource_id, group_id, template, name, path, group_mode, other_mode) VALUES (1, 101, 'dataset', 'imagenet', 'Dataset/imagenet', 'rw', 'ro')").contains("UNIQUE"));
+        // A group with a live volume cannot be deleted; neither can the storage or its team.
+        assert!(err(&conn, "DELETE FROM groups WHERE id = 100").contains("CHECK"));
+        assert!(err(&conn, "DELETE FROM resources WHERE id = 1").contains("FOREIGN KEY"));
+        assert!(conn.execute_batch("DELETE FROM teams WHERE id = 1").is_err());
+        // An archived volume keeps its group, and only loses it when the group is deleted.
+        conn.execute_batch("UPDATE volumes SET archived_at = 1 WHERE id = 1; DELETE FROM groups WHERE id = 100;")
+            .unwrap();
+        assert_eq!(
+            one::<Option<i64>>(&conn, "SELECT group_id FROM volumes WHERE id = 1"),
+            None
+        );
+    }
+}

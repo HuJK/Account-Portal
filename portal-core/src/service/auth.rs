@@ -1,0 +1,104 @@
+//! Login, sessions and the Actor of a request (DESIGN §4.1, §8).
+
+use crate::authz::Actor;
+use crate::entity::{Account, AccountId};
+use crate::error::{DomainError, Result};
+use crate::password::VerifyResult;
+use crate::ports::Store;
+use crate::vo::{check_password, normalize_login};
+
+use super::{secret_hash, Cx};
+
+/// A session lasts this long after login.
+pub const SESSION_TTL: i64 = 12 * 3600;
+
+pub struct Login {
+    /// Goes into the session cookie; only its hash is stored.
+    pub token: String,
+    pub account: Account,
+}
+
+pub struct AuthService;
+
+impl AuthService {
+    /// A wrong login and a wrong password are the same answer, and cost the same time.
+    pub fn login(cx: &mut Cx<'_>, login: &str, password: &str) -> Result<Login> {
+        let account = match normalize_login(login) {
+            Ok(login) => cx.store.account_find_by_login(&login)?,
+            Err(_) => None,
+        };
+        let Some(account) = account else {
+            // Spend what a real check would have spent.
+            let _ = cx.hasher.hash(password);
+            return Err(DomainError::Unauthenticated);
+        };
+        match cx.verifier.verify(&account.password_hash, password) {
+            VerifyResult::Ok => {}
+            VerifyResult::OkNeedsRehash => {
+                // Older scheme and we hold the plaintext right now: upgrade it (§8).
+                let hash = cx.hasher.hash(password)?;
+                cx.store.account_set_password(account.id, &hash)?;
+            }
+            VerifyResult::Wrong | VerifyResult::Refused => return Err(DomainError::Unauthenticated),
+        }
+        let (token, hash) = cx.new_secret("")?;
+        cx.store
+            .session_insert(&hash, account.id, cx.now, cx.now + SESSION_TTL)?;
+        let account = cx.store.account_get(account.id)?;
+        Ok(Login { token, account })
+    }
+
+    pub fn logout(cx: &mut Cx<'_>, token: &str) -> Result<()> {
+        cx.store.session_delete(&secret_hash(token))
+    }
+
+    /// The account behind a session token and what it may do.
+    pub fn actor(store: &dyn Store, token: &str, now: i64) -> Result<(Actor, Account)> {
+        let id = store
+            .session_find(&secret_hash(token), now)?
+            .ok_or(DomainError::Unauthenticated)?;
+        let account = store.account_get(id)?;
+        Ok((Self::actor_of(store, &account)?, account))
+    }
+
+    pub fn actor_of(store: &dyn Store, account: &Account) -> Result<Actor> {
+        let (org_admin_of, team_admin_of) = store.account_roles(account.id)?;
+        let users = store.users_of_account(account.id)?;
+        let roles = store.group_roles(&users.iter().map(|u| u.id).collect::<Vec<_>>())?;
+        Ok(Actor {
+            account_id: Some(account.id),
+            is_system_admin: account.is_system_admin,
+            org_admin_of,
+            team_admin_of,
+            posix_users: users.iter().map(|u| (u.team_id, u.id)).collect(),
+            owner_of: roles.owner_of,
+            admin_of: roles.admin_of,
+            member_of: roles.member_of,
+        })
+    }
+
+    /// The first system admin, from the server's command line (work item OPS-02). An
+    /// existing account with this login gets the new password and the flag.
+    pub fn bootstrap_admin(cx: &mut Cx<'_>, login: &str, password: &str) -> Result<AccountId> {
+        let login = normalize_login(login)?;
+        check_password(password)?;
+        let hash = cx.hasher.hash(password)?;
+        let id = match cx.store.account_find_by_login(&login)? {
+            Some(a) => {
+                cx.store.account_set_password(a.id, &hash)?;
+                cx.store.account_update(a.id, &a.display_name, true)?;
+                cx.store.session_delete_others(a.id, None, cx.now)?;
+                a.id
+            }
+            None => cx.store.account_insert(&login, &hash, "", true)?,
+        };
+        cx.audit(
+            &Actor::default(),
+            super::AuditScope::Global,
+            "account.bootstrap_admin",
+            format!("account:{login}"),
+            serde_json::json!({}),
+        )?;
+        Ok(id)
+    }
+}

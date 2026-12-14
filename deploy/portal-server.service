@@ -1,0 +1,16 @@
+[Unit]
+Description=Account Portal server
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/portal-server
+Environment=PORTAL_DB=/var/lib/account-portal/portal.db
+Environment=PORTAL_LISTEN=127.0.0.1:8080
+# Behind the reverse proxy in deploy/Caddyfile: client addresses come from X-Forwarded-For.
+Environment=PORTAL_TRUST_PROXY=1
+DynamicUser=yes
+StateDirectory=account-portal
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

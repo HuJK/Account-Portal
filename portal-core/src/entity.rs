@@ -1,0 +1,371 @@
+//! Entities (DESIGN §9.2). Plain data; rules live in services and in `match` on the sum types.
+
+use std::collections::BTreeSet;
+
+use portal_types::HostGroup;
+
+use crate::storage::{OtherMode, Rw};
+use crate::vo::{CryptHash, Gid, GroupName, Uid, Username};
+
+macro_rules! id {
+    ($($name:ident),*) => {$(
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub i64);
+    )*};
+}
+id!(
+    OrgId,
+    TeamId,
+    AccountId,
+    UserId,
+    GroupId,
+    ResourceId,
+    VolumeId,
+    TokenId,
+    RegistrationId,
+    JobId,
+    MountId
+);
+
+#[derive(Debug, Clone)]
+pub struct Org {
+    pub id: OrgId,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Team {
+    pub id: TeamId,
+    pub org_id: OrgId,
+    pub name: String,
+    pub serial: u64,
+    pub home_pattern: String,
+    pub default_shell: String,
+    pub registration_mode: RegistrationMode,
+    pub registration_code: Option<String>,
+    pub max_owned_groups: u32,
+    pub max_groups_per_user: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrationMode {
+    Closed,
+    Approval,
+    Open,
+}
+
+/// Portal login identity (a person). Carries roles, has no uid (DESIGN §2.1).
+#[derive(Debug, Clone)]
+pub struct Account {
+    pub id: AccountId,
+    pub login: String,
+    pub password_hash: CryptHash,
+    pub display_name: String,
+    pub is_system_admin: bool,
+}
+
+/// POSIX account inside one team (DESIGN §2.1, §2.6).
+#[derive(Debug, Clone)]
+pub struct User {
+    pub id: UserId,
+    pub team_id: TeamId,
+    pub account_id: Option<AccountId>,
+    pub username: Username,
+    pub uid: Uid,
+    pub gid: Gid,
+    pub crypt_hash: CryptHash,
+    pub locked: bool,
+    /// `None` → team.home_pattern.
+    pub home: Option<String>,
+    /// `None` → team.default_shell.
+    pub shell: Option<String>,
+    pub password_changed_at: Option<i64>,
+    pub profile: Profile,
+    /// Admin-only JSON: note, vpn …
+    pub admin_extra: serde_json::Value,
+    /// docker / sudo attributes (DESIGN §2.8).
+    pub host_groups: BTreeSet<HostGroup>,
+}
+
+/// The user-editable whitelist.
+#[derive(Debug, Clone, Default)]
+pub struct Profile {
+    pub full_name: String,
+    pub student_id: String,
+    pub email: String,
+    pub phone: String,
+    /// line_id, telegram_id …
+    pub extra: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct Group {
+    pub id: GroupId,
+    pub team_id: TeamId,
+    pub name: GroupName,
+    /// What people call the project; free text. Empty: `name` is shown.
+    pub display_name: String,
+    /// Default `other_mode` of the volumes created for it (DESIGN §10.2).
+    pub visibility: portal_types::storage::Visibility,
+    pub gid: Gid,
+    pub kind: GroupKind,
+}
+
+/// A sum type, not inheritance: the difference between the two is rules, not behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupKind {
+    /// gid == uid, cannot be deleted, owner is fixed.
+    User {
+        user_id: UserId,
+    },
+    Normal {
+        owner: Option<UserId>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SshKey {
+    pub id: i64,
+    pub user_id: UserId,
+    pub key: String,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Resource {
+    pub id: ResourceId,
+    pub name: String,
+    pub kind: ResourceKind,
+    pub org_id: Option<OrgId>,
+    pub team_id: Option<TeamId>,
+    pub group_id: Option<GroupId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceKind {
+    Generic,
+    /// A storage pool, named the way the NAS exports it, e.g. `10.0.0.7` and
+    /// `/mnt/MainPool/Storage` (DESIGN §10.1). Where a compute node mounts it is that
+    /// node's own business and is not recorded.
+    Storage {
+        nfs_host: String,
+        nfs_path: String,
+    },
+}
+
+/// A `resources` row of kind storage, with its meta unpacked (DESIGN §10.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Storage {
+    pub id: ResourceId,
+    pub org_id: OrgId,
+    pub team_id: TeamId,
+    pub name: String,
+    pub nfs_host: String,
+    pub nfs_path: String,
+    /// Who may create volumes directly in the storage: team admins (`Managers`), or
+    /// everyone in the team.
+    pub child_policy: ChildPolicy,
+    /// Template a volume created directly in the storage gets by default.
+    pub child_template: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Volume {
+    pub id: VolumeId,
+    pub storage: ResourceId,
+    /// Kept when archived, so its managers can restore it; `None` only for an archived
+    /// volume whose group was deleted since.
+    pub group: Option<GroupId>,
+    /// `None`: directly in the storage.
+    pub parent: Option<VolumeId>,
+    /// Template key it was created with, or empty; informational.
+    pub template: String,
+    pub name: String,
+    pub path: String,
+    pub group_mode: Rw,
+    pub other_mode: OtherMode,
+    /// Who may create volumes below this one, besides its managers.
+    pub child_policy: ChildPolicy,
+    /// Whose a volume created below is by default.
+    pub child_owner: ChildOwner,
+    /// Template a volume created below gets by default.
+    pub child_template: Option<String>,
+    pub created_by: Option<UserId>,
+    pub archived_at: Option<i64>,
+}
+
+impl Volume {
+    pub fn is_archived(&self) -> bool {
+        self.archived_at.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChildPolicy {
+    Managers,
+    Members,
+    Everyone,
+}
+
+/// Whose a volume is by default when it is created below one: a project's (the creator
+/// picks or makes one), or the creator's own user group (DESIGN §10.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChildOwner {
+    #[default]
+    Project,
+    Creator,
+}
+
+impl ChildOwner {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChildOwner::Project => "project",
+            ChildOwner::Creator => "creator",
+        }
+    }
+}
+
+impl ChildPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChildPolicy::Managers => "managers",
+            ChildPolicy::Members => "members",
+            ChildPolicy::Everyone => "everyone",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MachineToken {
+    pub id: TokenId,
+    pub team_id: TeamId,
+    /// `Some` = storage token for portal-nasd.
+    pub resource_id: Option<ResourceId>,
+    pub name: String,
+    pub last_used_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub at: i64,
+    pub account_id: Option<AccountId>,
+    pub org_id: Option<OrgId>,
+    pub team_id: Option<TeamId>,
+    pub action: String,
+    pub target: String,
+    pub detail: serde_json::Value,
+}
+
+/// A request to join a team (DESIGN §2.7).
+#[derive(Debug, Clone)]
+pub struct RegistrationRequest {
+    pub id: RegistrationId,
+    pub team_id: TeamId,
+    pub account_id: AccountId,
+    /// Login of the account that applied.
+    pub login: String,
+    /// The username asked for; the admin may change it when approving.
+    pub username: String,
+    /// What the applicant filled in: profile fields, contacts (`extra`) and a note.
+    pub detail: serde_json::Value,
+    pub status: RegistrationStatus,
+    pub created_at: i64,
+    pub decided_at: Option<i64>,
+    pub decided_by: Option<AccountId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistrationStatus {
+    Pending,
+    /// `None` once the user has been deleted.
+    Approved {
+        user_id: Option<UserId>,
+    },
+    Rejected {
+        reason: String,
+    },
+}
+
+impl RegistrationStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved { .. } => "approved",
+            Self::Rejected { .. } => "rejected",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobStatus {
+    Queued,
+    Running,
+    Done,
+    /// It ran, and something could not be done; `problems` and `message` say what.
+    Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobStatus::Queued => "queued",
+            JobStatus::Running => "running",
+            JobStatus::Done => "done",
+            JobStatus::Failed => "failed",
+            JobStatus::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_open(self) -> bool {
+        matches!(self, JobStatus::Queued | JobStatus::Running)
+    }
+}
+
+/// Work on the NAS for one volume, done by a machine running `portal-agent jobs`
+/// (DESIGN §10.8).
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub id: JobId,
+    pub team_id: TeamId,
+    pub volume: VolumeId,
+    pub kind: portal_types::jobs::JobKind,
+    /// Import: the old directory, an absolute path on the NAS.
+    pub source: Option<String>,
+    pub mode: Option<portal_types::jobs::ImportMode>,
+    /// Import: the uid the old directory has to belong to; `None` when a team admin asked.
+    pub owner_uid: Option<u32>,
+    /// Import: once it is done, queue a repair of the volume.
+    pub then_repair: bool,
+    pub status: JobStatus,
+    pub cancel_requested: bool,
+    pub scanned: u64,
+    pub changed: u64,
+    pub problems: Vec<String>,
+    pub message: String,
+    pub created_by: Option<AccountId>,
+    /// The machine doing it.
+    pub worker: Option<TokenId>,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    /// When its machine last reported.
+    pub heartbeat_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+
+/// An NFS share of a NAS as machines mount it, e.g. `10.0.0.7` and `/mnt/MainPool/DS`
+/// (DESIGN §10.8). A storage whose path lies below one on the same NAS is covered by it:
+/// old data elsewhere in the share can be moved into the storage's volumes by a rename, and
+/// the managers of a volume may do that with directories of their own. One that covers no
+/// storage has no effect; a storage registered later is covered from then on.
+#[derive(Debug, Clone)]
+pub struct MountPoint {
+    pub id: MountId,
+    pub team_id: TeamId,
+    pub nfs_host: String,
+    pub nfs_path: String,
+}

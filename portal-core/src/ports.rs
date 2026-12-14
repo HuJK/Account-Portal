@@ -1,0 +1,337 @@
+//! Ports: what the domain needs from the outside (DESIGN §9.2). The SQLite implementation
+//! lives in portal-server.
+//!
+//! [`Store`] is the unit of work: one use case runs against one `Store`, which the server
+//! backs with one `BEGIN IMMEDIATE` transaction and commits when the service returns `Ok`.
+//! The sections follow the repositories named in the design (OrgRepo, TeamRepo, …).
+
+use std::collections::BTreeSet;
+
+use portal_types::HostGroup;
+
+use crate::entity::*;
+use crate::error::Result;
+use crate::storage::{OtherMode, Rw, TemplateSpec};
+use crate::vo::{CryptHash, Gid, RangeSet, Uid};
+
+/// SHA-256 of a bearer token or session id. Plaintext is never stored (DESIGN §4.2).
+pub type TokenHash = [u8; 32];
+
+/// Columns of a new `users` row. The user group is created by the database (DESIGN §7.3 b).
+#[derive(Debug, Clone)]
+pub struct UserRow {
+    pub team_id: TeamId,
+    pub account_id: Option<AccountId>,
+    pub username: String,
+    pub uid: Uid,
+    pub gid: Gid,
+    pub crypt_hash: CryptHash,
+    pub locked: bool,
+    pub home: Option<String>,
+    pub shell: Option<String>,
+    pub password_changed_at: Option<i64>,
+    pub profile: Profile,
+    pub admin_extra: serde_json::Value,
+}
+
+/// Which volumes of a storage a list wants (DESIGN §10.9).
+#[derive(Debug, Clone)]
+pub struct VolumeQuery {
+    pub storage: ResourceId,
+    pub place: VolumePlace,
+    /// Name, path or group contains this, whatever the case.
+    pub text: Option<String>,
+    /// Only volumes of these groups.
+    pub groups: Option<Vec<GroupId>>,
+    /// Only places a project's volume can be created in by more than its managers.
+    pub open: bool,
+    pub archived: bool,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum VolumePlace {
+    /// Directly in the storage.
+    Top,
+    /// Directly below this volume.
+    Children(VolumeId),
+    /// Anywhere below this path, at any depth.
+    Under(String),
+    Anywhere,
+}
+
+#[derive(Debug, Clone)]
+pub struct VolumeListed {
+    pub volume: Volume,
+    pub group: Option<Group>,
+    /// Live volumes directly below it.
+    pub children: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewJob {
+    pub team: TeamId,
+    pub volume: VolumeId,
+    pub kind: portal_types::jobs::JobKind,
+    pub source: Option<String>,
+    pub mode: Option<portal_types::jobs::ImportMode>,
+    pub owner_uid: Option<u32>,
+    pub then_repair: bool,
+    pub created_by: Option<AccountId>,
+    pub now: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct VolumeRow {
+    pub storage: ResourceId,
+    pub group: GroupId,
+    pub parent: Option<VolumeId>,
+    pub template: String,
+    pub name: String,
+    pub path: String,
+    pub group_mode: Rw,
+    pub other_mode: OtherMode,
+    pub child_policy: ChildPolicy,
+    pub child_owner: ChildOwner,
+    pub child_template: Option<String>,
+    pub created_by: Option<UserId>,
+}
+
+/// Group roles of a set of users, for [`crate::authz::Actor`].
+#[derive(Debug, Clone, Default)]
+pub struct GroupRoles {
+    pub owner_of: BTreeSet<GroupId>,
+    pub admin_of: BTreeSet<GroupId>,
+    pub member_of: BTreeSet<GroupId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewAudit<'a> {
+    pub at: i64,
+    pub account: Option<AccountId>,
+    pub org: Option<OrgId>,
+    pub team: Option<TeamId>,
+    pub action: &'a str,
+    pub target: String,
+    /// Never hashes, never pasted import text (DESIGN §5.3, §8).
+    pub detail: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditFilter {
+    /// `None` = everything (system admin).
+    pub orgs: Option<Vec<OrgId>>,
+    pub teams: Option<Vec<TeamId>>,
+    pub before_id: Option<i64>,
+    pub limit: u32,
+}
+
+pub trait Store {
+    // ---- orgs ---------------------------------------------------------------------------
+    fn org_get(&self, id: OrgId) -> Result<Org>;
+    fn org_list(&self) -> Result<Vec<Org>>;
+    fn org_insert(&mut self, name: &str) -> Result<OrgId>;
+    fn org_rename(&mut self, id: OrgId, name: &str) -> Result<()>;
+    /// Refused while the org has teams (DESIGN §2.5).
+    fn org_delete(&mut self, id: OrgId) -> Result<()>;
+    fn org_admins(&self, id: OrgId) -> Result<Vec<Account>>;
+    fn org_set_admins(&mut self, id: OrgId, accounts: &[AccountId]) -> Result<()>;
+
+    // ---- teams --------------------------------------------------------------------------
+    fn team_get(&self, id: TeamId) -> Result<Team>;
+    fn team_list(&self, org: Option<OrgId>) -> Result<Vec<Team>>;
+    fn team_insert(&mut self, org: OrgId, name: &str) -> Result<TeamId>;
+    /// Every column but `id`, `org_id` and `serial`.
+    fn team_update(&mut self, team: &Team) -> Result<()>;
+    fn team_delete(&mut self, id: TeamId) -> Result<()>;
+    fn team_ranges(&self, id: TeamId) -> Result<RangeSet>;
+    fn team_set_ranges(&mut self, id: TeamId, ranges: &RangeSet) -> Result<()>;
+    fn team_admins(&self, id: TeamId) -> Result<Vec<Account>>;
+    fn team_set_admins(&mut self, id: TeamId, accounts: &[AccountId]) -> Result<()>;
+
+    // ---- accounts and sessions ----------------------------------------------------------
+    fn account_get(&self, id: AccountId) -> Result<Account>;
+    fn account_find_by_login(&self, login: &str) -> Result<Option<Account>>;
+    fn account_list(&self) -> Result<Vec<Account>>;
+    fn account_insert(&mut self, login: &str, hash: &CryptHash, display_name: &str, system: bool) -> Result<AccountId>;
+    fn account_update(&mut self, id: AccountId, display_name: &str, system: bool) -> Result<()>;
+    fn account_set_password(&mut self, id: AccountId, hash: &CryptHash) -> Result<()>;
+    fn account_delete(&mut self, id: AccountId) -> Result<()>;
+    /// (orgs, teams) the account administers.
+    fn account_roles(&self, id: AccountId) -> Result<(BTreeSet<OrgId>, BTreeSet<TeamId>)>;
+    fn system_admin_count(&self) -> Result<u32>;
+
+    fn session_insert(&mut self, hash: &TokenHash, account: AccountId, now: i64, expires_at: i64) -> Result<()>;
+    /// The account of a session that has not expired.
+    fn session_find(&self, hash: &TokenHash, now: i64) -> Result<Option<AccountId>>;
+    fn session_delete(&mut self, hash: &TokenHash) -> Result<()>;
+    /// Every session of the account except `keep`; also drops expired sessions of anybody.
+    fn session_delete_others(&mut self, account: AccountId, keep: Option<&TokenHash>, now: i64) -> Result<()>;
+
+    // ---- users --------------------------------------------------------------------------
+    fn user_get(&self, id: UserId) -> Result<User>;
+    fn user_find_by_username(&self, team: TeamId, username: &str) -> Result<Option<User>>;
+    fn user_list(&self, team: TeamId) -> Result<Vec<User>>;
+    fn users_of_account(&self, account: AccountId) -> Result<Vec<User>>;
+    fn user_insert(&mut self, row: &UserRow) -> Result<UserId>;
+    /// Every mutable column; the user group follows through the triggers.
+    fn user_update(&mut self, user: &User) -> Result<()>;
+    fn user_delete(&mut self, id: UserId) -> Result<()>;
+    fn user_set_password(&mut self, id: UserId, hash: &CryptHash, now: i64) -> Result<()>;
+    fn user_set_host_groups(&mut self, id: UserId, groups: &BTreeSet<HostGroup>) -> Result<()>;
+    fn user_set_primary_gid(&mut self, id: UserId, gid: Gid) -> Result<()>;
+    fn ssh_keys(&self, user: UserId) -> Result<Vec<SshKey>>;
+    /// All keys of a team, for the snapshot.
+    fn ssh_keys_of_team(&self, team: TeamId) -> Result<Vec<SshKey>>;
+    fn ssh_key_insert(&mut self, user: UserId, key: &str, comment: &str) -> Result<i64>;
+    fn ssh_key_delete(&mut self, user: UserId, key_id: i64) -> Result<()>;
+
+    // ---- groups -------------------------------------------------------------------------
+    fn group_get(&self, id: GroupId) -> Result<Group>;
+    fn group_find_by_name(&self, team: TeamId, name: &str) -> Result<Option<Group>>;
+    fn group_find_by_gid(&self, team: TeamId, gid: Gid) -> Result<Option<Group>>;
+    fn group_list(&self, team: TeamId) -> Result<Vec<Group>>;
+    fn group_insert(
+        &mut self,
+        team: TeamId,
+        name: &str,
+        display_name: &str,
+        visibility: portal_types::storage::Visibility,
+        gid: Gid,
+        owner: Option<UserId>,
+    ) -> Result<GroupId>;
+    /// What the owner may change: the display name and the visibility.
+    fn group_set_profile(
+        &mut self,
+        id: GroupId,
+        display_name: &str,
+        visibility: portal_types::storage::Visibility,
+    ) -> Result<()>;
+    /// Name and gid of a normal group.
+    fn group_update(&mut self, id: GroupId, name: &str, gid: Gid) -> Result<()>;
+    fn group_set_owner(&mut self, id: GroupId, owner: Option<UserId>) -> Result<()>;
+    fn group_delete(&mut self, id: GroupId) -> Result<()>;
+    fn group_members(&self, id: GroupId) -> Result<Vec<UserId>>;
+    fn group_set_members(&mut self, id: GroupId, members: &[UserId]) -> Result<()>;
+    fn group_admins(&self, id: GroupId) -> Result<Vec<UserId>>;
+    fn group_set_admins(&mut self, id: GroupId, admins: &[UserId]) -> Result<()>;
+    /// (group, member) pairs of a whole team, for the snapshot.
+    fn memberships_of_team(&self, team: TeamId) -> Result<Vec<(GroupId, UserId)>>;
+    /// Normal groups the user owns.
+    fn groups_owned_count(&self, user: UserId) -> Result<u32>;
+    /// Groups the user is a member of.
+    fn memberships_count(&self, user: UserId) -> Result<u32>;
+    fn users_with_primary_gid(&self, team: TeamId, gid: Gid) -> Result<Vec<UserId>>;
+    fn group_roles(&self, users: &[UserId]) -> Result<GroupRoles>;
+
+    // ---- machine tokens -----------------------------------------------------------------
+    fn token_insert(
+        &mut self,
+        team: TeamId,
+        resource: Option<ResourceId>,
+        name: &str,
+        hash: &TokenHash,
+    ) -> Result<TokenId>;
+    fn token_get(&self, id: TokenId) -> Result<MachineToken>;
+    fn token_list(&self, team: TeamId) -> Result<Vec<MachineToken>>;
+    fn token_find_by_hash(&self, hash: &TokenHash) -> Result<Option<MachineToken>>;
+    fn token_revoke(&mut self, id: TokenId, now: i64) -> Result<()>;
+    fn token_touch(&mut self, id: TokenId, now: i64) -> Result<()>;
+
+    // ---- storage ------------------------------------------------------------------------
+    fn storage_get(&self, id: ResourceId) -> Result<Storage>;
+    fn storage_list(&self, team: TeamId) -> Result<Vec<Storage>>;
+    fn storage_insert(&mut self, team: TeamId, org: OrgId, name: &str, host: &str, path: &str) -> Result<ResourceId>;
+    fn storage_update(&mut self, storage: &Storage) -> Result<()>;
+    fn storage_delete(&mut self, id: ResourceId) -> Result<()>;
+    fn template_get(&self, key: &str) -> Result<TemplateSpec>;
+    fn template_list(&self) -> Result<Vec<TemplateSpec>>;
+    fn template_put(&mut self, spec: &TemplateSpec) -> Result<()>;
+    fn template_delete(&mut self, key: &str) -> Result<()>;
+    fn volume_get(&self, id: VolumeId) -> Result<Volume>;
+    fn volume_find_by_path(&self, storage: ResourceId, path: &str) -> Result<Option<Volume>>;
+    fn volume_children(&self, id: VolumeId) -> Result<Vec<Volume>>;
+    fn volumes_of_storage(&self, storage: ResourceId) -> Result<Vec<Volume>>;
+    /// Every volume of the group, archived ones included.
+    fn volumes_of_group(&self, group: GroupId) -> Result<Vec<Volume>>;
+    fn volume_insert(&mut self, row: &VolumeRow) -> Result<VolumeId>;
+    fn volume_update(&mut self, id: VolumeId, group: GroupId, group_mode: Rw, other_mode: OtherMode) -> Result<()>;
+    /// Who may create volumes below it, whose they are and with which template by default.
+    fn volume_set_children(
+        &mut self,
+        id: VolumeId,
+        policy: ChildPolicy,
+        owner: ChildOwner,
+        template: Option<&str>,
+    ) -> Result<()>;
+    /// Live again, with this group.
+    fn volume_restore(&mut self, id: VolumeId, group: GroupId) -> Result<()>;
+    /// Sets `archived_at`; the group stays, so its managers can restore it.
+    fn volume_archive(&mut self, id: VolumeId, now: i64) -> Result<()>;
+    /// Removes the record of an archived volume; nothing on the NAS is touched.
+    fn volume_delete(&mut self, id: VolumeId) -> Result<()>;
+
+    /// One page of a storage's volumes with what a list shows of each, and how many match.
+    fn volume_page(&self, q: &VolumeQuery) -> Result<(Vec<VolumeListed>, u64)>;
+    /// Live and archived volumes of a storage.
+    fn storage_counts(&self, storage: ResourceId) -> Result<(u64, u64)>;
+    fn pin_set(&mut self, account: AccountId, volume: VolumeId, now: i64) -> Result<()>;
+    fn pin_unset(&mut self, account: AccountId, volume: VolumeId) -> Result<()>;
+    /// Oldest first.
+    fn pins_of(&self, account: AccountId) -> Result<Vec<VolumeId>>;
+
+    // ---- mount points (DESIGN §10.8) ----------------------------------------------------
+    fn mount_list(&self, team: TeamId) -> Result<Vec<MountPoint>>;
+    fn mount_get(&self, id: MountId) -> Result<MountPoint>;
+    fn mount_insert(&mut self, team: TeamId, host: &str, path: &str) -> Result<MountId>;
+    fn mount_delete(&mut self, id: MountId) -> Result<()>;
+
+    // ---- jobs (DESIGN §10.8) ------------------------------------------------------------
+    fn job_insert(&mut self, job: &NewJob) -> Result<JobId>;
+    fn job_get(&self, id: JobId) -> Result<Job>;
+    /// Newest first.
+    fn jobs_of_volume(&self, volume: VolumeId, limit: usize) -> Result<Vec<Job>>;
+    /// The queued or running job of the volume; there is at most one.
+    fn job_open_of_volume(&self, volume: VolumeId) -> Result<Option<Job>>;
+    /// What `worker` is to do next in `team`: a job it was already running (it restarted),
+    /// one whose machine has not reported since `stale_before`, or the oldest queued one.
+    fn job_next(&self, team: TeamId, worker: TokenId, stale_before: i64) -> Result<Option<Job>>;
+    fn job_start(&mut self, id: JobId, worker: TokenId, now: i64) -> Result<()>;
+    fn job_progress(&mut self, id: JobId, scanned: u64, changed: u64, now: i64) -> Result<()>;
+    fn job_finish(
+        &mut self,
+        id: JobId,
+        status: JobStatus,
+        report: &portal_types::jobs::JobReport,
+        now: i64,
+    ) -> Result<()>;
+    fn job_request_cancel(&mut self, id: JobId) -> Result<()>;
+
+    // ---- registration requests ----------------------------------------------------------
+    /// A pending request; a second pending one of the same account and team is a conflict.
+    fn registration_insert(
+        &mut self,
+        team: TeamId,
+        account: AccountId,
+        username: &str,
+        detail: &serde_json::Value,
+        now: i64,
+    ) -> Result<RegistrationId>;
+    fn registration_get(&self, id: RegistrationId) -> Result<RegistrationRequest>;
+    /// Newest first.
+    fn registration_list(&self, team: TeamId, pending_only: bool) -> Result<Vec<RegistrationRequest>>;
+    fn registrations_of_account(&self, account: AccountId) -> Result<Vec<RegistrationRequest>>;
+    fn registration_pending_count(&self, team: TeamId) -> Result<u32>;
+    fn registration_decide(
+        &mut self,
+        id: RegistrationId,
+        status: &RegistrationStatus,
+        by: Option<AccountId>,
+        now: i64,
+    ) -> Result<()>;
+
+    // ---- audit --------------------------------------------------------------------------
+    fn audit_insert(&mut self, entry: &NewAudit<'_>) -> Result<()>;
+    fn audit_list(&self, filter: &AuditFilter) -> Result<Vec<AuditEntry>>;
+}

@@ -1,0 +1,34 @@
+# /etc/account-agent/config.toml (DESIGN §6.1). Try it with `portal-agent sync --dry-run`.
+
+server = "https://portal.example.edu"
+# The machine token, issued in the portal for this node. Mode 0600, owned by root.
+token_file = "/etc/account-agent/token"
+# Only when the portal's certificate is not from a public CA.
+# ca_file = "/etc/account-agent/ca.pem"
+
+# central: /etc/ssh/authorized_keys.d/<username>, with
+#          `AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u` in sshd_config
+# home:    ~user/.ssh/authorized_keys
+authorized_keys_mode = "central"
+
+# Refuse a snapshot with fewer users than this, so a wiped server cannot wipe the node.
+min_users_guard = 1
+
+# Portal attribute → local groups to try, first one that exists. [] refuses the attribute here.
+[host_groups]
+docker = ["docker"]
+sudo = ["sudo", "wheel"]
+
+[storage]
+# Create, correct and archive volume directories through this node's NFS mounts. Needs the
+# export to keep root for this node. false on nodes that only use the volumes.
+provision = true
+# auto: hand the volume list to the portal_nfs kernel module when it is loaded
+# required: a run fails when it is not    off: never
+kmod = "auto"
+# `portal-agent jobs` only: mount the NFS shares the portal lists as mount points, at
+# /mnt/account-portal/<address>/<path>, when the process may (root with CAP_SYS_ADMIN and
+# mount.nfs installed). Nothing is unmounted. false: mount them yourself.
+# automount = true
+# mount_dir = "/mnt/account-portal"
+# mount_options = "rw,hard,nosuid,nodev,retry=0"

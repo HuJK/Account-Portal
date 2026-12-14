@@ -1,0 +1,253 @@
+//! Work on the NAS for a volume (DESIGN §10.8): moving an old directory into it, and
+//! bringing group and modes of what is in it in line with the volume's settings. The portal
+//! only keeps the queue; a machine running `portal-agent jobs` does the work through its
+//! NFS mount and reports back.
+
+use portal_types::jobs::{ImportMode, JobKind, JobOrder, JobReport, MAX_PROBLEMS};
+use serde_json::json;
+
+use crate::authz::{authorize, Action, Actor, TeamScope};
+use crate::entity::*;
+use crate::error::{conflict, invalid, DomainError, Result};
+use crate::ports::NewJob;
+use crate::storage::nfs_target;
+
+use super::{AuditScope, Cx};
+
+/// A running job whose machine has been silent this long may be taken by another machine,
+/// or by the same one after a restart. Seconds.
+pub const STALE_AFTER: i64 = 120;
+
+pub struct NewJobRequest {
+    pub kind: JobKind,
+    /// Import: the old directory, an absolute path on the NAS of the volume's storage.
+    pub source: Option<String>,
+    pub mode: Option<ImportMode>,
+    /// Import: repair group and modes of the volume right after.
+    pub then_repair: bool,
+}
+
+pub struct JobService;
+
+impl JobService {
+    fn load(cx: &Cx<'_>, volume: VolumeId) -> Result<(Volume, Storage, TeamScope)> {
+        let volume = cx.store.volume_get(volume)?;
+        let storage = cx.store.storage_get(volume.storage)?;
+        let scope = cx.scope(storage.team_id)?;
+        Ok((volume, storage, scope))
+    }
+
+    fn parts(path: &str) -> Vec<&str> {
+        path.split('/').filter(|p| !p.is_empty()).collect()
+    }
+
+    /// The old directory the way the storage's own path is spelled, and never the storage
+    /// itself, something in it, or something it is in: those directories are the portal's.
+    fn source(storage: &Storage, raw: &str) -> Result<String> {
+        let target = nfs_target(&storage.nfs_host, raw.trim(), "")?;
+        // "address:/path"; the address has no ":/" in it, a path may.
+        let path = target
+            .split_once(":/")
+            .map(|(_, p)| format!("/{p}"))
+            .unwrap_or_default();
+        let (old, root) = (Self::parts(&path), Self::parts(&storage.nfs_path));
+        if old.starts_with(&root) || root.starts_with(&old) {
+            return invalid(format!(
+                "{path} is inside the storage ({}) or contains it; only a directory outside it can be moved in",
+                storage.nfs_path
+            ));
+        }
+        Ok(path)
+    }
+
+    /// Fixing group and modes only makes the directory what the volume already says, so the
+    /// volume's managers may ask for it. Moving an old directory in decides whose data it
+    /// becomes. A team admin moves any directory outside the storage. The managers of a
+    /// volume may move one in once a mount point covers the storage (the share it is in), and
+    /// then only a directory in that share which is their own: the machine doing the job
+    /// checks that it belongs to their uid.
+    pub fn request(cx: &mut Cx<'_>, actor: &Actor, volume: VolumeId, new: NewJobRequest) -> Result<Job> {
+        let (volume, storage, scope) = Self::load(cx, volume)?;
+        let Some(group) = volume.group.filter(|_| !volume.is_archived()) else {
+            return conflict("the volume is archived");
+        };
+        let (source, mode, owner_uid) = match new.kind {
+            JobKind::Repair => {
+                authorize(actor, Action::ManageVolumes { scope, group })?;
+                if new.source.is_some() || new.mode.is_some() || new.then_repair {
+                    return invalid("source and mode belong to an import");
+                }
+                (None, None, None)
+            }
+            JobKind::Import => {
+                let admin = authorize(actor, Action::ManageGroups(scope)).is_ok();
+                if !admin {
+                    authorize(actor, Action::ManageVolumes { scope, group })?;
+                }
+                let Some(raw) = new.source.as_deref().filter(|s| !s.trim().is_empty()) else {
+                    return invalid("an import needs source: the old directory's path on the NAS");
+                };
+                let source = Self::source(&storage, raw)?;
+                let owner_uid = if admin {
+                    None
+                } else {
+                    let Some(mount) = super::volume::MountService::covering(cx, &storage)? else {
+                        return Err(DomainError::Forbidden);
+                    };
+                    let root = &mount.nfs_path;
+                    let (old, root_parts) = (Self::parts(&source), Self::parts(root));
+                    if old.len() <= root_parts.len() || !old.starts_with(&root_parts) {
+                        return invalid(format!(
+                            "only a directory in the same mount point ({root}) can be moved in"
+                        ));
+                    }
+                    let me = actor.user_in(scope.team).ok_or(DomainError::Forbidden)?;
+                    Some(cx.store.user_get(me)?.uid.0)
+                };
+                (Some(source), Some(new.mode.unwrap_or_default()), owner_uid)
+            }
+        };
+        if let Some(open) = cx.store.job_open_of_volume(volume.id)? {
+            return conflict(format!(
+                "this volume already has a job {} ({})",
+                open.status.as_str(),
+                open.kind.as_str()
+            ));
+        }
+        let id = cx.store.job_insert(&NewJob {
+            team: scope.team,
+            volume: volume.id,
+            kind: new.kind,
+            source: source.clone(),
+            mode,
+            owner_uid,
+            then_repair: new.kind == JobKind::Import && new.then_repair,
+            created_by: actor.account_id,
+            now: cx.now,
+        })?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            &format!("volume.{}", new.kind.as_str()),
+            format!("storage:{}/{}", storage.name, volume.path),
+            json!({ "source": source, "mode": mode.map(ImportMode::as_str) }),
+        )?;
+        cx.store.job_get(id)
+    }
+
+    /// Newest first.
+    pub fn list(cx: &Cx<'_>, actor: &Actor, volume: VolumeId) -> Result<Vec<Job>> {
+        let (volume, _, scope) = Self::load(cx, volume)?;
+        authorize(actor, Action::ViewTeam(scope))?;
+        cx.store.jobs_of_volume(volume.id, 10)
+    }
+
+    /// A queued job is dropped; a running one is told to stop at its next report. What it
+    /// did so far stays done.
+    pub fn cancel(cx: &mut Cx<'_>, actor: &Actor, id: JobId) -> Result<Job> {
+        let job = cx.store.job_get(id)?;
+        let (volume, _, scope) = Self::load(cx, job.volume)?;
+        match (job.kind, volume.group) {
+            // An import asked for by a manager of the volume is theirs to stop as well.
+            (JobKind::Repair, Some(group)) => authorize(actor, Action::ManageVolumes { scope, group })?,
+            (JobKind::Import, Some(group)) if job.owner_uid.is_some() => {
+                authorize(actor, Action::ManageVolumes { scope, group })?
+            }
+            _ => authorize(actor, Action::ManageGroups(scope))?,
+        }
+        match job.status {
+            JobStatus::Queued => {
+                let report = JobReport {
+                    message: "cancelled before it started".into(),
+                    ..Default::default()
+                };
+                cx.store.job_finish(id, JobStatus::Cancelled, &report, cx.now)?;
+            }
+            JobStatus::Running => cx.store.job_request_cancel(id)?,
+            _ => return conflict("the job is already over"),
+        }
+        cx.store.job_get(id)
+    }
+
+    // ---- the machine's side -------------------------------------------------------------
+
+    /// The next job for this machine, marked as running on it.
+    pub fn claim(cx: &mut Cx<'_>, machine: &MachineToken) -> Result<Option<JobOrder>> {
+        loop {
+            let Some(job) = cx.store.job_next(machine.team_id, machine.id, cx.now - STALE_AFTER)? else {
+                return Ok(None);
+            };
+            let volume = cx.store.volume_get(job.volume)?;
+            if volume.is_archived() {
+                let report = JobReport {
+                    message: "the volume was archived before the job ran".into(),
+                    ..Default::default()
+                };
+                cx.store.job_finish(job.id, JobStatus::Cancelled, &report, cx.now)?;
+                continue;
+            }
+            cx.store.job_start(job.id, machine.id, cx.now)?;
+            return Ok(Some(JobOrder {
+                id: job.id.0,
+                kind: job.kind,
+                storage_id: volume.storage.0,
+                volume_id: volume.id.0,
+                path: volume.path,
+                source: job.source,
+                mode: job.mode,
+                owner_uid: job.owner_uid,
+            }));
+        }
+    }
+
+    fn mine(cx: &Cx<'_>, machine: &MachineToken, id: JobId) -> Result<Job> {
+        let job = cx.store.job_get(id)?;
+        if job.team_id != machine.team_id {
+            return Err(DomainError::NotFound(format!("job {}", id.0)));
+        }
+        if job.status != JobStatus::Running || job.worker != Some(machine.id) {
+            return conflict("the job is not running on this machine");
+        }
+        Ok(job)
+    }
+
+    /// Returns whether the job was asked to stop.
+    pub fn progress(cx: &mut Cx<'_>, machine: &MachineToken, id: JobId, report: &JobReport) -> Result<bool> {
+        let job = Self::mine(cx, machine, id)?;
+        cx.store.job_progress(id, report.scanned, report.changed, cx.now)?;
+        Ok(job.cancel_requested)
+    }
+
+    pub fn finish(cx: &mut Cx<'_>, machine: &MachineToken, id: JobId, mut report: JobReport) -> Result<()> {
+        let job = Self::mine(cx, machine, id)?;
+        report.problems.truncate(MAX_PROBLEMS);
+        for p in &mut report.problems {
+            if p.len() > 500 {
+                let cut = (0..=500).rev().find(|i| p.is_char_boundary(*i)).unwrap_or(0);
+                p.truncate(cut);
+            }
+        }
+        let status = match (report.ok, job.cancel_requested) {
+            (true, _) => JobStatus::Done,
+            (false, true) => JobStatus::Cancelled,
+            (false, false) => JobStatus::Failed,
+        };
+        cx.store.job_finish(id, status, &report, cx.now)?;
+        // What was moved in keeps its old group and modes; whoever asked wanted them set
+        // right after. Not after a failure: somebody has to look at that first.
+        if status == JobStatus::Done && job.then_repair {
+            cx.store.job_insert(&NewJob {
+                team: job.team_id,
+                volume: job.volume,
+                kind: JobKind::Repair,
+                source: None,
+                mode: None,
+                owner_uid: None,
+                then_repair: false,
+                created_by: job.created_by,
+                now: cx.now,
+            })?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,18 @@
+# TLS in front of portal-server (DESIGN §1: the server only speaks HTTP).
+# `tls internal` issues a certificate from Caddy's own CA; agents trust it through
+# `ca_file` = /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt.
+# With a real name and a public CA, replace the address and drop `tls internal`.
+{
+	skip_install_trust
+}
+
+https://10.0.0.10 {
+	bind 10.0.0.10
+	tls internal
+	reverse_proxy 127.0.0.1:8080
+}
+
+http://10.0.0.10 {
+	bind 10.0.0.10
+	redir https://{host}{uri} permanent
+}

@@ -1,0 +1,46 @@
+//! Linux agent: pulls the team snapshot and merges it into the local passwd / shadow /
+//! group / authorized_keys, then sets up the team's volumes on the NAS (DESIGN §6, §10.4).
+//! Runs as root from a systemd timer.
+
+mod client;
+mod config;
+mod etc;
+mod files;
+mod fsx;
+mod host_groups;
+mod jobs;
+mod keys;
+mod listing;
+mod mounts;
+mod state;
+mod storage;
+mod sync;
+
+use anyhow::{bail, Result};
+
+const DEFAULT_CONFIG: &str = "/etc/account-agent/config.toml";
+
+const USAGE: &str = "usage: portal-agent sync [--dry-run]
+       portal-agent jobs [--once]
+
+  sync        one run: accounts, then the volumes' directories
+  --dry-run   show what a run would change; writes nothing
+  jobs        stay and do the portal's work on the NAS: moving old directories into
+              volumes and repairing group and modes (one machine that mounts the NAS)
+  --once      do the jobs that are waiting, then exit
+
+The configuration is read from /etc/account-agent/config.toml, or from the file named in
+ACCOUNT_AGENT_CONFIG.";
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let config = || {
+        let path = std::env::var("ACCOUNT_AGENT_CONFIG").unwrap_or_else(|_| DEFAULT_CONFIG.into());
+        config::Config::load(&path)
+    };
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["sync"] | ["sync", "--dry-run"] => sync::sync(&config()?, args.len() == 2),
+        ["jobs"] | ["jobs", "--once"] => jobs::run(&config()?, args.len() == 2),
+        _ => bail!("{USAGE}"),
+    }
+}

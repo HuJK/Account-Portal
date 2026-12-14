@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["portal-types", "portal-core", "portal-server", "portal-agent", "portal-nasd"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+portal-types = { path = "portal-types" }
+portal-core = { path = "portal-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+toml = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+axum = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+libc = "0.2"
+# TLS for the agent: rustls with the ring provider. ring builds for musl with any C compiler,
+# which keeps the agent a static binary that runs on every node whatever its glibc.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -1,0 +1,1555 @@
+//! The SQLite implementation of [`portal_core::ports::Store`] (work item REPO-01).
+//!
+//! One `SqliteStore` wraps one connection inside one transaction; `db::Db` decides which.
+//! Constraint and trigger failures are the database's backstop for rules the services
+//! check first (DESIGN §9.3), so they are mapped to the same error kinds.
+
+use std::collections::BTreeSet;
+
+use portal_core::entity::*;
+use portal_core::ports::*;
+use portal_core::storage::{OtherMode, Rw, TemplateSpec};
+use portal_core::vo::{CryptHash, Gid, GroupName, IdRange, RangeSet, Uid, Username};
+use portal_core::DomainError;
+use portal_types::storage::Visibility;
+use portal_types::HostGroup;
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, ErrorCode, OptionalExtension, Row};
+
+type Result<T> = std::result::Result<T, DomainError>;
+
+pub struct SqliteStore<'c> {
+    conn: &'c Connection,
+}
+
+impl<'c> SqliteStore<'c> {
+    pub fn new(conn: &'c Connection) -> Self {
+        Self { conn }
+    }
+}
+
+/// SQLite extended result codes of constraint failures.
+const UNIQUE: i32 = 2067;
+const PRIMARY_KEY: i32 = 1555;
+const FOREIGN_KEY: i32 = 787;
+
+fn db(e: rusqlite::Error) -> DomainError {
+    match &e {
+        rusqlite::Error::QueryReturnedNoRows => DomainError::NotFound("no such row".into()),
+        rusqlite::Error::SqliteFailure(code, msg) if code.code == ErrorCode::ConstraintViolation => {
+            let msg = msg.clone().unwrap_or_default();
+            match code.extended_code {
+                UNIQUE | PRIMARY_KEY => DomainError::Conflict(format!("already exists ({msg})")),
+                FOREIGN_KEY => DomainError::Conflict("still referenced by other records".into()),
+                // CHECK, NOT NULL and RAISE(ABORT) from the triggers of DESIGN §7.3
+                _ => DomainError::Invalid(msg),
+            }
+        }
+        _ => DomainError::Internal(e.to_string()),
+    }
+}
+
+fn missing(what: &str, id: i64) -> impl FnOnce(rusqlite::Error) -> DomainError + '_ {
+    move |e| match e {
+        rusqlite::Error::QueryReturnedNoRows => DomainError::NotFound(format!("{what} {id}")),
+        e => db(e),
+    }
+}
+
+/// A stored value that no longer passes its own validation: a bug or a hand edit.
+fn corrupt(what: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        0,
+        rusqlite::types::Type::Text,
+        format!("stored {what} is not valid").into(),
+    )
+}
+
+fn json(text: String) -> serde_json::Value {
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+fn placeholders(n: usize) -> String {
+    vec!["?"; n].join(",")
+}
+
+// ---- row mappers ------------------------------------------------------------------------
+
+const TEAM: &str = "id, org_id, name, serial, home_pattern, default_shell, registration_mode, registration_code, \
+                    max_owned_groups, max_groups_per_user";
+
+fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
+    let mode: String = r.get(6)?;
+    Ok(Team {
+        id: TeamId(r.get(0)?),
+        org_id: OrgId(r.get(1)?),
+        name: r.get(2)?,
+        serial: r.get::<_, i64>(3)? as u64,
+        home_pattern: r.get(4)?,
+        default_shell: r.get(5)?,
+        registration_mode: match mode.as_str() {
+            "closed" => RegistrationMode::Closed,
+            "approval" => RegistrationMode::Approval,
+            "open" => RegistrationMode::Open,
+            _ => return Err(corrupt("registration_mode")),
+        },
+        registration_code: r.get(7)?,
+        max_owned_groups: r.get(8)?,
+        max_groups_per_user: r.get(9)?,
+    })
+}
+
+const ACCOUNT: &str = "a.id, a.login, a.password_hash, a.display_name, a.is_system_admin";
+
+fn account(r: &Row<'_>) -> rusqlite::Result<Account> {
+    Ok(Account {
+        id: AccountId(r.get(0)?),
+        login: r.get(1)?,
+        password_hash: CryptHash::parse(r.get::<_, String>(2)?).map_err(|_| corrupt("password hash"))?,
+        display_name: r.get(3)?,
+        is_system_admin: r.get(4)?,
+    })
+}
+
+const USER: &str = "u.id, u.team_id, u.account_id, u.username, u.uid, u.gid, u.crypt_hash, u.locked, u.home, u.shell, \
+                    u.password_changed_at, u.full_name, u.student_id, u.email, u.phone, u.extra, u.admin_extra, \
+                    (SELECT group_concat(key) FROM user_host_groups h WHERE h.user_id = u.id)";
+
+fn user(r: &Row<'_>) -> rusqlite::Result<User> {
+    let host_groups: Option<String> = r.get(17)?;
+    Ok(User {
+        id: UserId(r.get(0)?),
+        team_id: TeamId(r.get(1)?),
+        account_id: r.get::<_, Option<i64>>(2)?.map(AccountId),
+        username: Username::new(r.get::<_, String>(3)?).map_err(|_| corrupt("username"))?,
+        uid: Uid(r.get(4)?),
+        gid: Gid(r.get(5)?),
+        crypt_hash: CryptHash::parse(r.get::<_, String>(6)?).map_err(|_| corrupt("crypt hash"))?,
+        locked: r.get(7)?,
+        home: r.get(8)?,
+        shell: r.get(9)?,
+        password_changed_at: r.get(10)?,
+        profile: Profile {
+            full_name: r.get(11)?,
+            student_id: r.get(12)?,
+            email: r.get(13)?,
+            phone: r.get(14)?,
+            extra: json(r.get(15)?),
+        },
+        admin_extra: json(r.get(16)?),
+        host_groups: host_groups
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|k| match k {
+                "docker" => Some(HostGroup::Docker),
+                "sudo" => Some(HostGroup::Sudo),
+                _ => None,
+            })
+            .collect(),
+    })
+}
+
+const GROUP: &str = "id, team_id, name, gid, kind, user_id, owner_user_id, display_name, visibility";
+
+fn group(r: &Row<'_>) -> rusqlite::Result<Group> {
+    let kind: String = r.get(4)?;
+    Ok(Group {
+        id: GroupId(r.get(0)?),
+        team_id: TeamId(r.get(1)?),
+        name: GroupName::new(r.get::<_, String>(2)?).map_err(|_| corrupt("group name"))?,
+        display_name: r.get(7)?,
+        visibility: Visibility::parse(&r.get::<_, String>(8)?).ok_or_else(|| corrupt("group visibility"))?,
+        gid: Gid(r.get(3)?),
+        kind: match (kind.as_str(), r.get::<_, Option<i64>>(5)?) {
+            ("user", Some(u)) => GroupKind::User { user_id: UserId(u) },
+            ("normal", None) => GroupKind::Normal {
+                owner: r.get::<_, Option<i64>>(6)?.map(UserId),
+            },
+            _ => return Err(corrupt("group kind")),
+        },
+    })
+}
+
+const TOKEN: &str = "id, team_id, resource_id, name, last_used_at, revoked_at";
+
+fn token(r: &Row<'_>) -> rusqlite::Result<MachineToken> {
+    Ok(MachineToken {
+        id: TokenId(r.get(0)?),
+        team_id: TeamId(r.get(1)?),
+        resource_id: r.get::<_, Option<i64>>(2)?.map(ResourceId),
+        name: r.get(3)?,
+        last_used_at: r.get(4)?,
+        revoked_at: r.get(5)?,
+    })
+}
+
+const STORAGE: &str = "SELECT r.id, t.org_id, r.team_id, r.name, r.meta FROM resources r \
+                       JOIN teams t ON t.id = r.team_id WHERE r.kind = 'storage'";
+
+fn storage(r: &Row<'_>) -> rusqlite::Result<Storage> {
+    let meta = json(r.get(4)?);
+    let text = |k: &str| meta.get(k).and_then(|v| v.as_str());
+    let field = |k: &str| text(k).unwrap_or_default().to_string();
+    Ok(Storage {
+        id: ResourceId(r.get(0)?),
+        org_id: OrgId(r.get(1)?),
+        team_id: TeamId(r.get(2)?),
+        name: r.get(3)?,
+        nfs_host: field("nfs_host"),
+        nfs_path: field("nfs_path"),
+        child_policy: match text("child_policy") {
+            Some(p) => policy(p)?,
+            None => ChildPolicy::Managers,
+        },
+        child_template: text("child_template").map(str::to_string),
+    })
+}
+
+fn storage_meta(s: &Storage) -> String {
+    serde_json::json!({ "nfs_host": s.nfs_host, "nfs_path": s.nfs_path,
+                        "child_policy": s.child_policy.as_str(), "child_template": s.child_template })
+    .to_string()
+}
+
+const VOLUME: &str = "id, resource_id, group_id, parent_id, template, name, path, group_mode, other_mode, \
+                      child_policy, child_owner, child_template, created_by, archived_at";
+
+fn rw(s: &str) -> rusqlite::Result<Rw> {
+    match s {
+        "ro" => Ok(Rw::Ro),
+        "rw" => Ok(Rw::Rw),
+        _ => Err(corrupt("group_mode")),
+    }
+}
+
+fn other(s: &str) -> rusqlite::Result<OtherMode> {
+    match s {
+        "none" => Ok(OtherMode::None),
+        "ro" => Ok(OtherMode::Ro),
+        "rw" => Ok(OtherMode::Rw),
+        _ => Err(corrupt("other_mode")),
+    }
+}
+
+fn policy(s: &str) -> rusqlite::Result<ChildPolicy> {
+    match s {
+        "managers" => Ok(ChildPolicy::Managers),
+        "members" => Ok(ChildPolicy::Members),
+        "everyone" => Ok(ChildPolicy::Everyone),
+        _ => Err(corrupt("child_policy")),
+    }
+}
+
+fn volume(r: &Row<'_>) -> rusqlite::Result<Volume> {
+    Ok(Volume {
+        id: VolumeId(r.get(0)?),
+        storage: ResourceId(r.get(1)?),
+        group: r.get::<_, Option<i64>>(2)?.map(GroupId),
+        parent: r.get::<_, Option<i64>>(3)?.map(VolumeId),
+        template: r.get(4)?,
+        name: r.get(5)?,
+        path: r.get(6)?,
+        group_mode: rw(&r.get::<_, String>(7)?)?,
+        other_mode: other(&r.get::<_, String>(8)?)?,
+        child_policy: policy(&r.get::<_, String>(9)?)?,
+        child_owner: match r.get::<_, String>(10)?.as_str() {
+            "project" => ChildOwner::Project,
+            "creator" => ChildOwner::Creator,
+            _ => return Err(corrupt("child_owner")),
+        },
+        child_template: r.get(11)?,
+        created_by: r.get::<_, Option<i64>>(12)?.map(UserId),
+        archived_at: r.get(13)?,
+    })
+}
+
+fn mount_point(r: &Row<'_>) -> rusqlite::Result<MountPoint> {
+    Ok(MountPoint {
+        id: MountId(r.get(0)?),
+        team_id: TeamId(r.get(1)?),
+        nfs_host: r.get(2)?,
+        nfs_path: r.get(3)?,
+    })
+}
+
+const JOB: &str = "id, team_id, volume_id, kind, source, mode, status, cancel_requested, scanned, changed, problems, \
+                   message, created_by, worker_token_id, created_at, started_at, heartbeat_at, finished_at, owner_uid, \
+                   then_repair";
+
+fn job(r: &Row<'_>) -> rusqlite::Result<Job> {
+    use portal_types::jobs::{ImportMode, JobKind};
+    let problems: String = r.get(10)?;
+    Ok(Job {
+        id: JobId(r.get(0)?),
+        team_id: TeamId(r.get(1)?),
+        volume: VolumeId(r.get(2)?),
+        kind: match r.get::<_, String>(3)?.as_str() {
+            "import" => JobKind::Import,
+            "repair" => JobKind::Repair,
+            _ => return Err(corrupt("job kind")),
+        },
+        source: r.get(4)?,
+        mode: match r.get::<_, Option<String>>(5)?.as_deref() {
+            None => None,
+            Some("contents") => Some(ImportMode::Contents),
+            Some("folder") => Some(ImportMode::Folder),
+            Some(_) => return Err(corrupt("job mode")),
+        },
+        status: match r.get::<_, String>(6)?.as_str() {
+            "queued" => JobStatus::Queued,
+            "running" => JobStatus::Running,
+            "done" => JobStatus::Done,
+            "failed" => JobStatus::Failed,
+            "cancelled" => JobStatus::Cancelled,
+            _ => return Err(corrupt("job status")),
+        },
+        cancel_requested: r.get(7)?,
+        scanned: r.get::<_, i64>(8)? as u64,
+        changed: r.get::<_, i64>(9)? as u64,
+        problems: serde_json::from_str(&problems).map_err(|_| corrupt("job problems"))?,
+        message: r.get(11)?,
+        created_by: r.get::<_, Option<i64>>(12)?.map(AccountId),
+        worker: r.get::<_, Option<i64>>(13)?.map(TokenId),
+        created_at: r.get(14)?,
+        started_at: r.get(15)?,
+        heartbeat_at: r.get(16)?,
+        finished_at: r.get(17)?,
+        owner_uid: r.get(18)?,
+        then_repair: r.get(19)?,
+    })
+}
+
+const REGISTRATION: &str = "r.id, r.team_id, r.account_id, a.login, r.username, r.detail, r.status, r.user_id, \
+                            r.reason, r.created_at, r.decided_at, r.decided_by";
+
+fn registration(r: &Row<'_>) -> rusqlite::Result<RegistrationRequest> {
+    let status: String = r.get(6)?;
+    Ok(RegistrationRequest {
+        id: RegistrationId(r.get(0)?),
+        team_id: TeamId(r.get(1)?),
+        account_id: AccountId(r.get(2)?),
+        login: r.get(3)?,
+        username: r.get(4)?,
+        detail: json(r.get(5)?),
+        status: match status.as_str() {
+            "pending" => RegistrationStatus::Pending,
+            "approved" => RegistrationStatus::Approved {
+                user_id: r.get::<_, Option<i64>>(7)?.map(UserId),
+            },
+            "rejected" => RegistrationStatus::Rejected {
+                reason: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+            },
+            _ => return Err(corrupt("registration status")),
+        },
+        created_at: r.get(9)?,
+        decided_at: r.get(10)?,
+        decided_by: r.get::<_, Option<i64>>(11)?.map(AccountId),
+    })
+}
+
+impl SqliteStore<'_> {
+    fn rows<T>(
+        &self,
+        sql: &str,
+        args: impl rusqlite::Params,
+        map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut stmt = self.conn.prepare_cached(sql).map_err(db)?;
+        let rows = stmt.query_map(args, map).map_err(db)?;
+        rows.collect::<rusqlite::Result<Vec<T>>>().map_err(db)
+    }
+
+    fn one<T>(
+        &self,
+        sql: &str,
+        args: impl rusqlite::Params,
+        map: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.conn.prepare_cached(sql)?.query_row(args, map)
+    }
+
+    fn exec(&self, sql: &str, args: impl rusqlite::Params) -> Result<usize> {
+        self.conn.prepare_cached(sql).map_err(db)?.execute(args).map_err(db)
+    }
+
+    /// An UPDATE or DELETE that must hit its row.
+    fn exec_one(&self, sql: &str, args: impl rusqlite::Params, what: &str, id: i64) -> Result<()> {
+        match self.exec(sql, args)? {
+            0 => Err(DomainError::NotFound(format!("{what} {id}"))),
+            _ => Ok(()),
+        }
+    }
+
+    fn insert(&self, sql: &str, args: impl rusqlite::Params) -> Result<i64> {
+        self.exec(sql, args)?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Replaces the rows of a (parent, member) link table.
+    fn set_links(&self, table: &str, parent_col: &str, child_col: &str, parent: i64, children: &[i64]) -> Result<()> {
+        self.exec(&format!("DELETE FROM {table} WHERE {parent_col} = ?1"), [parent])?;
+        for c in children {
+            self.exec(
+                &format!("INSERT OR IGNORE INTO {table} ({parent_col}, {child_col}) VALUES (?1, ?2)"),
+                [parent, *c],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn ids(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<i64>> {
+        self.rows(sql, args, |r| r.get(0))
+    }
+}
+
+impl Store for SqliteStore<'_> {
+    // ---- orgs ---------------------------------------------------------------------------
+    fn org_get(&self, id: OrgId) -> Result<Org> {
+        self.one("SELECT id, name FROM orgs WHERE id = ?1", [id.0], |r| {
+            Ok(Org {
+                id: OrgId(r.get(0)?),
+                name: r.get(1)?,
+            })
+        })
+        .map_err(missing("org", id.0))
+    }
+    fn org_list(&self) -> Result<Vec<Org>> {
+        self.rows("SELECT id, name FROM orgs ORDER BY name", [], |r| {
+            Ok(Org {
+                id: OrgId(r.get(0)?),
+                name: r.get(1)?,
+            })
+        })
+    }
+    fn org_insert(&mut self, name: &str) -> Result<OrgId> {
+        self.insert("INSERT INTO orgs (name) VALUES (?1)", [name]).map(OrgId)
+    }
+    fn org_rename(&mut self, id: OrgId, name: &str) -> Result<()> {
+        self.exec_one(
+            "UPDATE orgs SET name = ?2 WHERE id = ?1",
+            params![id.0, name],
+            "org",
+            id.0,
+        )
+    }
+    fn org_delete(&mut self, id: OrgId) -> Result<()> {
+        self.exec_one("DELETE FROM orgs WHERE id = ?1", [id.0], "org", id.0)
+    }
+    fn org_admins(&self, id: OrgId) -> Result<Vec<Account>> {
+        self.rows(
+            &format!("SELECT {ACCOUNT} FROM accounts a JOIN org_admins x ON x.account_id = a.id WHERE x.org_id = ?1 ORDER BY a.login"),
+            [id.0],
+            account,
+        )
+    }
+    fn org_set_admins(&mut self, id: OrgId, accounts: &[AccountId]) -> Result<()> {
+        let ids: Vec<i64> = accounts.iter().map(|a| a.0).collect();
+        self.set_links("org_admins", "org_id", "account_id", id.0, &ids)
+    }
+
+    // ---- teams --------------------------------------------------------------------------
+    fn team_get(&self, id: TeamId) -> Result<Team> {
+        self.one(&format!("SELECT {TEAM} FROM teams WHERE id = ?1"), [id.0], team)
+            .map_err(missing("team", id.0))
+    }
+    fn team_list(&self, org: Option<OrgId>) -> Result<Vec<Team>> {
+        match org {
+            Some(o) => self.rows(
+                &format!("SELECT {TEAM} FROM teams WHERE org_id = ?1 ORDER BY name"),
+                [o.0],
+                team,
+            ),
+            None => self.rows(&format!("SELECT {TEAM} FROM teams ORDER BY org_id, name"), [], team),
+        }
+    }
+    fn team_insert(&mut self, org: OrgId, name: &str) -> Result<TeamId> {
+        self.insert("INSERT INTO teams (org_id, name) VALUES (?1, ?2)", params![org.0, name])
+            .map(TeamId)
+    }
+    fn team_update(&mut self, t: &Team) -> Result<()> {
+        let mode = match t.registration_mode {
+            RegistrationMode::Closed => "closed",
+            RegistrationMode::Approval => "approval",
+            RegistrationMode::Open => "open",
+        };
+        self.exec_one(
+            "UPDATE teams SET name = ?2, home_pattern = ?3, default_shell = ?4, registration_mode = ?5, \
+             registration_code = ?6, max_owned_groups = ?7, max_groups_per_user = ?8 WHERE id = ?1",
+            params![
+                t.id.0,
+                t.name,
+                t.home_pattern,
+                t.default_shell,
+                mode,
+                t.registration_code,
+                t.max_owned_groups,
+                t.max_groups_per_user
+            ],
+            "team",
+            t.id.0,
+        )
+    }
+    fn team_delete(&mut self, id: TeamId) -> Result<()> {
+        self.exec_one("DELETE FROM teams WHERE id = ?1", [id.0], "team", id.0)
+    }
+    fn team_ranges(&self, id: TeamId) -> Result<RangeSet> {
+        let rows = self.rows(
+            "SELECT kind, lo, hi FROM team_ranges WHERE team_id = ?1 ORDER BY lo",
+            [id.0],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, u32>(2)?)),
+        )?;
+        let (mut uid, mut gid) = (Vec::new(), Vec::new());
+        for (kind, lo, hi) in rows {
+            let range = IdRange::new(lo, hi).map_err(|_| DomainError::Internal("stored range is not valid".into()))?;
+            if kind == "uid" {
+                uid.push(range);
+            } else {
+                gid.push(range);
+            }
+        }
+        RangeSet::new(uid, gid).map_err(|_| DomainError::Internal("stored ranges overlap".into()))
+    }
+    fn team_set_ranges(&mut self, id: TeamId, ranges: &RangeSet) -> Result<()> {
+        self.exec("DELETE FROM team_ranges WHERE team_id = ?1", [id.0])?;
+        for (kind, list) in [("uid", ranges.uid_ranges()), ("gid", ranges.gid_ranges())] {
+            for r in list {
+                self.exec(
+                    "INSERT INTO team_ranges (team_id, kind, lo, hi) VALUES (?1, ?2, ?3, ?4)",
+                    params![id.0, kind, r.lo(), r.hi()],
+                )?;
+            }
+        }
+        Ok(())
+    }
+    fn team_admins(&self, id: TeamId) -> Result<Vec<Account>> {
+        self.rows(
+            &format!("SELECT {ACCOUNT} FROM accounts a JOIN team_admins x ON x.account_id = a.id WHERE x.team_id = ?1 ORDER BY a.login"),
+            [id.0],
+            account,
+        )
+    }
+    fn team_set_admins(&mut self, id: TeamId, accounts: &[AccountId]) -> Result<()> {
+        let ids: Vec<i64> = accounts.iter().map(|a| a.0).collect();
+        self.set_links("team_admins", "team_id", "account_id", id.0, &ids)
+    }
+
+    // ---- accounts and sessions ----------------------------------------------------------
+    fn account_get(&self, id: AccountId) -> Result<Account> {
+        self.one(
+            &format!("SELECT {ACCOUNT} FROM accounts a WHERE a.id = ?1"),
+            [id.0],
+            account,
+        )
+        .map_err(missing("account", id.0))
+    }
+    fn account_find_by_login(&self, login: &str) -> Result<Option<Account>> {
+        self.one(
+            &format!("SELECT {ACCOUNT} FROM accounts a WHERE a.login = ?1"),
+            [login],
+            account,
+        )
+        .optional()
+        .map_err(db)
+    }
+    fn account_list(&self) -> Result<Vec<Account>> {
+        self.rows(
+            &format!("SELECT {ACCOUNT} FROM accounts a ORDER BY a.login"),
+            [],
+            account,
+        )
+    }
+    fn account_insert(&mut self, login: &str, hash: &CryptHash, display_name: &str, system: bool) -> Result<AccountId> {
+        self.insert(
+            "INSERT INTO accounts (login, password_hash, display_name, is_system_admin) VALUES (?1, ?2, ?3, ?4)",
+            params![login, hash.as_str(), display_name, system],
+        )
+        .map(AccountId)
+    }
+    fn account_update(&mut self, id: AccountId, display_name: &str, system: bool) -> Result<()> {
+        self.exec_one(
+            "UPDATE accounts SET display_name = ?2, is_system_admin = ?3 WHERE id = ?1",
+            params![id.0, display_name, system],
+            "account",
+            id.0,
+        )
+    }
+    fn account_set_password(&mut self, id: AccountId, hash: &CryptHash) -> Result<()> {
+        self.exec_one(
+            "UPDATE accounts SET password_hash = ?2 WHERE id = ?1",
+            params![id.0, hash.as_str()],
+            "account",
+            id.0,
+        )
+    }
+    fn account_delete(&mut self, id: AccountId) -> Result<()> {
+        self.exec_one("DELETE FROM accounts WHERE id = ?1", [id.0], "account", id.0)
+    }
+    fn account_roles(&self, id: AccountId) -> Result<(BTreeSet<OrgId>, BTreeSet<TeamId>)> {
+        let orgs = self.ids("SELECT org_id FROM org_admins WHERE account_id = ?1", [id.0])?;
+        let teams = self.ids("SELECT team_id FROM team_admins WHERE account_id = ?1", [id.0])?;
+        Ok((
+            orgs.into_iter().map(OrgId).collect(),
+            teams.into_iter().map(TeamId).collect(),
+        ))
+    }
+    fn system_admin_count(&self) -> Result<u32> {
+        self.one("SELECT count(*) FROM accounts WHERE is_system_admin = 1", [], |r| {
+            r.get(0)
+        })
+        .map_err(db)
+    }
+
+    fn session_insert(&mut self, hash: &TokenHash, account: AccountId, now: i64, expires_at: i64) -> Result<()> {
+        self.exec(
+            "INSERT INTO sessions (token_hash, account_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![hash.as_slice(), account.0, now, expires_at],
+        )
+        .map(drop)
+    }
+    fn session_find(&self, hash: &TokenHash, now: i64) -> Result<Option<AccountId>> {
+        self.one(
+            "SELECT account_id FROM sessions WHERE token_hash = ?1 AND expires_at > ?2",
+            params![hash.as_slice(), now],
+            |r| r.get(0).map(AccountId),
+        )
+        .optional()
+        .map_err(db)
+    }
+    fn session_delete(&mut self, hash: &TokenHash) -> Result<()> {
+        self.exec("DELETE FROM sessions WHERE token_hash = ?1", [hash.as_slice()])
+            .map(drop)
+    }
+    fn session_delete_others(&mut self, account: AccountId, keep: Option<&TokenHash>, now: i64) -> Result<()> {
+        self.exec("DELETE FROM sessions WHERE expires_at <= ?1", [now])?;
+        match keep {
+            Some(k) => self.exec(
+                "DELETE FROM sessions WHERE account_id = ?1 AND token_hash <> ?2",
+                params![account.0, k.as_slice()],
+            ),
+            None => self.exec("DELETE FROM sessions WHERE account_id = ?1", [account.0]),
+        }
+        .map(drop)
+    }
+
+    // ---- users --------------------------------------------------------------------------
+    fn user_get(&self, id: UserId) -> Result<User> {
+        self.one(&format!("SELECT {USER} FROM users u WHERE u.id = ?1"), [id.0], user)
+            .map_err(missing("user", id.0))
+    }
+    fn user_find_by_username(&self, team: TeamId, username: &str) -> Result<Option<User>> {
+        self.one(
+            &format!("SELECT {USER} FROM users u WHERE u.team_id = ?1 AND u.username = ?2"),
+            params![team.0, username],
+            user,
+        )
+        .optional()
+        .map_err(db)
+    }
+    fn user_list(&self, team: TeamId) -> Result<Vec<User>> {
+        self.rows(
+            &format!("SELECT {USER} FROM users u WHERE u.team_id = ?1 ORDER BY u.username"),
+            [team.0],
+            user,
+        )
+    }
+    fn users_of_account(&self, account: AccountId) -> Result<Vec<User>> {
+        self.rows(
+            &format!("SELECT {USER} FROM users u WHERE u.account_id = ?1 ORDER BY u.team_id"),
+            [account.0],
+            user,
+        )
+    }
+    fn user_insert(&mut self, u: &UserRow) -> Result<UserId> {
+        self.insert(
+            "INSERT INTO users (team_id, account_id, username, uid, gid, crypt_hash, locked, home, shell, \
+             password_changed_at, full_name, student_id, email, phone, extra, admin_extra) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                u.team_id.0,
+                u.account_id.map(|a| a.0),
+                u.username,
+                u.uid.0,
+                u.gid.0,
+                u.crypt_hash.as_str(),
+                u.locked,
+                u.home,
+                u.shell,
+                u.password_changed_at,
+                u.profile.full_name,
+                u.profile.student_id,
+                u.profile.email,
+                u.profile.phone,
+                u.profile.extra.to_string(),
+                u.admin_extra.to_string()
+            ],
+        )
+        .map(UserId)
+    }
+    fn user_update(&mut self, u: &User) -> Result<()> {
+        // username and uid are only named when they change: naming them fires the trigger
+        // that moves the user group, and with it a needless serial bump.
+        let old = self.user_get(u.id)?;
+        if old.username != u.username || old.uid != u.uid {
+            self.exec(
+                "UPDATE users SET username = ?2, uid = ?3, gid = ?4 WHERE id = ?1",
+                params![u.id.0, u.username.as_str(), u.uid.0, u.gid.0],
+            )?;
+        } else if old.gid != u.gid {
+            self.exec("UPDATE users SET gid = ?2 WHERE id = ?1", params![u.id.0, u.gid.0])?;
+        }
+        self.exec_one(
+            "UPDATE users SET account_id = ?2, locked = ?3, home = ?4, shell = ?5, full_name = ?6, student_id = ?7, \
+             email = ?8, phone = ?9, extra = ?10, admin_extra = ?11 WHERE id = ?1",
+            params![
+                u.id.0,
+                u.account_id.map(|a| a.0),
+                u.locked,
+                u.home,
+                u.shell,
+                u.profile.full_name,
+                u.profile.student_id,
+                u.profile.email,
+                u.profile.phone,
+                u.profile.extra.to_string(),
+                u.admin_extra.to_string()
+            ],
+            "user",
+            u.id.0,
+        )
+    }
+    fn user_delete(&mut self, id: UserId) -> Result<()> {
+        self.exec_one("DELETE FROM users WHERE id = ?1", [id.0], "user", id.0)
+    }
+    fn user_set_password(&mut self, id: UserId, hash: &CryptHash, now: i64) -> Result<()> {
+        self.exec_one(
+            "UPDATE users SET crypt_hash = ?2, password_changed_at = ?3 WHERE id = ?1",
+            params![id.0, hash.as_str(), now],
+            "user",
+            id.0,
+        )
+    }
+    fn user_set_host_groups(&mut self, id: UserId, groups: &BTreeSet<HostGroup>) -> Result<()> {
+        let have: BTreeSet<String> = self
+            .rows("SELECT key FROM user_host_groups WHERE user_id = ?1", [id.0], |r| {
+                r.get(0)
+            })?
+            .into_iter()
+            .collect();
+        let want: BTreeSet<String> = groups.iter().map(|g| g.as_str().to_string()).collect();
+        for key in have.difference(&want) {
+            self.exec(
+                "DELETE FROM user_host_groups WHERE user_id = ?1 AND key = ?2",
+                params![id.0, key],
+            )?;
+        }
+        for key in want.difference(&have) {
+            self.exec(
+                "INSERT INTO user_host_groups (user_id, key) VALUES (?1, ?2)",
+                params![id.0, key],
+            )?;
+        }
+        Ok(())
+    }
+    fn user_set_primary_gid(&mut self, id: UserId, gid: Gid) -> Result<()> {
+        self.exec_one(
+            "UPDATE users SET gid = ?2 WHERE id = ?1",
+            params![id.0, gid.0],
+            "user",
+            id.0,
+        )
+    }
+    fn ssh_keys(&self, user: UserId) -> Result<Vec<SshKey>> {
+        self.rows(
+            "SELECT id, user_id, key, comment FROM ssh_keys WHERE user_id = ?1 ORDER BY id",
+            [user.0],
+            ssh_key,
+        )
+    }
+    fn ssh_keys_of_team(&self, team: TeamId) -> Result<Vec<SshKey>> {
+        self.rows(
+            "SELECT k.id, k.user_id, k.key, k.comment FROM ssh_keys k JOIN users u ON u.id = k.user_id \
+             WHERE u.team_id = ?1 ORDER BY k.id",
+            [team.0],
+            ssh_key,
+        )
+    }
+    fn ssh_key_insert(&mut self, user: UserId, key: &str, comment: &str) -> Result<i64> {
+        self.insert(
+            "INSERT INTO ssh_keys (user_id, key, comment) VALUES (?1, ?2, ?3)",
+            params![user.0, key, comment],
+        )
+    }
+    fn ssh_key_delete(&mut self, user: UserId, key_id: i64) -> Result<()> {
+        self.exec_one(
+            "DELETE FROM ssh_keys WHERE user_id = ?1 AND id = ?2",
+            [user.0, key_id],
+            "ssh key",
+            key_id,
+        )
+    }
+
+    // ---- groups -------------------------------------------------------------------------
+    fn group_get(&self, id: GroupId) -> Result<Group> {
+        self.one(&format!("SELECT {GROUP} FROM groups WHERE id = ?1"), [id.0], group)
+            .map_err(missing("group", id.0))
+    }
+    fn group_find_by_name(&self, team: TeamId, name: &str) -> Result<Option<Group>> {
+        self.one(
+            &format!("SELECT {GROUP} FROM groups WHERE team_id = ?1 AND name = ?2"),
+            params![team.0, name],
+            group,
+        )
+        .optional()
+        .map_err(db)
+    }
+    fn group_find_by_gid(&self, team: TeamId, gid: Gid) -> Result<Option<Group>> {
+        self.one(
+            &format!("SELECT {GROUP} FROM groups WHERE team_id = ?1 AND gid = ?2"),
+            params![team.0, gid.0],
+            group,
+        )
+        .optional()
+        .map_err(db)
+    }
+    fn group_list(&self, team: TeamId) -> Result<Vec<Group>> {
+        self.rows(
+            &format!("SELECT {GROUP} FROM groups WHERE team_id = ?1 ORDER BY name"),
+            [team.0],
+            group,
+        )
+    }
+    fn group_insert(
+        &mut self,
+        team: TeamId,
+        name: &str,
+        display_name: &str,
+        visibility: Visibility,
+        gid: Gid,
+        owner: Option<UserId>,
+    ) -> Result<GroupId> {
+        self.insert(
+            "INSERT INTO groups (team_id, name, display_name, visibility, gid, kind, owner_user_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'normal', ?6)",
+            params![
+                team.0,
+                name,
+                display_name,
+                visibility.as_str(),
+                gid.0,
+                owner.map(|o| o.0)
+            ],
+        )
+        .map(GroupId)
+    }
+    fn group_set_profile(&mut self, id: GroupId, display_name: &str, visibility: Visibility) -> Result<()> {
+        self.exec_one(
+            "UPDATE groups SET display_name = ?2, visibility = ?3 WHERE id = ?1",
+            params![id.0, display_name, visibility.as_str()],
+            "group",
+            id.0,
+        )
+    }
+    fn group_update(&mut self, id: GroupId, name: &str, gid: Gid) -> Result<()> {
+        self.exec_one(
+            "UPDATE groups SET name = ?2, gid = ?3 WHERE id = ?1",
+            params![id.0, name, gid.0],
+            "group",
+            id.0,
+        )
+    }
+    fn group_set_owner(&mut self, id: GroupId, owner: Option<UserId>) -> Result<()> {
+        self.exec_one(
+            "UPDATE groups SET owner_user_id = ?2 WHERE id = ?1",
+            params![id.0, owner.map(|o| o.0)],
+            "group",
+            id.0,
+        )
+    }
+    fn group_delete(&mut self, id: GroupId) -> Result<()> {
+        self.exec_one("DELETE FROM groups WHERE id = ?1", [id.0], "group", id.0)
+    }
+    fn group_members(&self, id: GroupId) -> Result<Vec<UserId>> {
+        let ids = self.ids(
+            "SELECT m.user_id FROM group_members m JOIN users u ON u.id = m.user_id WHERE m.group_id = ?1 ORDER BY u.username",
+            [id.0],
+        )?;
+        Ok(ids.into_iter().map(UserId).collect())
+    }
+    fn group_set_members(&mut self, id: GroupId, members: &[UserId]) -> Result<()> {
+        // Only the difference is written, so an unchanged list does not bump the serial.
+        let have: BTreeSet<i64> = self.group_members(id)?.into_iter().map(|u| u.0).collect();
+        let want: BTreeSet<i64> = members.iter().map(|u| u.0).collect();
+        for u in have.difference(&want) {
+            self.exec(
+                "DELETE FROM group_members WHERE group_id = ?1 AND user_id = ?2",
+                [id.0, *u],
+            )?;
+        }
+        for u in want.difference(&have) {
+            self.exec(
+                "INSERT INTO group_members (group_id, user_id) VALUES (?1, ?2)",
+                [id.0, *u],
+            )?;
+        }
+        Ok(())
+    }
+    fn group_admins(&self, id: GroupId) -> Result<Vec<UserId>> {
+        let ids = self.ids(
+            "SELECT m.user_id FROM group_admins m JOIN users u ON u.id = m.user_id WHERE m.group_id = ?1 ORDER BY u.username",
+            [id.0],
+        )?;
+        Ok(ids.into_iter().map(UserId).collect())
+    }
+    fn group_set_admins(&mut self, id: GroupId, admins: &[UserId]) -> Result<()> {
+        let ids: Vec<i64> = admins.iter().map(|u| u.0).collect();
+        self.set_links("group_admins", "group_id", "user_id", id.0, &ids)
+    }
+    fn memberships_of_team(&self, team: TeamId) -> Result<Vec<(GroupId, UserId)>> {
+        self.rows(
+            "SELECT m.group_id, m.user_id FROM group_members m JOIN groups g ON g.id = m.group_id WHERE g.team_id = ?1",
+            [team.0],
+            |r| Ok((GroupId(r.get(0)?), UserId(r.get(1)?))),
+        )
+    }
+    fn groups_owned_count(&self, user: UserId) -> Result<u32> {
+        self.one(
+            "SELECT count(*) FROM groups WHERE owner_user_id = ?1 AND kind = 'normal'",
+            [user.0],
+            |r| r.get(0),
+        )
+        .map_err(db)
+    }
+    fn memberships_count(&self, user: UserId) -> Result<u32> {
+        self.one("SELECT count(*) FROM group_members WHERE user_id = ?1", [user.0], |r| {
+            r.get(0)
+        })
+        .map_err(db)
+    }
+    fn users_with_primary_gid(&self, team: TeamId, gid: Gid) -> Result<Vec<UserId>> {
+        let ids = self.ids(
+            "SELECT id FROM users WHERE team_id = ?1 AND gid = ?2 AND uid <> ?2",
+            params![team.0, gid.0],
+        )?;
+        Ok(ids.into_iter().map(UserId).collect())
+    }
+    fn group_roles(&self, users: &[UserId]) -> Result<GroupRoles> {
+        if users.is_empty() {
+            return Ok(GroupRoles::default());
+        }
+        let list = placeholders(users.len());
+        let args = || params_from_iter(users.iter().map(|u| u.0));
+        let set = |sql: String| -> Result<BTreeSet<GroupId>> {
+            Ok(self.ids(&sql, args())?.into_iter().map(GroupId).collect())
+        };
+        let mut member_of = set(format!("SELECT group_id FROM group_members WHERE user_id IN ({list})"))?;
+        // The primary group counts as membership, as it does on the machines.
+        member_of.extend(set(format!(
+            "SELECT g.id FROM groups g JOIN users u ON u.team_id = g.team_id AND u.gid = g.gid WHERE u.id IN ({list})"
+        ))?);
+        Ok(GroupRoles {
+            owner_of: set(format!("SELECT id FROM groups WHERE owner_user_id IN ({list})"))?,
+            admin_of: set(format!("SELECT group_id FROM group_admins WHERE user_id IN ({list})"))?,
+            member_of,
+        })
+    }
+
+    // ---- machine tokens -----------------------------------------------------------------
+    fn token_insert(
+        &mut self,
+        team: TeamId,
+        resource: Option<ResourceId>,
+        name: &str,
+        hash: &TokenHash,
+    ) -> Result<TokenId> {
+        self.insert(
+            "INSERT INTO machine_tokens (team_id, resource_id, name, token_hash) VALUES (?1, ?2, ?3, ?4)",
+            params![team.0, resource.map(|r| r.0), name, hash.as_slice()],
+        )
+        .map(TokenId)
+    }
+    fn token_get(&self, id: TokenId) -> Result<MachineToken> {
+        self.one(
+            &format!("SELECT {TOKEN} FROM machine_tokens WHERE id = ?1"),
+            [id.0],
+            token,
+        )
+        .map_err(missing("token", id.0))
+    }
+    fn token_list(&self, team: TeamId) -> Result<Vec<MachineToken>> {
+        self.rows(
+            &format!("SELECT {TOKEN} FROM machine_tokens WHERE team_id = ?1 ORDER BY id"),
+            [team.0],
+            token,
+        )
+    }
+    fn token_find_by_hash(&self, hash: &TokenHash) -> Result<Option<MachineToken>> {
+        self.one(
+            &format!("SELECT {TOKEN} FROM machine_tokens WHERE token_hash = ?1"),
+            [hash.as_slice()],
+            token,
+        )
+        .optional()
+        .map_err(db)
+    }
+    fn token_revoke(&mut self, id: TokenId, now: i64) -> Result<()> {
+        self.exec_one(
+            "UPDATE machine_tokens SET revoked_at = ?2 WHERE id = ?1",
+            [id.0, now],
+            "token",
+            id.0,
+        )
+    }
+    fn token_touch(&mut self, id: TokenId, now: i64) -> Result<()> {
+        self.exec("UPDATE machine_tokens SET last_used_at = ?2 WHERE id = ?1", [id.0, now])
+            .map(drop)
+    }
+
+    // ---- storage ------------------------------------------------------------------------
+    fn storage_get(&self, id: ResourceId) -> Result<Storage> {
+        self.one(&format!("{STORAGE} AND r.id = ?1"), [id.0], storage)
+            .map_err(missing("storage", id.0))
+    }
+    fn storage_list(&self, team: TeamId) -> Result<Vec<Storage>> {
+        self.rows(
+            &format!("{STORAGE} AND r.team_id = ?1 ORDER BY r.name"),
+            [team.0],
+            storage,
+        )
+    }
+    fn storage_insert(&mut self, team: TeamId, org: OrgId, name: &str, host: &str, path: &str) -> Result<ResourceId> {
+        let meta = serde_json::json!({ "nfs_host": host, "nfs_path": path }).to_string();
+        self.insert(
+            "INSERT INTO resources (name, kind, org_id, team_id, meta) VALUES (?1, 'storage', ?2, ?3, ?4)",
+            params![name, org.0, team.0, meta],
+        )
+        .map(ResourceId)
+    }
+    fn storage_update(&mut self, s: &Storage) -> Result<()> {
+        self.exec_one(
+            "UPDATE resources SET name = ?2, meta = ?3 WHERE id = ?1 AND kind = 'storage'",
+            params![s.id.0, s.name, storage_meta(s)],
+            "storage",
+            s.id.0,
+        )
+    }
+    fn storage_delete(&mut self, id: ResourceId) -> Result<()> {
+        self.exec_one(
+            "DELETE FROM resources WHERE id = ?1 AND kind = 'storage'",
+            [id.0],
+            "storage",
+            id.0,
+        )
+    }
+    fn template_get(&self, key: &str) -> Result<TemplateSpec> {
+        let spec: String = self
+            .one("SELECT spec FROM volume_templates WHERE key = ?1", [key], |r| r.get(0))
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => DomainError::NotFound(format!("template {key}")),
+                e => db(e),
+            })?;
+        serde_json::from_str(&spec).map_err(|e| DomainError::Internal(format!("template {key}: {e}")))
+    }
+    fn template_list(&self) -> Result<Vec<TemplateSpec>> {
+        let specs: Vec<String> = self.rows("SELECT spec FROM volume_templates ORDER BY rowid", [], |r| r.get(0))?;
+        specs
+            .iter()
+            .map(|s| serde_json::from_str(s).map_err(|e| DomainError::Internal(format!("template: {e}"))))
+            .collect()
+    }
+    fn template_put(&mut self, spec: &TemplateSpec) -> Result<()> {
+        let text = serde_json::to_string(spec).map_err(|e| DomainError::Internal(e.to_string()))?;
+        self.exec(
+            "INSERT INTO volume_templates (key, name, spec) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (key) DO UPDATE SET name = excluded.name, spec = excluded.spec",
+            params![spec.key, spec.name, text],
+        )
+        .map(drop)
+    }
+    fn template_delete(&mut self, key: &str) -> Result<()> {
+        self.exec("DELETE FROM volume_templates WHERE key = ?1", [key])
+            .map(drop)
+    }
+    fn volume_get(&self, id: VolumeId) -> Result<Volume> {
+        self.one(&format!("SELECT {VOLUME} FROM volumes WHERE id = ?1"), [id.0], volume)
+            .map_err(missing("volume", id.0))
+    }
+    fn volume_find_by_path(&self, storage: ResourceId, path: &str) -> Result<Option<Volume>> {
+        self.one(
+            &format!("SELECT {VOLUME} FROM volumes WHERE resource_id = ?1 AND path = ?2"),
+            params![storage.0, path],
+            volume,
+        )
+        .optional()
+        .map_err(db)
+    }
+    fn volume_children(&self, id: VolumeId) -> Result<Vec<Volume>> {
+        self.rows(
+            &format!("SELECT {VOLUME} FROM volumes WHERE parent_id = ?1 ORDER BY path"),
+            [id.0],
+            volume,
+        )
+    }
+    fn volumes_of_storage(&self, storage: ResourceId) -> Result<Vec<Volume>> {
+        self.rows(
+            &format!("SELECT {VOLUME} FROM volumes WHERE resource_id = ?1 ORDER BY path"),
+            [storage.0],
+            volume,
+        )
+    }
+    fn volumes_of_group(&self, group: GroupId) -> Result<Vec<Volume>> {
+        self.rows(
+            &format!("SELECT {VOLUME} FROM volumes WHERE group_id = ?1 ORDER BY path"),
+            [group.0],
+            volume,
+        )
+    }
+    fn volume_insert(&mut self, v: &VolumeRow) -> Result<VolumeId> {
+        self.insert(
+            "INSERT INTO volumes (resource_id, group_id, parent_id, template, name, path, group_mode, other_mode, \
+             child_policy, child_owner, child_template, created_by) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                v.storage.0,
+                v.group.0,
+                v.parent.map(|p| p.0),
+                v.template,
+                v.name,
+                v.path,
+                v.group_mode.as_str(),
+                v.other_mode.as_str(),
+                v.child_policy.as_str(),
+                v.child_owner.as_str(),
+                v.child_template,
+                v.created_by.map(|u| u.0)
+            ],
+        )
+        .map(VolumeId)
+    }
+    fn volume_update(&mut self, id: VolumeId, group: GroupId, group_mode: Rw, other_mode: OtherMode) -> Result<()> {
+        self.exec_one(
+            "UPDATE volumes SET group_id = ?2, group_mode = ?3, other_mode = ?4 WHERE id = ?1 AND archived_at IS NULL",
+            params![id.0, group.0, group_mode.as_str(), other_mode.as_str()],
+            "volume",
+            id.0,
+        )
+    }
+    fn volume_set_children(
+        &mut self,
+        id: VolumeId,
+        policy: ChildPolicy,
+        owner: ChildOwner,
+        template: Option<&str>,
+    ) -> Result<()> {
+        self.exec_one(
+            "UPDATE volumes SET child_policy = ?2, child_owner = ?3, child_template = ?4 \
+             WHERE id = ?1 AND archived_at IS NULL",
+            params![id.0, policy.as_str(), owner.as_str(), template],
+            "volume",
+            id.0,
+        )
+    }
+    fn volume_restore(&mut self, id: VolumeId, group: GroupId) -> Result<()> {
+        self.exec_one(
+            "UPDATE volumes SET archived_at = NULL, group_id = ?2 WHERE id = ?1 AND archived_at IS NOT NULL",
+            [id.0, group.0],
+            "volume",
+            id.0,
+        )
+    }
+    fn volume_archive(&mut self, id: VolumeId, now: i64) -> Result<()> {
+        self.exec_one(
+            "UPDATE volumes SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL",
+            [id.0, now],
+            "volume",
+            id.0,
+        )
+    }
+    fn volume_delete(&mut self, id: VolumeId) -> Result<()> {
+        self.exec_one(
+            "DELETE FROM volumes WHERE id = ?1 AND archived_at IS NOT NULL",
+            [id.0],
+            "archived volume",
+            id.0,
+        )
+    }
+
+    fn volume_page(&self, q: &VolumeQuery) -> Result<(Vec<VolumeListed>, u64)> {
+        use rusqlite::types::Value;
+        // `%`, `_` and the escape itself are literal in what the user typed.
+        let like = |s: &str| s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let mut wher = vec!["v.resource_id = ?".to_string()];
+        let mut args = vec![Value::Integer(q.storage.0)];
+        match &q.place {
+            VolumePlace::Top => wher.push("v.parent_id IS NULL".into()),
+            VolumePlace::Children(id) => {
+                wher.push("v.parent_id = ?".into());
+                args.push(Value::Integer(id.0));
+            }
+            VolumePlace::Under(path) => {
+                wher.push("v.path LIKE ? ESCAPE '\\'".into());
+                args.push(Value::Text(format!("{}/%", like(path))));
+            }
+            VolumePlace::Anywhere => {}
+        }
+        if !q.archived {
+            wher.push("v.archived_at IS NULL".into());
+        }
+        if q.open {
+            wher.push("v.child_policy <> 'managers' AND v.child_owner = 'project'".into());
+        }
+        if let Some(text) = &q.text {
+            wher.push(
+                "(v.name LIKE ?1 ESCAPE '\\' OR v.path LIKE ?1 ESCAPE '\\' OR g.name LIKE ?1 ESCAPE '\\' \
+                 OR g.display_name LIKE ?1 ESCAPE '\\')"
+                    .replace("?1", &format!("?{}", args.len() + 1)),
+            );
+            args.push(Value::Text(format!("%{}%", like(text))));
+        }
+        if let Some(groups) = &q.groups {
+            wher.push("v.group_id IN (SELECT value FROM json_each(?))".into());
+            let ids: Vec<i64> = groups.iter().map(|g| g.0).collect();
+            args.push(Value::Text(serde_json::to_string(&ids).unwrap_or_default()));
+        }
+        let from = format!(
+            "FROM volumes v LEFT JOIN groups g ON g.id = v.group_id WHERE {}",
+            wher.join(" AND ")
+        );
+        let total: i64 = self
+            .one(
+                &format!("SELECT count(*) {from}"),
+                rusqlite::params_from_iter(args.iter()),
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        let cols = VOLUME
+            .split(", ")
+            .map(|c| format!("v.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // One level reads like a directory; a search across levels reads by path.
+        let order = match q.place {
+            VolumePlace::Top | VolumePlace::Children(_) => "v.name COLLATE NOCASE, v.id",
+            _ => "v.path COLLATE NOCASE, v.id",
+        };
+        args.push(Value::Integer(q.limit as i64));
+        args.push(Value::Integer(q.offset as i64));
+        let rows = self.rows(
+            &format!(
+                "SELECT {cols}, (SELECT count(*) FROM volumes c WHERE c.parent_id = v.id AND c.archived_at IS NULL) \
+                 {from} ORDER BY {order} LIMIT ? OFFSET ?"
+            ),
+            rusqlite::params_from_iter(args.iter()),
+            |r| Ok((volume(r)?, r.get::<_, i64>(14)?)),
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (v, children) in rows {
+            let group = match v.group {
+                Some(g) => Some(self.group_get(g)?),
+                None => None,
+            };
+            out.push(VolumeListed {
+                volume: v,
+                group,
+                children: children as u64,
+            });
+        }
+        Ok((out, total as u64))
+    }
+    fn storage_counts(&self, storage: ResourceId) -> Result<(u64, u64)> {
+        self.one(
+            "SELECT count(*) FILTER (WHERE archived_at IS NULL), count(*) FILTER (WHERE archived_at IS NOT NULL) \
+             FROM volumes WHERE resource_id = ?1",
+            [storage.0],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+        )
+        .map_err(db)
+    }
+    fn pin_set(&mut self, account: AccountId, volume: VolumeId, now: i64) -> Result<()> {
+        self.exec(
+            "INSERT OR IGNORE INTO volume_pins (account_id, volume_id, created_at) VALUES (?1, ?2, ?3)",
+            params![account.0, volume.0, now],
+        )
+        .map(drop)
+    }
+    fn pin_unset(&mut self, account: AccountId, volume: VolumeId) -> Result<()> {
+        self.exec(
+            "DELETE FROM volume_pins WHERE account_id = ?1 AND volume_id = ?2",
+            params![account.0, volume.0],
+        )
+        .map(drop)
+    }
+    fn pins_of(&self, account: AccountId) -> Result<Vec<VolumeId>> {
+        let ids = self.ids(
+            "SELECT volume_id FROM volume_pins WHERE account_id = ?1 ORDER BY created_at, volume_id",
+            [account.0],
+        )?;
+        Ok(ids.into_iter().map(VolumeId).collect())
+    }
+
+    // ---- mount points -------------------------------------------------------------------
+    fn mount_list(&self, team: TeamId) -> Result<Vec<MountPoint>> {
+        self.rows(
+            "SELECT id, team_id, nfs_host, nfs_path FROM mount_points WHERE team_id = ?1 ORDER BY nfs_host, nfs_path",
+            [team.0],
+            mount_point,
+        )
+    }
+    fn mount_get(&self, id: MountId) -> Result<MountPoint> {
+        self.one(
+            "SELECT id, team_id, nfs_host, nfs_path FROM mount_points WHERE id = ?1",
+            [id.0],
+            mount_point,
+        )
+        .map_err(missing("mount point", id.0))
+    }
+    fn mount_insert(&mut self, team: TeamId, host: &str, path: &str) -> Result<MountId> {
+        self.insert(
+            "INSERT INTO mount_points (team_id, nfs_host, nfs_path) VALUES (?1, ?2, ?3)",
+            params![team.0, host, path],
+        )
+        .map(MountId)
+    }
+    fn mount_delete(&mut self, id: MountId) -> Result<()> {
+        self.exec_one("DELETE FROM mount_points WHERE id = ?1", [id.0], "mount point", id.0)
+    }
+
+    // ---- jobs ---------------------------------------------------------------------------
+    fn job_insert(&mut self, j: &NewJob) -> Result<JobId> {
+        self.insert(
+            "INSERT INTO volume_jobs (team_id, volume_id, kind, source, mode, created_by, created_at, owner_uid, \
+             then_repair) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                j.team.0,
+                j.volume.0,
+                j.kind.as_str(),
+                j.source,
+                j.mode.map(|m| m.as_str()),
+                j.created_by.map(|a| a.0),
+                j.now,
+                j.owner_uid,
+                j.then_repair
+            ],
+        )
+        .map(JobId)
+    }
+    fn job_get(&self, id: JobId) -> Result<Job> {
+        self.one(&format!("SELECT {JOB} FROM volume_jobs WHERE id = ?1"), [id.0], job)
+            .map_err(missing("job", id.0))
+    }
+    fn jobs_of_volume(&self, volume: VolumeId, limit: usize) -> Result<Vec<Job>> {
+        self.rows(
+            &format!("SELECT {JOB} FROM volume_jobs WHERE volume_id = ?1 ORDER BY id DESC LIMIT ?2"),
+            params![volume.0, limit as i64],
+            job,
+        )
+    }
+    fn job_open_of_volume(&self, volume: VolumeId) -> Result<Option<Job>> {
+        self.one(
+            &format!("SELECT {JOB} FROM volume_jobs WHERE volume_id = ?1 AND status IN ('queued','running')"),
+            [volume.0],
+            job,
+        )
+        .optional()
+        .map_err(db)
+    }
+    fn job_next(&self, team: TeamId, worker: TokenId, stale_before: i64) -> Result<Option<Job>> {
+        self.one(
+            &format!(
+                "SELECT {JOB} FROM volume_jobs WHERE team_id = ?1 AND (status = 'queued' OR (status = 'running' \
+                 AND (worker_token_id = ?2 OR worker_token_id IS NULL OR coalesce(heartbeat_at, 0) < ?3))) \
+                 ORDER BY status = 'queued', id LIMIT 1"
+            ),
+            params![team.0, worker.0, stale_before],
+            job,
+        )
+        .optional()
+        .map_err(db)
+    }
+    fn job_start(&mut self, id: JobId, worker: TokenId, now: i64) -> Result<()> {
+        self.exec_one(
+            "UPDATE volume_jobs SET status = 'running', worker_token_id = ?2, heartbeat_at = ?3, \
+             started_at = coalesce(started_at, ?3) WHERE id = ?1 AND status IN ('queued','running')",
+            params![id.0, worker.0, now],
+            "job",
+            id.0,
+        )
+    }
+    fn job_progress(&mut self, id: JobId, scanned: u64, changed: u64, now: i64) -> Result<()> {
+        self.exec_one(
+            "UPDATE volume_jobs SET scanned = ?2, changed = ?3, heartbeat_at = ?4 WHERE id = ?1 AND status = 'running'",
+            params![id.0, scanned as i64, changed as i64, now],
+            "job",
+            id.0,
+        )
+    }
+    fn job_finish(
+        &mut self,
+        id: JobId,
+        status: JobStatus,
+        report: &portal_types::jobs::JobReport,
+        now: i64,
+    ) -> Result<()> {
+        let problems = serde_json::to_string(&report.problems).map_err(|e| DomainError::Internal(e.to_string()))?;
+        self.exec_one(
+            "UPDATE volume_jobs SET status = ?2, scanned = ?3, changed = ?4, problems = ?5, message = ?6, \
+             finished_at = ?7 WHERE id = ?1 AND status IN ('queued','running')",
+            params![
+                id.0,
+                status.as_str(),
+                report.scanned as i64,
+                report.changed as i64,
+                problems,
+                report.message,
+                now
+            ],
+            "job",
+            id.0,
+        )
+    }
+    fn job_request_cancel(&mut self, id: JobId) -> Result<()> {
+        self.exec_one(
+            "UPDATE volume_jobs SET cancel_requested = 1 WHERE id = ?1 AND status = 'running'",
+            [id.0],
+            "job",
+            id.0,
+        )
+    }
+
+    // ---- registration requests ----------------------------------------------------------
+    fn registration_insert(
+        &mut self,
+        team: TeamId,
+        account: AccountId,
+        username: &str,
+        detail: &serde_json::Value,
+        now: i64,
+    ) -> Result<RegistrationId> {
+        self.insert(
+            "INSERT INTO registration_requests (team_id, account_id, username, detail, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![team.0, account.0, username, detail.to_string(), now],
+        )
+        .map(RegistrationId)
+    }
+    fn registration_get(&self, id: RegistrationId) -> Result<RegistrationRequest> {
+        self.one(
+            &format!(
+                "SELECT {REGISTRATION} FROM registration_requests r JOIN accounts a ON a.id = r.account_id \
+                 WHERE r.id = ?1"
+            ),
+            [id.0],
+            registration,
+        )
+        .map_err(missing("registration request", id.0))
+    }
+    fn registration_list(&self, team: TeamId, pending_only: bool) -> Result<Vec<RegistrationRequest>> {
+        let only = if pending_only { "AND r.status = 'pending'" } else { "" };
+        self.rows(
+            &format!(
+                "SELECT {REGISTRATION} FROM registration_requests r JOIN accounts a ON a.id = r.account_id \
+                 WHERE r.team_id = ?1 {only} ORDER BY r.id DESC"
+            ),
+            [team.0],
+            registration,
+        )
+    }
+    fn registrations_of_account(&self, account: AccountId) -> Result<Vec<RegistrationRequest>> {
+        self.rows(
+            &format!(
+                "SELECT {REGISTRATION} FROM registration_requests r JOIN accounts a ON a.id = r.account_id \
+                 WHERE r.account_id = ?1 ORDER BY r.id DESC"
+            ),
+            [account.0],
+            registration,
+        )
+    }
+    fn registration_pending_count(&self, team: TeamId) -> Result<u32> {
+        self.one(
+            "SELECT count(*) FROM registration_requests WHERE team_id = ?1 AND status = 'pending'",
+            [team.0],
+            |r| r.get(0),
+        )
+        .map_err(db)
+    }
+    fn registration_decide(
+        &mut self,
+        id: RegistrationId,
+        status: &RegistrationStatus,
+        by: Option<AccountId>,
+        now: i64,
+    ) -> Result<()> {
+        let (user, reason) = match status {
+            RegistrationStatus::Pending => (None, None),
+            RegistrationStatus::Approved { user_id } => (user_id.map(|u| u.0), None),
+            RegistrationStatus::Rejected { reason } => (None, Some(reason.as_str())),
+        };
+        self.exec_one(
+            "UPDATE registration_requests SET status = ?2, user_id = ?3, reason = ?4, decided_by = ?5, \
+             decided_at = ?6 WHERE id = ?1",
+            params![id.0, status.as_str(), user, reason, by.map(|a| a.0), now],
+            "registration request",
+            id.0,
+        )
+    }
+
+    // ---- audit --------------------------------------------------------------------------
+    fn audit_insert(&mut self, e: &NewAudit<'_>) -> Result<()> {
+        self.exec(
+            "INSERT INTO audit_log (at, account_id, org_id, team_id, action, target, detail) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                e.at,
+                e.account.map(|a| a.0),
+                e.org.map(|o| o.0),
+                e.team.map(|t| t.0),
+                e.action,
+                e.target,
+                e.detail.to_string()
+            ],
+        )
+        .map(drop)
+    }
+    fn audit_list(&self, f: &AuditFilter) -> Result<Vec<AuditEntry>> {
+        let mut sql =
+            String::from("SELECT id, at, account_id, org_id, team_id, action, target, detail FROM audit_log WHERE 1");
+        let mut args: Vec<Value> = Vec::new();
+        if f.orgs.is_some() || f.teams.is_some() {
+            let orgs = f.orgs.clone().unwrap_or_default();
+            let teams = f.teams.clone().unwrap_or_default();
+            sql.push_str(&format!(
+                " AND (org_id IN ({}) OR team_id IN ({}))",
+                placeholders(orgs.len()),
+                placeholders(teams.len())
+            ));
+            args.extend(orgs.iter().map(|o| Value::Integer(o.0)));
+            args.extend(teams.iter().map(|t| Value::Integer(t.0)));
+        }
+        if let Some(before) = f.before_id {
+            sql.push_str(" AND id < ?");
+            args.push(Value::Integer(before));
+        }
+        sql.push_str(" ORDER BY id DESC LIMIT ?");
+        args.push(Value::Integer(i64::from(f.limit.clamp(1, 1000))));
+        self.rows(&sql, params_from_iter(args), |r| {
+            Ok(AuditEntry {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                account_id: r.get::<_, Option<i64>>(2)?.map(AccountId),
+                org_id: r.get::<_, Option<i64>>(3)?.map(OrgId),
+                team_id: r.get::<_, Option<i64>>(4)?.map(TeamId),
+                action: r.get(5)?,
+                target: r.get(6)?,
+                detail: json(r.get(7)?),
+            })
+        })
+    }
+}
+
+fn ssh_key(r: &Row<'_>) -> rusqlite::Result<SshKey> {
+    Ok(SshKey {
+        id: r.get(0)?,
+        user_id: UserId(r.get(1)?),
+        key: r.get(2)?,
+        comment: r.get(3)?,
+    })
+}

@@ -1,0 +1,1950 @@
+# Account Portal — Architecture Design
+
+A centralized account system for a fleet of machines: a central portal manages
+orgs / teams / groups / users, and a Linux client periodically pulls its team's
+snapshot and merges it into the local `passwd` / `shadow` / `group` /
+`authorized_keys` files.
+
+> English version of `DESIGN.md` (v0.16). The Chinese document is authoritative
+> when the two diverge.
+
+---
+
+## 1. Goals & Scope
+
+- **Server**: a single binary exposing a Management API (portal UI + admin
+  operations) and a Sync API (machines pulling account data).
+- **Client** (Linux agent): a single static binary + systemd timer that pulls a
+  snapshot and merges it into local files, scoped to the managed ranges.
+- **NAS daemon** (`portal-nasd`, v0.4): runs on the NAS; syncs accounts and groups,
+  provisions volume directories and repairs permissions (§10).
+- **Database**: a single SQLite file (§7). One writer, low write volume, reads
+  are N machines polling — squarely in SQLite's sweet spot.
+
+Non-goals (not in v1): live NSS/PAM lookups, cross-team account sharing,
+managing sudoers files (docker / sudo only manage local group membership, §2.8), HA multi-writer.
+
+---
+
+## 2. Core Concepts & Data Model
+
+### 2.1 Two-tier identity: Account and User
+
+This is the most important split in the design. The original requirements used
+"user" for two different things:
+
+| Concept | What it is | Uniqueness |
+|---|---|---|
+| **Account** | Portal login identity (a person). Carries roles: system admin / org admin / team admin | Globally unique login |
+| **User** | POSIX account resource inside a team: username / uid / gid / crypt hash / ssh keys | Username and uid unique per team |
+
+Rationale:
+
+- Org admins and system admins belong to no team and have no uid; they cannot
+  live in a posix-user table.
+- Users bulk-imported from passwd files have no email and have never logged in
+  to the portal; they must be able to exist standalone.
+- The same person can have one posix user in each of several teams
+  (`users.account_id` links them, nullable).
+
+A User's password is the machine login password (stored as a crypt(3)-compatible
+hash, emitted directly into shadow). A user linked to an Account manages their
+password / ssh keys / profile through portal self-service; unlinked users are
+managed by the team admin, and can later be "claimed" by binding an Account.
+
+Password algorithm (since v0.2): both Account and User passwords are stored in
+crypt(3) format, and everything the system generates is yescrypt (§8). Bulk
+import can create User only, or Account + User bound together (§5).
+
+### 2.2 Entities and hierarchy
+
+```
+Org ──< Team ──< User ──(1:1)── UserGroup (special group)
+              └─< Group (normal) ──< members / admins (all Users of the same team)
+Resource (org_id / team_id / group_id, all nullable; kind='storage' is a resource pool, §10)
+Storage ──< Volume ──< Volume ──< …       a tree; every Volume belongs to one Group of the same team
+```
+
+### 2.3 Team ranges
+
+- `team_ranges(team_id, kind: 'uid'|'gid', lo, hi)`; a team may have several
+  segments (v1 UI may restrict to one per kind).
+- **All ranges of a team are pairwise disjoint, regardless of kind.** A user
+  group's gid == uid, so the uid range doubles as the "user gid space";
+  overlapping uid/gid ranges necessarily collide.
+- Hard floor `lo >= 1000` (protects system accounts; a global constant).
+- Shrinking a range is rejected while existing uids/gids would fall outside
+  (clean up first, then shrink).
+- Ranges of **different teams may overlap**: teams are independent namespaces
+  and a machine subscribes to exactly one team.
+
+### 2.4 Invariants
+
+All enforced by DB constraints + triggers (§7); the app layer is the first
+line, the DB is the backstop:
+
+1. `UNIQUE(team_id, uid)` and `UNIQUE(team_id, username)` on users;
+   `UNIQUE(team_id, gid)` and `UNIQUE(team_id, name)` on groups. User groups
+   are rows of the groups table too, so "user-group gid vs normal-group gid"
+   and "username vs group name" collisions are caught by the same unique
+   indexes.
+2. `user.uid` ∈ the team's uid ranges; a normal group's `gid` ∈ the gid ranges.
+3. `user.gid` == the user's own uid (the default: user private group) **or**
+   the gid of a normal group in the same team. Pointing at someone else's user
+   group is not allowed.
+4. **User group**: created automatically with the user
+   (`name=username, gid=uid, kind='user', owner=the user`); renames of
+   username/uid propagate to the group name/gid (and to user.gid when it
+   equaled the old uid); cannot be deleted or have gid/owner changed while the
+   user exists; deleted automatically with the user. Members may be added
+   (share-your-home semantics, managed by the owner).
+5. Group members / admins / owner must be users of the **same team**.
+6. A normal group's owner is nullable; when the owner user is deleted →
+   `SET NULL`, and the team admin reassigns (same dangling semantics as
+   resources).
+7. Deleting a normal group is rejected while any user has it as primary gid;
+   `force` mode first resets those users' gid to their own uid, then deletes.
+8. Resource scope chain: `group_id` non-null ⇒ `team_id` = that group's team;
+   `team_id` non-null ⇒ `org_id` = that team's org. When a parent is deleted →
+   the corresponding column goes `SET NULL` ("no crossing" follows from this).
+
+### 2.5 Deletion semantics
+
+| Operation | Behavior |
+|---|---|
+| Delete org | Rejected while it has teams (RESTRICT); resource.org_id → NULL |
+| Delete team | CASCADE deletes users/groups/ranges/machine tokens; resource.team_id → NULL (group_id nulled via group deletion). UI requires typing the team name to confirm |
+| Delete user | CASCADE deletes the user group, ssh keys, group memberships; group.owner → NULL; the Account is untouched |
+| Delete group | See invariant 7; memberships CASCADE; resource.group_id → NULL |
+| Delete account | posix users' account_id → SET NULL (the posix account survives, back to unclaimed) |
+
+### 2.6 User fields
+
+```
+username, uid, gid, crypt_hash, locked(bool),
+home  (nullable → team.home_pattern, e.g. /home/{username}),
+shell (nullable → team.default_shell),
+password_changed_at (→ shadow lastchg),
+-- user editable (whitelist):
+full_name, student_id, email, phone,
+extra(JSON: contacts line_id, line_display_name, facebook_id, telegram_id, whatsapp_id …)
+-- admin only (readable and writable by team admin and above):
+admin_extra(JSON: note, submitted_at (when the form was filled), vpn …), host_groups(docker / sudo, §2.8)
+```
+
+> The five contact keys of extra have fixed names (`portal-types::profile::CONTACT_KEYS`), shared by
+> the page, the registration form and the sheet import; other keys may be stored too, the page just
+> does not show them one by one. The set comes from the lab's hand-kept Google Form.
+>
+> The original requirements did not mention home/shell, but the client cannot
+> generate passwd lines without them. Designed as team-level defaults +
+> per-user override; passwd import preserves the original values (stored as
+> NULL when equal to the default).
+
+**Student / employee ID** (v0.12): the lab has always used it as the uid, so it follows the uid's rules: required, digits only,
+inside the team's uid ranges, neither another user's ID in the team nor a uid / gid somebody already has.
+It is checked on self-registration, when an admin adds a user, and when the field is changed; an unchanged one is not
+(an empty one left by import does not block saving other fields). A registration may not repeat one that is still waiting for approval.
+On approval and when an admin adds a user, **the uid defaults to the ID**; another may be given.
+Automatic uids skip numbers that are somebody's ID. Bulk import does not check (the old roster has letters and out-of-range values, §5.4).
+
+**File-injection defense**: every field that ends up in passwd/group is
+strictly validated — username/group name must match
+`^[a-z_][a-z0-9_-]{0,31}$`; GECOS (derived from full_name) strips `:`,
+newlines, and control characters. This is not pedantry: a single newline in
+GECOS forges an arbitrary account line in the downstream passwd.
+
+### 2.7 Self-registration (opt-in per team)
+
+`teams.registration_mode`: `closed` (default) / `approval` / `open`;
+optionally `registration_code` (invite code, required at signup when non-NULL).
+
+Flow (approval mode):
+
+1. The applicant opens the team's signup page `/register/{team}` (404 when
+   closed). A visitor without an account fills in login, password (hashed with
+   yescrypt immediately; plaintext never stored), desired username, and basic
+   profile, creating an Account; an existing Account holder signs in and files
+   the request directly.
+2. One pending row is created in `registration_requests`; at most one pending
+   request per (account, team), enforced by a partial unique index. **No User
+   exists yet and no uid is taken.**
+3. The team admin reviews the queue: may edit the username, pick or auto-assign
+   a uid → approve. Approval calls exactly the same service as manual user
+   creation (including account binding), and copies the Account's yescrypt hash
+   as the User's initial crypt_hash — the password chosen at signup logs into
+   machines directly. Reject: reason recorded; the Account survives (may apply
+   to other teams).
+4. `open` mode: step 2 auto-approves (auto-assigned uid), still through the
+   same service path.
+
+Abuse control: rate limit on the signup endpoint (10 per client address per 5
+minutes), `registration_code`, and a per-team cap on pending requests (fixed at
+200 in v1).
+
+Implementation details (v0.11):
+
+- The form is at `/#/register/{team}`; the team's settings page shows the link
+  and the invitation code. Its fields match the old Google Form: username,
+  password, name, student ID, phone, email, Line ID, Line display name,
+  Facebook ID, Telegram ID, WhatsApp ID, note. Username, password, name,
+  student / employee ID (v0.12, rules in §2.6) and email are required.
+- Without a session the new Account's **login is the username**, not asked
+  separately; if an Account of that name exists, the applicant is told to log
+  in first. After submitting, the applicant is logged in to the new account and
+  sees the request's status (and a rejection reason) on the overview.
+- With a session no password is asked; approval copies that Account's hash.
+- Contacts go to `extra`; the note to `admin_extra.note`, the time of the
+  request to `admin_extra.submitted_at`.
+- Auto-approval in `open` mode is audited as "system" (no account).
+
+### 2.8 Host-group attributes: docker and sudo
+
+Team admins and above can tick two attributes on a user: `docker` and `sudo`. They are not
+groups of the team and have no gid; they only mean "on compute nodes, add this person to the
+matching local group":
+
+| Attribute | Local group joined on the node | Effect |
+|---|---|---|
+| `docker` | `docker` | Can use Docker without sudo |
+| `sudo` | `sudo` (Ubuntu) or `wheel` (Fedora) | Can sudo |
+
+- The attributes travel in the snapshot. On each node the agent looks for the matching local group: **if it exists the user is added, if not it is skipped**; the agent never creates the group (§6.3).
+- Both attributes are equivalent to root on that node (the docker group can mount the host root into a container). So only team admins and above can set them, every change is audited, and self-registration, bulk import and the user themself cannot.
+- The attributes are team-wide: once ticked they apply on every node of the team. To exclude a node, turn the attribute off in that node's agent config (§6.1).
+- `docker`, `sudo` and `wheel` are reserved names and cannot be used as a username or group name; otherwise a node's `/etc/group` would end up with two groups of the same name.
+
+---
+
+## 3. Roles & Permission Matrix
+
+Roles inherit downward: an admin at a level holds every capability of the
+levels below within their scope.
+
+| Capability | system | org admin | team admin | group owner | group admin | the user |
+|---|---|---|---|---|---|---|
+| Org CRUD, appoint org admins | ✅ | | | | | |
+| Team CRUD, appoint team admins, **set ranges** | ✅ | ✅ | | | | |
+| Reassign resource.team_id (after dangling) | ✅ | ✅ | | | | |
+| User CRUD (uid/gid assignable), reset password, bind Account | ✅ | ✅ | ✅ | | | |
+| Group CRUD, appoint owner/admins, machine tokens, bulk import | ✅ | ✅ | ✅ | | | |
+| Review registration requests (approve / reject, edit username, assign uid) | ✅ | ✅ | ✅ | | | |
+| Set a user's docker / sudo attributes (§2.8) | ✅ | ✅ | ✅ | | | |
+| Reassign resource.group_id (after dangling) | ✅ | ✅ | ✅ | | | |
+| Manage a group's admins list | ✅ | ✅ | ✅ | ✅ | | |
+| Manage group members | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| Manage the group's volumes: create, change access, archive, restore (§10.6) | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| Hand a volume to another group | ✅ | ✅ | ✅ | ✅ (owner of both groups) | | |
+| Members of one's own user group | | | | | | ✅ (as owner) |
+| Change own password / ssh keys / profile | | | | | | ✅ |
+
+Design decision: **ranges are set by the org admin** (at team creation/edit);
+the team admin only operates inside them — ranges are a resource the org
+allocates to the team, and letting the team admin change them would void the
+isolation.
+
+Role storage: `accounts.is_system_admin` flag + `org_admins(org_id,
+account_id)` + `team_admins(team_id, account_id)`. Group owner/admins reference
+**Users** (they must be team members anyway); their portal permissions take
+effect through the user → account link.
+
+---
+
+## 4. API Design
+
+### 4.1 Management API (`/api/v1`)
+
+Session cookie or PAT; all RBAC is server-side.
+
+```
+POST   /auth/login  /auth/logout
+GET/PATCH /me                        # profile
+PUT    /me/password                  # change password (old password required)
+GET/POST/DELETE /me/ssh-keys
+GET/POST/PATCH/DELETE /accounts                  # Accounts (portal logins); system admin. PUT /accounts/{a}/password resets
+
+# self-registration (when team registration_mode is enabled, §2.7)
+GET    /register/{team}                   # signup page metadata (mode, required fields)
+POST   /register/{team}                   # apply; creates an Account for visitors
+GET    /teams/{team}/registrations        # pending queue
+POST   /teams/{team}/registrations/{id}   # {action: approve|reject, uid?, username?}
+
+# filtered by the caller's role scope
+GET/POST/PATCH/DELETE /orgs
+GET/POST/PATCH/DELETE /orgs/{org}/teams          # PATCH includes ranges, home_pattern, default_shell
+PUT    /teams/{team}/admins
+GET/POST/PATCH/DELETE /teams/{team}/users        # POST may carry uid/gid; omitted → auto-assign (lowest free in range)
+PUT    /teams/{team}/users/{u}/password          # admin reset
+POST   /teams/{team}/users/bulk                 # {action: lock|unlock|delete|link, users: [id…]}, one transaction, all or none; link = bind the account whose login is the username (created if missing, an unused one reclaimed)
+PUT    /teams/{team}/users/{u}/host-groups       # {host_groups: ["docker","sudo"]}, team admin and above (§2.8)
+PUT    /teams/{team}/users/{u}/account           # {login} links an Account, null unlinks
+GET/POST/DELETE /teams/{team}/users/{u}/ssh-keys # keys of a user nobody has claimed
+GET/POST/PATCH/DELETE /teams/{team}/groups       # user groups reject DELETE / gid change / owner change
+                                                 # name = the id (group name on the machines, ^[a-z_][a-z0-9_-]{0,31}$); display_name = free text with capitals, spaces, dots, CJK; the owner may change it
+PUT    /groups/{g}/members  /groups/{g}/admins  /groups/{g}/owner
+GET/POST/PATCH/DELETE /resources                 # assignment checks the scope chain
+# endpoints for storages, volumes and templates: see §10.6
+GET/POST/DELETE /teams/{team}/tokens             # machine tokens; plaintext shown once
+POST   /teams/{team}/import/preview              # body: {source: posix|sheet, …, target}, text pasted into textboxes (§5.1, §5.4)
+POST   /teams/{team}/import/commit               # resends the same text + plan_digest + decisions (§5.3)
+GET    /audit?scope=...
+```
+
+- `{team}`, `{u}` and `{g}` in paths are numeric ids. Collections take `GET` / `POST`; one item is `/…/{id}` with `GET` / `PATCH` / `DELETE`. Members are named by username, Accounts by login.
+- A session is a random token: browsers carry it in a cookie (`HttpOnly`, `SameSite=Strict`, `Secure`), scripts may send the same token as `Authorization: Bearer`. The database stores only its SHA-256, and it expires after 12 hours. PATs are not implemented yet.
+- `PUT /me/password` changes the Account's password and the machine password of every user linked to it, and ends the other sessions. An admin reset of a user changes the machine password only and leaves the linked Account alone: otherwise a team admin could reset a user and log in to somebody else's portal account.
+- Creating a user may carry `new_account`, which creates the Account as well and links it; both get the same password. An Account can be linked to one user per team.
+
+### 4.2 Sync API (for machines, `/sync/v1`)
+
+Bearer team token; a single snapshot endpoint delivers everything:
+
+```
+GET /sync/v1/snapshot
+Authorization: Bearer apt_xxxxxxxx
+If-None-Match: "42"          → 304 Not Modified (serial unchanged)
+```
+
+```json
+{
+  "serial": 42,
+  "team": {
+    "name": "nlplab",
+    "uid_ranges": [[5000, 5999]],
+    "gid_ranges": [[6500, 6599]],
+    "home_pattern": "/home/{username}",
+    "default_shell": "/bin/bash"
+  },
+  "users": [
+    {"username": "alice", "uid": 5001, "gid": 5001,
+     "crypt_hash": "$y$...", "locked": false,
+     "gecos": "Alice Wang", "home": null, "shell": null,
+     "password_changed_days": 20659,
+     "ssh_keys": ["ssh-ed25519 AAAA... alice@laptop"],
+     "host_groups": ["docker"]}
+  ],
+  "groups": [
+    {"name": "alice", "gid": 5001, "kind": "user",   "members": []},
+    {"name": "gpu",   "gid": 6501, "kind": "normal", "members": ["alice", "bob"]}
+  ]
+}
+```
+
+- `serial`: a per-team monotonically increasing version. Any change to
+  users/groups/members/ssh_keys/host_groups/ranges bumps it via trigger; it doubles as the
+  ETag, making polling nearly free.
+- Token: `apt_` + 32 random bytes; the DB stores only the SHA-256; revocable,
+  with `last_used_at` for auditing.
+- The snapshot carries shadow hashes — **TLS is mandatory end to end**.
+
+---
+
+## 5. Bulk Import (paste a spreadsheet or passwd / shadow / group)
+
+Two phases: `preview` (pure parsing, nothing persisted) → admin ticks the rows
+→ `commit` (one transaction). Input is always **plain text pasted into
+textboxes**; there is no file-upload endpoint.
+
+There are two sources, switched by tabs on the same page: **passwd / shadow / group** (§5.1–5.3) and **spreadsheet** (§5.4). Both let you pick the import target (User only, or Account + User bound together), and both ask before overwriting a user that already exists (§5.5).
+
+### 5.1 Import page: paste into textboxes
+
+The portal import page `/teams/{team}/import` (team admin and above, §3) has
+three textboxes. The admin runs `cat /etc/passwd` and `sudo cat /etc/shadow` on
+the old machine and pastes the whole output:
+
+```
+Import accounts · team nlplab
+════════════════════════════════════════════════════════
+/etc/passwd
+│ root:x:0:0:root:/root:/bin/bash
+│ daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
+│ alice:x:5001:5001:Alice Wang:/home/alice:/bin/bash
+│ bob:x:5002:5002::/home/bob:/bin/zsh
+
+/etc/shadow
+│ root:*:20000:0:99999:7:::
+│ daemon:*:20000:0:99999:7:::
+│ alice:$y$j9T$Fq3...$Wk1...:20659:0:99999:7:::
+│ bob:!:20400:0:99999:7:::
+│ carol:$6$Xy9...                    ← line 5: wrong field count
+
+/etc/group (optional)
+│
+
+Import as  (•) User only   ( ) Account + User, bound      [ Preview ]
+```
+
+- The three textboxes are independent and any may be empty. The common case is
+  passwd + shadow only: with group left empty, each user gets just its own user
+  group, and a primary gid other than the user's uid is handled by §5.2 item 4.
+- **Paste the whole file; no need to filter first.** System accounts such as
+  `root`, `daemon`, `nobody` and any other out-of-range lines are classified
+  `skipped_out_of_range` by preview: listed, but not tickable.
+- passwd without shadow: every user is imported **without a password** (hash
+  `!`) but **not locked**: ssh keys still work, and an admin resets the
+  password later.
+- A shadow line with no same-named user in this paste's passwd →
+  `orphan_shadow`: listed with a warning, not tickable. To update an existing
+  user's hash, paste its passwd line too and choose `update_password` on the `conflict` (§5.5).
+- passwd field 2 holding a hash instead of `x` (legacy systems without shadow)
+  → used as that user's hash; when both exist, shadow wins.
+- Files can be dropped onto a textbox: the frontend reads them with FileReader
+  into the same textbox. The backend only accepts text; there is no second
+  upload path.
+- Every textbox sets `spellcheck="false"` and `autocomplete="off"`: browser
+  cloud spellcheckers send field contents to a third party, and shadow must not
+  leave that way.
+
+**Tolerant parsing**: strip the BOM, CRLF → LF, ignore blank lines and lines
+starting with `#`; NIS compat lines (leading `+`/`-`) are skipped with a
+warning. A line with the wrong field count does not fail the batch: it is
+recorded as `parse_error` with "which textbox, which line", and the UI marks it
+next to that textbox.
+
+**Limits**: ≤ 1 MiB and ≤ 20,000 lines across the three textboxes, otherwise
+422; the preview endpoint is rate limited.
+
+Preview request and response:
+
+```
+POST /api/v1/teams/{team}/import/preview
+{
+  "source": "posix",
+  "passwd": "root:x:0:0:root:/root:/bin/bash\n...\nbob:x:5002:5002::/home/bob:/bin/zsh\n",
+  "shadow": "root:*:20000:0:99999:7:::\n...\ncarol:$6$Xy9...\n",
+  "group":  "",
+  "target": "user_only"
+}
+
+200 OK
+{
+  "plan_digest": "sha256:9f2c...",
+  "items": [
+    {"id": "passwd:1", "username": "root",  "uid": 0,
+     "classification": "skipped_out_of_range", "selectable": false},
+    {"id": "passwd:3", "username": "alice", "uid": 5001,
+     "classification": "new", "action": "create",
+     "hash": {"scheme": "yescrypt", "locked": false}},
+    {"id": "passwd:4", "username": "bob",   "uid": 5002,
+     "classification": "conflict", "action": "skip", "options": ["skip", "update_password", "update_all"],
+     "hash": {"scheme": null, "locked": true},
+     "problems": ["username exists (uid 5002)"]}
+  ],
+  "parse_errors": [
+    {"file": "shadow", "line": 5, "reason": "expected 9 fields, got 2"}
+  ]
+}
+```
+
+The response **never echoes the hashes**, only their scheme and locked state;
+the hashes stay in the textbox the admin pasted them into.
+
+### 5.2 Preview classification
+
+Processed in order (all three texts may be present; any may be empty):
+
+1. Parse group first, then passwd, then shadow (hashes attached back to users
+   by username). Names that differ only in capitals (`Alyson`) are lowered first in all three files alike (usernames, shadow names, group names and members), so shadow lines and memberships still find their user; the home stays as passwd has it (`/home/Alyson`), and the preview notes the rename.
+2. **passwd lines**: uid ∉ uid ranges → `skipped_out_of_range` (listed,
+   untickable); the username already exists → `conflict`, default skip, may be switched to `update_password` or `update_all` (§5.5); the username is new but its uid is held by another user → `conflict`, skip only.
+3. **group lines**:
+   - gid ∈ gid ranges → normal-group candidate.
+   - gid ∈ uid ranges and `name == some imported/existing user's username` and
+     `gid == that user's uid` → treated as that user's **user group**; members
+     are merged in (no extra group created).
+   - anything else inside the uid ranges → `skipped_out_of_range`.
+4. **A user's gid**: == own uid ✓; ∈ gid ranges and the group will exist after
+   this import ✓; otherwise offer: `remap_to_uid` (ticked by default) or skip
+   the user.
+5. **shadow**: hashes imported as-is (`$y$`/`$6$`/`$5$` accepted, `$1$` with a
+   warning); empty, `*`, `!`, `!!` or a missing shadow line → no password (not
+   locked); `!` in front of a hash (locked with `passwd -l` on the old machine)
+   → the hash is kept and `locked=true`, so unlocking restores the old
+   password. Field 3 (lastchg) converted back to `password_changed_at`.
+6. A member username that does not exist in the team → that member is dropped
+   individually with a warning (the whole line is not voided).
+7. **Import target**: `user_only` (default) or `account_and_user` — the latter
+   creates an Account with username as login and binds it; the imported hash
+   becomes the password of both. If the login already exists → that row
+   **creates the User only**, with a note in the preview; bind it on the
+   user's page if needed (the same name is not proof of the same person, so
+   nobody's account is bound automatically). The target also applies when overwriting an existing user (§5.5).
+
+
+### 5.3 Commit
+
+Preview persists nothing, and the server **does not stash** the pasted text
+either (shadow hashes never enter a staging table or cache). At commit the
+frontend sends the same text again with the ticked choices, and the server
+recomputes everything:
+
+```
+POST /api/v1/teams/{team}/import/commit
+{
+  "input": {"source": "posix", "passwd": "...", "shadow": "...", "group": "", "target": "user_only"},
+  "plan_digest": "sha256:9f2c...",
+  "decisions": [
+    {"id": "passwd:3", "action": "create"},
+    {"id": "passwd:4", "action": "update_password"}
+  ]
+}
+```
+
+- After Preview the textboxes turn read-only; changing the text requires
+  pressing Edit, which discards the preview.
+- The server re-parses and re-classifies; the resulting `plan_digest` must
+  equal the one from preview, otherwise 409 and the UI asks for a fresh preview.
+- `plan_digest = SHA-256(source ‖ normalized pasted text ‖ column map ‖ target ‖ team.serial)`. Including
+  `team.serial` means that if anyone changes users / groups / ranges after the
+  preview, the old choices are void instead of being applied to a stale
+  classification.
+- Item ids are "textbox:line", stable as long as the text is unchanged; items
+  absent from `decisions` are left alone.
+
+Commit runs each ticked item through exactly the same service functions as
+manual creation (one validation path, no back door), all inside one
+transaction; if any DB-level invariant blows up, the whole batch rolls back.
+
+Audit: one `import.commit` entry in `audit_log` (each username with create /
+update), **no hashes, no raw text**; request bodies of the import endpoints
+never reach the access log.
+
+### 5.4 Pasting from a spreadsheet
+
+Select the range including the header row in Google Sheets, copy, and paste it into the textbox
+on the "Spreadsheet" tab. What arrives is TSV (tab-separated cells); the first row must be the header:
+
+```
+Username	Your Name	Your Student ID	Phone number	Line ID	Line Display Name	Facebook ID	Telegram ID	Whatsapp ID	電子郵件地址	Note	時間戳記
+alice	Alice Wang	R12922001	0912345678	alice_w	Alice		@alicew	無	alice@example.edu	MSc year 2	2023/7/13 下午 1:32:24
+bob	Bob Chen	R12922002	0987654321	bobchen					bob@example.edu		2023/7/14 上午 9:00:00
+```
+
+Columns are matched by **header name**: order does not matter, case is ignored, surrounding whitespace is trimmed. Chinese headers (姓名, 學號, 電話, 電子郵件地址, 備註) are recognized too.
+
+| Sheet header | Stored in | Notes |
+|---|---|---|
+| Username | `users.username` | Required; must satisfy the §2.6 charset. One that differs only in capitals (`Alyson`) is lowered, and the home keeps the original spelling (`/home/Alyson`); nothing else is rewritten |
+| Your Name | `users.full_name` | Also the `display_name` when an Account is created |
+| Your Student ID | `users.student_id` | |
+| Phone number | `users.phone` | |
+| Email, 電子郵件地址 | `users.email` | |
+| Line ID, Line Display Name, Facebook ID, Telegram ID, Whatsapp ID | `line_id`, `line_display_name`, `facebook_id`, `telegram_id`, `whatsapp_id` in `users.extra` | Editable by the user later |
+| Note, VPN | `note`, `vpn` in `users.admin_extra` | Visible and editable only by team admins and above |
+| 時間戳記, Timestamp | `submitted_at` in `users.admin_extra` | The column Google Forms adds; the string is kept as is |
+| Expire time, Expire ime, 到期日 | `expire_at` in `users.admin_extra` | Kept as written; the portal does not disable users by it |
+
+- Cells reading 「無」, 「沒有」, none, N/A or `-` count as empty: people type them into a form to mean
+  "nothing"; they are neither stored as an ID nor overwrite a value.
+- A cell that is not an email address where one is expected, or too long, is flagged in the preview
+  and skipped; the rest of the row is imported.
+- Unrecognized headers are listed as "unmapped" in the preview and ignored by default; the admin may map each one to a key in `extra`. The mapping is sent with the request as `columns`.
+- A sheet carries no password. The uid of a new user comes from one of two sources, chosen before the preview:
+  - **Automatic** (default): lowest free in range, shown in the preview.
+  - **From a column** (`uid_column`; the old roster always used Your Student ID as the uid): digits only; leading
+    zeros do not count (as with `useradd -u`) and the preview says so. A row whose cell is empty or not a number is
+    **not created**; a row whose uid is outside the team's uid ranges is `skipped_out_of_range`, one whose uid another user or group holds is `conflict`; neither is tickable.
+    An existing user's uid is not changed by the column; the preview only notes the difference.
+
+  gid = uid, team-default home / shell (except for the capitals above), no password (not locked) until the second paste (§5.6).
+- With target `account_and_user`, the Account gets login = username and `display_name` = Your Name;
+  its password is empty as well (cannot log in to the portal) and is set together with the user's later.
+- Classifications: `new`; `conflict` (username already exists, §5.5); `invalid` (username blank or outside the charset,
+  uid cell empty or not a number; untickable); `duplicate` (below).
+- Rows with the same username (after lowering), or with the same uid when a uid column is used, **exclude each other**;
+  each item lists the others in `exclusive_with`. The first row keeps its default action; later ones are `duplicate`,
+  default to skip and may be ticked instead. Ticking one sets the others of its set to skip in the UI, and a commit that
+  ticks two of a set gets 422.
+- Parsing: Google Sheets wraps cells containing a tab or newline in double quotes, which are unwrapped by the usual TSV quoting rules;
+  a row shorter than the header is padded with blanks, a longer one is a `parse_error`. Text with commas but no tabs is parsed as CSV.
+- If the phone column is numeric in the sheet, the leading 0 is lost (`0912…` becomes `912…`). The preview warns about such values and does not fix them.
+
+```
+POST /api/v1/teams/{team}/import/preview
+{
+  "source":  "sheet",
+  "sheet":   "Username\tYour Name\t...\nalice\tAlice Wang\t...\n",
+  "columns": {"Lab": "extra.lab"},
+  "uid_column": "Your Student ID",
+  "target":  "account_and_user"
+}
+```
+
+Item ids are `sheet:row` (the header is row 1). Limits are the same as in §5.1.
+
+### 5.5 Existing users: ask, then overwrite
+
+For both sources a username that already exists in the team is a `conflict`, and **the default action is skip**; nothing is overwritten silently.
+The preview attaches a `diff` to every conflict (current → new; for passwords only "will change" and the scheme), and the admin chooses after reading it:
+
+| Source | Action | What is overwritten |
+|---|---|---|
+| Spreadsheet | `update` | Profile fields whose cells are **non-empty**. Blank cells never clear a value; uid, gid, password and docker / sudo attributes are untouched |
+| passwd + shadow | `update_password` | `crypt_hash`, `locked`, `password_changed_at` |
+| passwd + shadow | `update_all` | The row above plus uid, gid, home, shell; GECOS fills `full_name` only when it is blank |
+
+- The UI offers a batch setting ("all existing: skip / overwrite password only / overwrite everything") with per-row overrides; before submitting, a confirmation dialog lists how many users will be overwritten and their diffs.
+- **The import target applies to overwrites too.** With `account_and_user`: user not bound → an Account is created and bound, taking the user's resulting hash;
+  bound but the Account has no password yet → it gets the same hash; bound and the Account already has its own password → the Account is left alone.
+- When `update_all` changes a uid, the user group follows via trigger (§7.3 c), but **files already on nodes and NAS keep their old owner**; the diff flags this.
+  If the wanted uid is held by a user outside the batch, only `update_password` is offered for that item.
+  Commit applies uid changes first (swaps within the batch go through a free uid in range), then creates new users.
+- Audit: an overwrite records old and new values per field; for passwords only "changed".
+
+### 5.6 Typical flow: spreadsheet first, then passwd + shadow
+
+1. Paste the roster on the **Spreadsheet** tab with target `account_and_user` → Accounts and Users are created with their profile data, no password yet.
+2. Paste the old machine's two files on the **passwd / shadow** tab → everyone on the roster is a `conflict`; set the batch to `update_password`
+   (or `update_all`) → the password is written to the User and to the Account from step 1; people locked on the old machine stay locked.
+   People in passwd but not on the roster show up as `new` and can be left unticked.
+
+Mind the uids: by default step 1 allocates them and they will not match the old machine. If the old uids were a column of the roster (the student id, say), choose that column as the uid in step 1 and they match (§5.4).
+If those people already own files on the old machine or the NAS, pick `update_all` in step 2 to move the uids back.
+The order can also be reversed: paste passwd + shadow first to create the users (uids carried over), then paste the sheet with `update` to fill in profiles and create Accounts.
+The result is the same (a test compares both orders field by field) and no uid has to change.
+
+When a uid changes and the target uid belongs to another user, that user must move in the same
+batch with `update_all` too; otherwise the commit returns 422 naming who is in the way.
+
+---
+
+## 6. Linux Client
+
+### 6.1 Configuration
+
+```toml
+# /etc/account-agent/config.toml
+server = "https://portal.example.edu"
+token_file = "/etc/account-agent/token"     # 0600 root
+# ca_file = "/etc/account-agent/ca.pem"    # only when the portal's certificate is not from a public CA
+authorized_keys_mode = "central"            # central | home
+min_users_guard = 1        # refuse to apply a snapshot with fewer users (protects against server-side wipes)
+
+[host_groups]              # attribute → candidate local groups; the first that exists wins (§6.3)
+docker = ["docker"]
+sudo   = ["sudo", "wheel"] # sudo on Ubuntu, wheel on Fedora; set to [] to refuse the sudo attribute on this node
+
+[storage]                  # volumes on the NAS (§10.4, §10.7)
+provision = true           # create, correct and archive directories through this node's NFS mounts; false on nodes that only use them
+kmod = "auto"              # auto | required | off: hand the volume list to portal_nfs
+```
+
+systemd service + timer (e.g. every 2 minutes with jitter); manual runs via
+`account-agent sync --dry-run`.
+
+**Installing** (v0.12): the portal's machine token page gives one command, run as root on an Ubuntu 22.04 / 24.04 (x86_64) node.
+When the portal uses a CA of its own (Caddy `tls internal`), the command fetches the CA, checks the sha256 shown on the page, and trusts only that CA from then on:
+
+```
+curl -fsSk https://portal/install/files/ca.pem -o /tmp/portal-ca.pem \
+  && echo "<sha256>  /tmp/portal-ca.pem" | sha256sum -c \
+  && curl -fsS --cacert /tmp/portal-ca.pem https://portal/install/node.sh \
+     | sudo bash -s -- --server https://portal --ca /tmp/portal-ca.pem
+```
+
+The script (`deploy/install-node.sh`) asks for the token on the terminal (so it stays out of shell history), installs the static `portal-agent`, writes the config,
+makes sshd read `/etc/ssh/authorized_keys.d/%u`, builds and loads `portal_nfs` with DKMS (using the compiler the kernel was built with),
+shows a `--dry-run` for confirmation, then enables the timer. Every download is checked against `/install/SHA256SUMS`. Running it again upgrades and keeps the config and token.
+Options: `--no-kmod`, `--no-provision`, `--token-file`, `--yes`.
+
+`--jobs` (v0.14) is for the portal's own machine, or any machine that has the NAS mounted and keeps root: it syncs no accounts, does not configure sshd and installs no kernel module;
+it only installs and starts `account-agent-jobs.service` (`portal-agent jobs`), which does the work on the NAS (§10.8), including mounting the mount points the portal lists by itself (the script installs `nfs-common` when `mount.nfs` is missing). Any distribution will do. On the portal's own host the token need not come from the web page: `portal-server token <team id> <name>` issues one locally (printed once; the audit log shows no account for it).
+
+None of the portal's install paths need a session: `/install/node.sh`, the systemd units, `/install/SHA256SUMS`, `/install/files/{portal-agent,portal_nfs.tar.gz,ca.pem}`.
+The last three are files in `PORTAL_DOWNLOADS` (default `/usr/local/share/account-portal`), produced by `deploy/build-downloads.sh`,
+so upgrading the server needs no agent rebuild.
+
+### 6.2 Sync algorithm (in-range merge, never whole-file overwrite)
+
+```
+1. GET snapshot (with If-None-Match); 304 → done.
+   First the agent checks a fingerprint of its own lines in the local files; if they
+   were changed, it sends no If-None-Match and applies the snapshot again.
+2. Managed set M = uid_ranges ∪ gid_ranges ∪ state.last_ranges
+   (state remembers the last applied ranges: after a range shrinks, entries
+    that fell outside must still be removed, or they become unmanaged zombie
+    accounts).
+3. passwd/shadow: keep every local line with uid ∉ M → append all users from
+   the snapshot (null home/shell expanded from team defaults; locked users get
+   a "!" prefix on the shadow hash and expiry date 1, which stops ssh keys and cron too). group likewise: keep gid ∉ M → append
+   snapshot groups (user groups + normal groups).
+4. Safety: never touch lines with uid/gid < 1000 (the one exception is the member field of §6.3) (the server's range floor
+   already guarantees this; the client enforces it again); run built-in
+   consistency checks before applying (duplicate uids, illegal characters) and
+   abort without writing on failure. A name in the snapshot that a local account
+   or group outside the ranges already has aborts the run as well: that line is
+   not the agent's, so a person has to sort it out.
+5. Atomic writes: tempfile in the same directory → fsync → rename, holding
+   /etc/.pwd.lock throughout (the lock passwd and useradd take); keep a .bak;
+   every file keeps the owner and mode it had (shadow is root:shadow 0640 on
+   Debian and Ubuntu).
+6. authorized_keys:
+   - central mode (recommended): write /etc/ssh/authorized_keys.d/<username>
+     (root-owned), with sshd_config AuthorizedKeysFile
+     /etc/ssh/authorized_keys.d/%u — users cannot break it and the agent never
+     touches homes.
+   - home mode: write ~user/.ssh/authorized_keys (handles chown/0600; skips
+     when the home does not exist).
+   - a locked user gets no keys in either mode.
+7. Write back state (serial, the ranges just applied, the fingerprint of the agent's lines).
+```
+
+Deletion semantics fall out automatically: a user deleted on the server is
+absent from the snapshot but has uid ∈ M → vanishes in the merge.
+
+### 6.3 Host groups: docker and sudo
+
+Every user in the snapshot carries `host_groups` (§2.8). After writing passwd / group the agent handles them:
+
+1. For each attribute in `[host_groups]`, take **the first candidate name that exists in the local `/etc/group`**.
+   None exists (Docker is not installed here, say) → skip and log; **the group is never created**.
+2. Wanted members = usernames carrying the attribute in the snapshot. New member field = (current members − those the agent added last time) ∪ wanted members.
+3. Only the member field of that line changes; group name, gid and password field are untouched. A matching `/etc/gshadow` line gets the same member field.
+   This is the one exception to "never touch lines with gid < 1000".
+4. The agent records in its state whom it added. Local accounts an administrator put in the group by hand are not in that record and are never removed;
+   once an attribute is cleared or the user deleted, the next sync takes that person out.
+5. For an attribute whose candidate list is `[]`, the agent does nothing and removes whoever it had added earlier.
+
+Group membership takes effect at login: an addition needs a fresh login, a removal does not affect sessions already open.
+The agent does not write sudoers; the `sudo` attribute works through the distribution's default `%sudo` / `%wheel` rule, and sudo asks for the user's own password.
+
+---
+
+## 7. Database: SQLite
+
+### 7.1 Verdict
+
+| Option | Assessment |
+|---|---|
+| **SQLite (native, recommended)** | One writer, admin-driven low write volume, machine polling absorbed by the ETag — the textbook SQLite scenario. Zero ops, single-file backup; triggers/FKs/STRICT carry all the linkage logic |
+| Turso / libSQL | Its value is hosting and embedded replicas (multi-site reads); this system has one server, so it only adds a network dependency and auth complexity. Migrating later is cheap thanks to SQL compatibility |
+| Limbo (Turso's Rust rewrite) | Still beta; triggers and other features incomplete. **Do not make an account system the guinea pig** |
+
+Settings: `PRAGMA foreign_keys=ON` (per connection), `journal_mode=WAL`,
+`synchronous=NORMAL`, `busy_timeout=5000`; all tables `STRICT`; writes inside
+`BEGIN IMMEDIATE`. Backup: daily cron `VACUUM INTO`, optionally Litestream
+continuous replication to S3/MinIO.
+
+### 7.2 Schema (core excerpt)
+
+```sql
+CREATE TABLE orgs (
+  id   INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+) STRICT;
+
+CREATE TABLE teams (
+  id            INTEGER PRIMARY KEY,
+  org_id        INTEGER NOT NULL REFERENCES orgs(id) ON DELETE RESTRICT,
+  name          TEXT NOT NULL,
+  serial        INTEGER NOT NULL DEFAULT 0,
+  home_pattern  TEXT NOT NULL DEFAULT '/home/{username}',
+  default_shell TEXT NOT NULL DEFAULT '/bin/bash',
+  registration_mode TEXT NOT NULL DEFAULT 'closed'
+                    CHECK (registration_mode IN ('closed','approval','open')),
+  registration_code TEXT,                  -- invite code; required at signup when non-NULL
+  UNIQUE (org_id, name)
+) STRICT;
+
+CREATE TABLE team_ranges (
+  id      INTEGER PRIMARY KEY,
+  team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  kind    TEXT NOT NULL CHECK (kind IN ('uid','gid')),
+  lo      INTEGER NOT NULL CHECK (lo >= 1000),
+  hi      INTEGER NOT NULL,
+  CHECK (lo <= hi)
+) STRICT;
+
+CREATE TABLE accounts (
+  id              INTEGER PRIMARY KEY,
+  login           TEXT NOT NULL UNIQUE,
+  password_hash   TEXT NOT NULL,            -- crypt(3) format; generated = yescrypt (§8)
+  display_name    TEXT NOT NULL DEFAULT '',
+  is_system_admin INTEGER NOT NULL DEFAULT 0 CHECK (is_system_admin IN (0,1))
+) STRICT;
+
+CREATE TABLE org_admins  (org_id  INTEGER NOT NULL REFERENCES orgs(id)  ON DELETE CASCADE,
+                          account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                          PRIMARY KEY (org_id, account_id)) STRICT;
+CREATE TABLE team_admins (team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                          account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                          PRIMARY KEY (team_id, account_id)) STRICT;
+
+CREATE TABLE registration_requests (
+  id         INTEGER PRIMARY KEY,
+  team_id    INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  username   TEXT NOT NULL,
+  detail     TEXT NOT NULL DEFAULT '{}',    -- profile filled in at signup
+  status     TEXT NOT NULL DEFAULT 'pending'
+             CHECK (status IN ('pending','approved','rejected')),
+  decided_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+  decided_at INTEGER,
+  created_at INTEGER NOT NULL
+) STRICT;
+-- at most one pending request per (account, team)
+CREATE UNIQUE INDEX reg_one_pending
+  ON registration_requests (team_id, account_id) WHERE status = 'pending';
+
+CREATE TABLE users (
+  id         INTEGER PRIMARY KEY,
+  team_id    INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+  username   TEXT NOT NULL,
+  uid        INTEGER NOT NULL,
+  gid        INTEGER NOT NULL,
+  crypt_hash TEXT NOT NULL DEFAULT '!',     -- crypt(3) format, machine login
+  locked     INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0,1)),
+  home       TEXT,                          -- NULL → team.home_pattern
+  shell      TEXT,                          -- NULL → team.default_shell
+  password_changed_at INTEGER,
+  full_name  TEXT NOT NULL DEFAULT '',
+  student_id TEXT NOT NULL DEFAULT '',
+  email      TEXT NOT NULL DEFAULT '',
+  phone      TEXT NOT NULL DEFAULT '',
+  extra      TEXT NOT NULL DEFAULT '{}',    -- JSON
+  admin_extra TEXT NOT NULL DEFAULT '{}',   -- JSON: note, vpn …, admin only (§2.6)
+  UNIQUE (team_id, username),
+  UNIQUE (team_id, uid)
+) STRICT;
+
+CREATE TABLE groups (
+  id            INTEGER PRIMARY KEY,
+  team_id       INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  name          TEXT NOT NULL,
+  gid           INTEGER NOT NULL,
+  kind          TEXT NOT NULL CHECK (kind IN ('normal','user')),
+  user_id       INTEGER REFERENCES users(id) ON DELETE CASCADE,   -- kind='user' only
+  owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,  -- normal group owner
+  UNIQUE (team_id, name),
+  UNIQUE (team_id, gid),
+  CHECK ((kind = 'user') = (user_id IS NOT NULL))
+) STRICT;
+
+CREATE TABLE group_members (
+  group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  user_id  INTEGER NOT NULL REFERENCES users(id)  ON DELETE CASCADE,
+  PRIMARY KEY (group_id, user_id)
+) STRICT;
+-- group_admins is isomorphic
+
+CREATE TABLE ssh_keys (
+  id      INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  key     TEXT NOT NULL,
+  comment TEXT NOT NULL DEFAULT ''
+) STRICT;
+
+CREATE TABLE user_host_groups (            -- docker / sudo attributes (§2.8)
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  key     TEXT NOT NULL CHECK (key IN ('docker','sudo')),
+  PRIMARY KEY (user_id, key)
+) STRICT;
+
+CREATE TABLE resources (
+  id       INTEGER PRIMARY KEY,
+  name     TEXT NOT NULL,
+  kind     TEXT NOT NULL DEFAULT 'generic' CHECK (kind IN ('generic','storage')),  -- 'gpu' later (§10)
+  org_id   INTEGER REFERENCES orgs(id)   ON DELETE SET NULL,
+  team_id  INTEGER REFERENCES teams(id)  ON DELETE SET NULL,
+  group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL,
+  meta     TEXT NOT NULL DEFAULT '{}'
+) STRICT;
+
+CREATE TABLE machine_tokens (
+  id           INTEGER PRIMARY KEY,
+  team_id      INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  name         TEXT NOT NULL,
+  token_hash   BLOB NOT NULL UNIQUE,       -- SHA-256(token)
+  last_used_at INTEGER,
+  revoked_at   INTEGER
+) STRICT;
+
+CREATE TABLE audit_log (
+  id         INTEGER PRIMARY KEY,
+  at         INTEGER NOT NULL,
+  account_id INTEGER,
+  action     TEXT NOT NULL,
+  target     TEXT NOT NULL,
+  detail     TEXT NOT NULL DEFAULT '{}'
+) STRICT;
+```
+
+### 7.3 Triggers: linkage handled by the DB
+
+CHECK constraints cannot contain subqueries; every cross-table invariant is a
+trigger with `RAISE(ABORT, ...)`:
+
+```sql
+-- (a) uid must fall inside the team's uid ranges (gid check on groups is isomorphic)
+CREATE TRIGGER users_uid_in_range
+BEFORE INSERT ON users BEGIN
+  SELECT RAISE(ABORT, 'uid out of managed_uid_range')
+  WHERE NOT EXISTS (SELECT 1 FROM team_ranges
+                    WHERE team_id = NEW.team_id AND kind = 'uid'
+                      AND NEW.uid BETWEEN lo AND hi);
+  -- gid: equal to the user's own uid, or a normal group's gid in the same team
+  SELECT RAISE(ABORT, 'invalid primary gid')
+  WHERE NEW.gid <> NEW.uid
+    AND NOT EXISTS (SELECT 1 FROM groups
+                    WHERE team_id = NEW.team_id AND gid = NEW.gid
+                      AND kind = 'normal');
+END;   -- BEFORE UPDATE OF uid, gid is isomorphic
+      -- except that it lets the transitional "gid still equals the old uid" state through:
+      -- when a uid changes, trigger (c) moves the gid right after
+
+-- (b) creating a user auto-creates its user group (the linkage core)
+CREATE TRIGGER users_create_user_group
+AFTER INSERT ON users BEGIN
+  INSERT INTO groups (team_id, name, gid, kind, user_id, owner_user_id)
+  VALUES (NEW.team_id, NEW.username, NEW.uid, 'user', NEW.id, NEW.id);
+END;
+
+-- (c) username / uid changes propagate to the user group; a gid equal to the
+--     old uid follows along
+CREATE TRIGGER users_sync_user_group
+AFTER UPDATE OF username, uid ON users BEGIN
+  UPDATE groups SET name = NEW.username, gid = NEW.uid WHERE user_id = NEW.id;
+  UPDATE users  SET gid = NEW.uid
+   WHERE id = NEW.id AND gid = OLD.uid AND NEW.uid <> OLD.uid;
+END;
+
+-- (d) a user group is untouchable while its user lives; the CASCADE from user
+--     deletion passes (the parent row is already gone when the cascade fires,
+--     so EXISTS is false → allowed; pin this behavior with an integration test).
+--     The CASCADE from deleting the team may reach the groups while the users are
+--     still there, so it passes too once the team row is gone
+CREATE TRIGGER user_group_no_delete
+BEFORE DELETE ON groups
+WHEN OLD.kind = 'user'
+ AND EXISTS (SELECT 1 FROM users WHERE id = OLD.user_id)
+ AND EXISTS (SELECT 1 FROM teams WHERE id = OLD.team_id) BEGIN
+  SELECT RAISE(ABORT, 'user group lifecycle is bound to its user');
+END;
+
+--     Immutable while its user exists, except for the gid following the user's uid (trigger c).
+--     Deleting the user first SET NULLs the owner, then CASCADE-deletes; the parent row is gone by then → allowed
+CREATE TRIGGER user_group_immutable
+BEFORE UPDATE OF gid, kind, user_id, owner_user_id ON groups
+WHEN OLD.kind = 'user'
+ AND EXISTS (SELECT 1 FROM users WHERE id = OLD.user_id)
+ AND (NEW.kind <> 'user'
+      OR NEW.user_id IS NOT OLD.user_id
+      OR NEW.owner_user_id IS NOT OLD.owner_user_id
+      OR NEW.gid <> (SELECT uid FROM users WHERE id = OLD.user_id)) BEGIN
+  SELECT RAISE(ABORT, 'user group is immutable');
+END;
+
+-- (e) ranges pairwise disjoint (any kind); shrinking must not strand existing ids
+CREATE TRIGGER ranges_no_overlap
+BEFORE INSERT ON team_ranges BEGIN
+  SELECT RAISE(ABORT, 'ranges overlap')
+  WHERE EXISTS (SELECT 1 FROM team_ranges
+                WHERE team_id = NEW.team_id
+                  AND NOT (hi < NEW.lo OR lo > NEW.hi));
+END;
+
+-- (f) group members must be in the same team
+CREATE TRIGGER members_same_team
+BEFORE INSERT ON group_members BEGIN
+  SELECT RAISE(ABORT, 'member must be in the same team')
+  WHERE (SELECT team_id FROM groups WHERE id = NEW.group_id)
+     <> (SELECT team_id FROM users  WHERE id = NEW.user_id);
+END;
+
+-- (g) resource scope chain (no crossing)
+CREATE TRIGGER resources_scope_chain
+BEFORE UPDATE OF org_id, team_id, group_id ON resources BEGIN
+  SELECT RAISE(ABORT, 'group not in resource team')
+  WHERE NEW.group_id IS NOT NULL
+    AND (SELECT team_id FROM groups WHERE id = NEW.group_id)
+        IS NOT NEW.team_id;
+  SELECT RAISE(ABORT, 'team not in resource org')
+  WHERE NEW.team_id IS NOT NULL
+    AND (SELECT org_id FROM teams WHERE id = NEW.team_id)
+        IS NOT NEW.org_id;
+END;   -- BEFORE INSERT is isomorphic. The UPDATE version lets one more moment through:
+      -- deleting a team sets team_id to NULL before the group rows go and take group_id
+      -- with them; the group's team no longer exists then
+
+-- (h) serial bump (one per I/U/D on users/groups/group_members/ssh_keys/user_host_groups/team_ranges)
+CREATE TRIGGER users_bump_serial
+AFTER INSERT ON users BEGIN
+  UPDATE teams SET serial = serial + 1 WHERE id = NEW.team_id;
+END;
+```
+
+Division of labor: **the app service layer is the only write path** (good
+errors, testable, writes the audit log); triggers are the backstop — no bug or
+stray SQL can break an invariant. Logic that needs a force branch ("deleting a
+normal group that is someone's primary gid") lives in the app layer.
+
+---
+
+## 8. Security
+
+- TLS everywhere (snapshots carry shadow hashes); HSTS.
+- Passwords are always crypt(3) format; **everything the system generates
+  (signup, password change, admin reset) = yescrypt `$y$`**, one scheme for
+  both Account and User. Verification/import accept `$y$`/`$6$`/`$5$` (`$1$`
+  imports with a warning, rejected at login); an Account logging in with a
+  legacy hash is transparently rehashed to `$y$` on success (User hashes have
+  no plaintext available; they upgrade on the next password change).
+- `$y$` compatibility: requires libxcrypt (Debian 11+ / Ubuntu 20.04+ /
+  RHEL 9 / Fedora / Arch are all fine); CentOS 7 and Alpine (musl) crypt do not
+  recognize `$y$` — password login fails on such legacy machines (ssh keys are
+  unaffected); see the fallback switch in §11 if needed.
+- Rate limits on login and password change; changing a password requires the
+  old one; admin resets go through a separate permission.
+- Machine tokens stored hashed only, revocable, `last_used` audited; one token
+  per machine.
+- Every write lands in `audit_log` (who, when, on what, what happened).
+- Character whitelists on exported fields (§2.6, passwd/group line-injection
+  defense).
+- Pasted shadow text lives only for the duration of the request: not stashed,
+  not logged, no hashes in the audit log, and the preview response does not
+  echo them; textboxes disable spellcheck / autocomplete (§5.1, §5.3).
+- The `docker` / `sudo` attributes are root on a node: only team admins and above can set them, changes are audited, import and self-registration cannot, and a node can refuse them in its agent config (§2.8, §6.3). The cost should be stated plainly: if the portal is compromised, every node that accepts these attributes hands over root.
+- The client runs as root: strict JSON parsing, never touches uid/gid < 1000 (except the member field of §6.3),
+  min_users_guard against accidental wipes.
+
+---
+
+## 9. Code Architecture (OOP) & Tech Stack
+
+### 9.1 Workspace layout and dependency direction
+
+```
+portal/
+├── portal-types/    # wire types: snapshot JSON, API DTOs (serde; shared by server/agent)
+├── portal-core/     # domain layer: value objects, entities, services, ports — zero IO, zero SQL
+├── portal-server/   # adapters: axum handlers, SQLite repos, sessions, static assets
+├── portal-agent/    # Linux client (depends only on portal-types)
+└── portal-nasd/     # NAS daemon, Linux / FreeBSD (depends only on portal-types, §10.4)
+```
+
+Dependencies point one way: `server → core → types`, `agent → types`.
+core knows nothing of axum or rusqlite; all IO is inverted behind traits
+(ports) — the entire domain logic (registration review, import, the permission
+matrix) unit-tests against in-memory fake repos.
+
+### 9.2 Domain layer
+
+**Value objects (`core::vo`) — parse, don't validate; illegal values cannot be
+constructed:**
+
+```
+Username / GroupName    character-set validation (the one home of §2.6's regex)
+Uid / Gid               newtype(u32)
+IdRange { lo, hi }      contains() / overlaps()
+RangeSet                multi-segment range algebra (all of §2.3's rules live here)
+CryptHash               parses $y$/$6$/$5$/$1$ and locked forms; scheme() / is_locked()
+HashScheme              Yescrypt | Sha512 | Sha256 | Md5Legacy
+```
+
+**Entities (`core::entity`):**
+
+```
+Org / Team / Account / User / SshKey / Resource /
+MachineToken / RegistrationRequest
+enum HostGroup { Docker, Sudo }          // §2.8; User.host_groups: Set<HostGroup>
+
+Group { id, team_id, name, gid, kind: GroupKind }
+enum GroupKind {
+    User   { user_id: UserId },          // gid==uid, undeletable, fixed owner
+    Normal { owner: Option<UserId> },
+}
+```
+
+The user group is a sum type, not inheritance: the difference between the two
+kinds is *rules*, not polymorphic behavior. `match kind` gives every rule one
+home, and "change a user group's owner" is unrepresentable at the type level.
+`RegistrationRequest.status` likewise:
+`Pending | Approved { user_id } | Rejected { reason }`.
+
+**Passwords (`core::password`):**
+
+```
+trait PasswordHasher   { fn hash(&self, plain: &str) -> CryptHash }
+trait PasswordVerifier { fn verify(&self, hash: &CryptHash, plain: &str) -> VerifyResult }
+
+YescryptHasher      // the only generating implementation (shared by Account and User)
+CryptVerifier       // multi-scheme verification: $y$ / $6$ / $5$ / $1$
+
+PasswordPolicy {
+    hasher:          YescryptHasher,
+    login_accepts:   [$y$, $6$, $5$],       // $1$ rejected at login
+    import_accepts:  [$y$, $6$, $5$, $1$],  // $1$ imports with a warning
+    rehash_on_login: true,                  // legacy hash + successful login → upgrade to $y$
+}
+```
+
+Implementation: FFI to libxcrypt's `crypt_r` is the pragmatic default (the
+server runs on Linux anyway; every scheme in one step); a pure-Rust yescrypt
+crate exists but vet its maturity first. The trait boundary makes the choice
+replaceable later.
+
+**Authorization (`core::authz`) — the single decision point:**
+
+```
+Actor { account_id, is_system_admin,
+        org_admin_of: Set<OrgId>, team_admin_of: Set<TeamId>,
+        posix_users: Vec<(TeamId, UserId)> }
+
+enum Action { CreateTeam{org}, SetRanges{team}, CreateUser{team},
+              DecideRegistration{team}, SetHostGroups{team}, EditMembers{group},
+              EditGroupAdmins{group}, ChangeOwnPassword{user}, … }
+
+fn authorize(actor: &Actor, action: Action) -> Result<(), Forbidden>
+```
+
+The §3 matrix *is* this function's match table — one cell per arm, directly
+table-test-able. Handlers always build an Actor first and then call a service;
+a service's first line is `authorize`.
+
+**Ports (`core::ports`, traits; SQLite implementations in the server):**
+
+```
+OrgRepo / TeamRepo / UserRepo / GroupRepo / AccountRepo /
+RegistrationRepo / TokenRepo / AuditSink
+Tx      // unit of work: one use case = one transaction
+```
+
+**Services (`core::service`) — the only write path:**
+
+```
+AuthService          login (CryptVerifier multi-scheme + rehash_on_login), sessions
+RegistrationService  apply / approve / reject (§2.7)
+OrgService / TeamService (incl. ranges; changes go through RangeSet validation)
+UserService          create (UidAllocator) / update / delete /
+                     reset_password / bind_account / set_host_groups
+GroupService         CRUD, members / admins / owner (rules match on GroupKind)
+SelfService          password change / ssh keys / metadata whitelist
+ImportService        preview(input) → ImportPlan / commit(input, digest, decisions):
+                     commit re-plans and compares the digest (§5.3)
+SyncService          snapshot assembly, serial / ETag
+TokenService         issue (plaintext once) / revoke / verify
+```
+
+**Import (`core::import`, pure functions, no IO):**
+
+```
+enum ImportInput {                      // portal-types DTO: the two tabs of the import page
+    Posix { passwd, shadow, group: String, target },
+    Sheet { sheet: String, columns: ColumnMap, target },
+}
+PasswdFile / ShadowFile / GroupFile     // line parsers (tolerant, line numbers reported)
+SheetFile                               // TSV / CSV parser, header row → ColumnMap (§5.4)
+ImportPlan { digest, items: Vec<ImportItem>, parse_errors }   // literally the preview return value
+ImportItem { id: ItemRef, source, classification, chosen_action: ItemAction,
+             diff: Vec<FieldDiff>, problems }
+enum ItemAction { Create, Skip, Update, UpdatePassword, UpdateAll }   // §5.5
+ItemRef { file: SourceFile, line: u32 }          // serialized as "passwd:3" or "sheet:2"
+enum ImportTarget { UserOnly, AccountAndUser }   // §5's import target
+
+fn plan(input: &ImportInput, team: &TeamView) -> ImportPlan
+    // preview and commit share this one function, so their classifications cannot diverge
+```
+
+### 9.3 Layering principles
+
+- **Handlers stay thin**: parse DTO → build Actor → call service; the
+  `DomainError` enum maps to HTTP statuses in exactly one place.
+- **ImportService::commit calls the same UserService / GroupService methods,
+  item by item** — §5's promise ("bulk and manual share one validation path")
+  is guaranteed by the call graph.
+- **RegistrationService never creates users itself**: approve = authorize +
+  `UserService::create` (with account binding) + copy the Account hash as the
+  User's initial hash + mark the request — there is no second path that creates
+  accounts.
+- **The DB triggers (§7.3) stay**: services are the first line, triggers the
+  backstop; both derive from the §2.4 invariant table, and integration tests
+  walk that table entry by entry.
+
+### 9.4 Tech stack
+
+- **Server**: Rust — `axum` + `rusqlite` (or `sqlx` sqlite) + `tower`
+  middleware; migrations via `refinery` or sqlx migrate. The frontend is one
+  page plus one plain JavaScript file compiled into the server binary: no build
+  step, no third-party packages, it only calls the Management API and every
+  permission is decided by the services. (Before v0.10 this said `askama` SSR +
+  htmx; the API was finished first, so the page is simply its client and no
+  form needs a second, server-side handler.)
+- **Client**: Rust static binary (musl; the agent only writes hash strings
+  into shadow and never verifies passwords, so musl's lack of yescrypt does
+  not affect the agent itself), depending on `portal-types` — snapshot
+  (de)serialization shares one set of types and cannot drift.
+- Deployment: server = one binary + one `.db` file + systemd; client = one
+  binary + a timer.
+
+## 10. Resources: Storage and Volumes
+
+Resources have two layers: **resource pools** registered by admins (storage today, GPU
+later), and a tree of **volumes** on a pool, each belonging to a group.
+Permissions are plain POSIX: a volume is a directory owned by exactly one group; no ACLs.
+
+From v0.13 every level below a storage is the same kind of thing. There used to be three:
+template directories the system created by itself, volumes, and sub-volumes, with a fixed number
+of levels and the place decided by the template. Now partitions, categories, projects and
+`preprocessed/` are all volumes, the number of levels is not limited, and a volume's place is
+simply where in the tree it was created.
+
+### 10.1 Concepts
+
+| Concept | Definition |
+|---|---|
+| **Storage** | A `resources` row with `kind='storage'`, registered by its **location on the NAS**: address and path, for example `10.0.0.7` and `/mnt/MainPool/Storage`. Where a compute node mounts it is up to that node and is not recorded. Bound to exactly one team: gid ranges of different teams may overlap, so sharing a NAS would collide. It is the root of the tree and has no group of its own |
+| **Project** | Simply a group (the web UI calls it a "project group", to stress that one project = one group). Plain users may create one and become its owner and first member; the gid is auto-assigned. `teams.max_owned_groups` (default 10) caps how many groups a user may own so the gid range is not exhausted |
+| **Volume** | A node of the tree, that is, a directory on the NAS. Each one belongs to one group and has its own read / write permissions and its own "who may create below it". Its path is the parent's path plus its own name, for example `Dataset/Audio/AVSR` |
+| **Partition, category** | Not another kind of thing, only customary names: a volume an administrator creates at the first level of a storage (`Dataset`, `ModelWeight`, `Code`, `Other`) is called a partition, and one below a partition that is used for sorting (`Audio`, `Image`, `LLM`) a category. They belong to an administrative group (for example `lab-admin`); that group's owner and admins are the people who can change the structure |
+| **Template** | A row of `volume_templates`: which volumes below are created along with a new volume. It does not decide where the volume goes. Optional |
+
+Example of use:
+
+```
+10.0.0.7:/mnt/MainPool/Storage/        the storage: only team admins may create the first level
+├── Dataset/         lab-admin         not open; volumes below default to the dataset template
+│   ├── Audio/       lab-admin         others may create below
+│   │   └── AVSR/    avsr              ← created by a plain user, with the dataset template
+│   │       ├── raw/
+│   │       └── preprocessed/          open for creating below; the creator's own by default
+│   │           └── alice/   alice (user group)
+│   └── Image/  Text/  Other/
+├── ModelWeight/     lab-admin         not open; volumes below default to the model-weight template
+│   └── LLM/         lab-admin         others may create below
+│       └── Llama-3.1/   llama-3-1
+│           └── adapters/              open for creating below; the creator's own by default
+│               └── bob/     bob
+└── Code/            lab-admin         others may create below; no template
+    └── AVSR/        avsr
+```
+
+### 10.2 Permission model
+
+**Read and write**: every volume has a `group`, a `group_mode` (`ro` / `rw`) and an `other_mode`
+(`none` / `ro` / `rw`). On the directory that is `root:<group>` plus mode bits:
+
+| Bits | Value |
+|---|---|
+| Special | setgid always (new files inherit the group); sticky added on directories that have volumes below |
+| owner (always root) | `rwx` |
+| group | `ro` → `r-x`, `rw` → `rwx` |
+| other | `none` → `---`, `ro` → `r-x`, `rw` → `rwx` |
+
+- **Effective access**: `user ∈ group → group_mode, else other_mode`. POSIX checks only
+  the group bits for group members, so `other_mode ≤ group_mode` is enforced. The portal
+  uses the same function to show "my access to every volume".
+- **"Everybody" is the other bits**; there is no Everyone group. Sharing is always done
+  through group membership.
+- **Different access for different groups**: create another volume below, or another group. One
+  directory cannot give two groups different access.
+- **Defaults**: group members read and write; others get what the group's visibility says. A
+  volume that belongs to a personal user group has no visibility, and others' access follows the
+  level above.
+- **Group visibility** (v0.12): `public`, `public_read` (default) or `private`. It is both the
+  **default and the ceiling** for `other_mode` on the group's volumes: `rw` (never above
+  group_mode), `ro` and `none` respectively. Making it stricter brings every unarchived volume of
+  the group down with it; if that would leave a volume another group has below them unreachable,
+  the change is refused. User groups have no ceiling.
+  (From v0.13 the ceiling looks only at the volume's own group, no longer at the group of the
+  level above: when others cannot enter the level above, the volume below is limited by the next
+  rule anyway.)
+- **Must be reachable**: when the parent has `other_mode = none`, a volume below can only use the
+  same group, or the user group of one of the parent group's members (that member enters the
+  parent as a member).
+- **Sticky bit**: directories with volumes below get the sticky bit so members cannot rename
+  or delete those directories. Side effect: at that one level members can delete
+  only their own files; deeper levels are unaffected.
+
+**Creating below**: a permission separate from read and write, set on each volume; the storage
+itself has one too.
+
+| Setting | Meaning |
+|---|---|
+| `child_policy` | Who may create below here: `managers` (the default: only those who manage it), `members` (plus the group's members), `everyone` (plus everyone in the team). In the web UI it is one box for members and one for others. A storage has only `managers` (team admins) and `everyone` |
+| `child_owner` | Which group a volume created here belongs to by default: `project` (a group picked at creation, or created on the spot; the default) or `creator` (the creator's own user group). Only a default |
+| `child_template` | The template applied by default when creating here; may be empty (§10.3) |
+
+To create a volume, two conditions must both hold:
+
+1. **The place allows it**: team admins and the owner or admins of the parent's group always may;
+   for anyone else `child_policy` decides.
+2. **The creator can act for the group it will belong to**: their own user group, a group they
+   own or are an admin of, or a group created on the spot (created in the same request, with the
+   creator as owner, counted against `max_owned_groups`; if the volume cannot be created the
+   group is not left behind either). A team admin may name any group.
+   A plain member cannot create on the group's behalf: they either start a project of their own
+   on the spot or create under their own name.
+
+Other rules:
+
+- **Writable but not open for creating below**: members can only `mkdir` directly; the directory
+  belongs to this volume's group (setgid and the kernel module see to it) and is not a volume of
+  its own.
+- **Read only, may create below**: `group_mode = ro` plus open. On the NAS the directory is
+  `r-x`: files cannot be put in it directly, only in a volume below that one has created.
+  The directory below is created by the agent as root (§10.4), so the parent does not have to be
+  writable by these people.
+- `everyone` can only be used on a volume others can enter (`other_mode ≠ none`). Once others can
+  no longer enter (changed to `none`, or the group made private), it drops to `members`
+  automatically.
+- **Who manages a volume**: the owner and admins of its own group, and team admins. Those who
+  manage the level above have no say over a volume another group created below it.
+  The difference between owner and admin: handing a volume to another group takes the owner of
+  both groups (or a team admin); an admin cannot.
+
+### 10.3 Templates
+
+A template is a JSON document that describes only **the volumes below that are created along
+with** a new volume. It is copied when applied at creation; later edits to the template do not
+affect existing volumes:
+
+```
+{ "key": "dataset", "name": "Dataset", "group_mode": "rw",
+  "subs": [
+    {"name": "raw", "group_mode": "rw"},
+    {"name": "preprocessed", "group_mode": "rw",
+     "children": {"create": "everyone", "owner": "creator"}}
+  ] }
+```
+
+- `subs` may carry `subs` of their own, up to 4 levels. The volumes created along belong to the
+  same group as the new volume; others' access follows the visibility and is never wider than the
+  level above.
+- `children` is the "create below" setting of that level: `create` maps to `child_policy`,
+  `owner` to `child_owner`. When applied for a private group, `everyone` becomes `members`.
+- **Which template is the default**: at creation any template may be chosen, or none. When none
+  is given: if the place is open for creating below (`child_policy ≠ managers`) its
+  `child_template` is applied; if it is not open, none is. So an administrator creating the
+  category `Audio` under `Dataset` gets no extra `preprocessed/`, and a user creating a project
+  under `Audio` does.
+- **Handed down**: a volume created without a template takes over the `child_template` of the
+  level above (it can be changed). Set `dataset` once on `Dataset` and every category below uses
+  it. One created from a template gets what the template says: by default no `child_template`.
+  A deleted template is no longer the default anywhere.
+- **The path is fixed at creation**: the parent's path plus the name; the group is not in it.
+  Renaming the group later, or giving the volume to another group, moves no directory.
+- **A name can be used only once under the same parent**, whichever group asks: the first one
+  gets it and the portal refuses a duplicate. The web UI fills in the group's name by default.
+  An archived volume's directory is still on the NAS, so its name stays taken (archiving and
+  restoring: §10.4, §10.6).
+- A name is one directory name. Capitals, non-ASCII characters and spaces inside are allowed.
+  Not allowed: an empty name, a leading `.`, `/` or control characters, leading or trailing
+  spaces, more than 255 bytes.
+- Templates are maintained by system / org admins; a new one is one more row.
+- Two default templates: `dataset` comes with `raw/` and `preprocessed/`, `model-weight` with
+  `adapters/`. **By default anyone in the team may create below `preprocessed/` and `adapters/`,
+  and what they create belongs to the creator**: for example everybody can read the Llama
+  weights, and each opens a volume of their own under `adapters/` to fine-tune.
+
+### 10.4 Creating and maintaining directories
+
+Somebody has to create the directories on the NAS as root and set their group and mode. There
+are two ways; **the node-side one is in use**, and the NAS-side daemon is kept for sites that
+cannot install a kernel module on their nodes.
+
+**Node side: `portal-agent` with `portal_nfs`**
+
+Nothing is installed on the NAS. Its export keeps root for every compute node (§10.5), and the
+agent on each node works through that node's own NFS mount:
+
+1. **Create directories**: after a user adds a volume in the portal, the agent on
+   every node sees it on its next sync and, as root, runs `mkdir`, `chown root:<gid>`, `chmod`,
+   parents before children. Every level is a volume, so there is no intermediate directory that
+   has to be created separately. Several nodes do the same thing at once: a directory that exists is not created again, but
+   its owner, group and mode are still checked and corrected, so a run that failed half way
+   leaves no wrong directory behind. Archiving is the agent's job too: `chown root:root` plus
+   `chmod 000`; **data is never deleted**. After a restore, the next round sets the owner and
+   mode back.
+2. **Write the node list**: every volume that is not archived, as its full
+   location on the NAS, handed to the kernel module (§10.7).
+3. **The module keeps it that way**: when users create, `chmod`, `chgrp` or move things, the
+   module applies the governing node's group and mode on the spot. No periodic scan is needed.
+
+The agent finds the mount point by looking up the storage's address and path in the node's mount
+table. A node that has not mounted the storage skips creating directories and still writes the
+list. No accounts have to be synced to the NAS: it only sees the numeric uid and gid of each
+request, and which groups a user is in is decided on the node.
+
+The agent is root and works in directories users can write to, so every step is relative to
+an open directory, and a symbolic link is refused and reported. The storage root itself is the
+administrator's to create: without it the agent creates nothing. A node that only uses volumes
+and should not create them turns `provision` off in its agent configuration (§6.1). The module's
+list is compared on every run, because a reloaded module starts with an empty one.
+
+The price: root on any node is root over the data on the NAS, so users with the `sudo` attribute
+(§2.8) can read and write everybody's data. Where that is not acceptable, keep root for one
+administrative node only and create directories from there.
+
+**NAS side: the daemon (`portal-nasd`)**
+
+A single binary running on the NAS (Synology = Linux, TrueNAS Core = FreeBSD), depending
+only on `portal-types`. It polls `GET /sync/v1/storage` (storage token, ETag = team
+serial) and does three things:
+
+1. **Sync accounts and groups** so the NAS can resolve a user's groups server-side (§10.5).
+   - Never edits `/etc/passwd` or `/etc/group`: both are appliances and regenerate those
+     files. TrueNAS goes through the `midclt` API, Synology through `synouser` /
+     `synogroup`, behind an `AccountBackend` trait.
+   - Accounts are created locked, without login or home. The snapshot carries no hashes
+     and no ssh keys.
+   - Only ids inside the team ranges are touched; a name or id clash with an existing NAS
+     account → that entry is skipped and reported.
+   - The NAS group cache is flushed after a sync so membership changes apply at once.
+2. **Provision directories**: `mkdir`, `chown root:<gid>`, `chmod`, parents before children.
+   Archiving is
+   `chown root:root` plus `chmod 000`; **data is never deleted**, purging is a manual
+   admin task.
+3. **Repair permissions**: a periodic scan (default 10 minutes). Wrong group → `chgrp`;
+   group / other bits are raised to at least the volume's settings (bits are only added);
+   directories get setgid. This is what covers `mv`, `cp -p` and `rsync -p`.
+
+Repair is a collaboration aid, not a security boundary: a file's owner can change the
+mode back, and the next scan repairs it again.
+
+Snapshot and report:
+
+```
+GET /sync/v1/storage
+Authorization: Bearer aps_xxxxxxxx
+If-None-Match: "57"
+
+{
+  "serial": 57,
+  "storage": {"name": "nas07"},
+  "users":  [{"username": "alice", "uid": 5001, "gid": 5001}],
+  "groups": [{"name": "alice",    "gid": 5001, "members": []},
+             {"name": "llm-proj", "gid": 6501, "members": ["alice", "bob"]}],
+  "volumes": [
+    {"id": 10, "path": "Dataset",                                         "gid": 6500, "mode": "3775", "state": "active"},
+    {"id": 11, "path": "Dataset/Audio",                                   "gid": 6500, "mode": "3775", "state": "active"},
+    {"id": 12, "path": "Dataset/Audio/imagenet",                          "gid": 6501, "mode": "3775", "state": "active"},
+    {"id": 13, "path": "Dataset/Audio/imagenet/raw",                      "gid": 6501, "mode": "2775", "state": "active"},
+    {"id": 14, "path": "Dataset/Audio/imagenet/preprocessed",             "gid": 6501, "mode": "3775", "state": "active"},
+    {"id": 15, "path": "Dataset/Audio/imagenet/preprocessed/alice-224px", "gid": 5001, "mode": "2775", "state": "active"}
+  ]
+}
+```
+
+After applying, the daemon reports the applied serial and any problems via
+`POST /sync/v1/storage/status`; the portal shows them on the storage page.
+
+### 10.5 NAS and compute-node settings
+
+**Export settings for the node-side way**
+
+- Keep root for the compute nodes' network: `no_root_squash` on Linux and Synology, Maproot User
+  set to `root` on TrueNAS.
+- Do not let the NAS resolve groups server-side (`--manage-gids` of the Linux NFS service,
+  "Support >16 groups" on TrueNAS) unless it has the same accounts. With it on, the NAS drops
+  the supplementary groups a request carries and uses the ones it looked up itself.
+- NFSv4 with numeric ids: tick "NFSv3 ownership model for NFSv4" on TrueNAS; Linux clients do
+  this by default.
+
+The TrueNAS Core and Synology paragraphs below are the settings for the NAS-side daemon.
+
+**TrueNAS Core (NFSv4)**
+
+- Enable "Support >16 groups"; leave "NFSv3 ownership model for NFSv4" off (the UI makes
+  them mutually exclusive).
+- This is name-mapping mode: `Domain` in the nodes' `/etc/idmapd.conf` must equal the
+  NFSv4 domain on TrueNAS.
+- Rollout order: let the daemon finish syncing accounts → confirm the domains match →
+  then switch the two options. In the wrong order every file shows as `nobody`.
+- Optional: add `vfs.nfsd.enable_stringtouid=1` and `vfs.nfs.enable_uidtostring=1` under
+  Tunables to keep numeric mode. The UI does not allow this combination, so re-verify
+  after TrueNAS upgrades.
+
+**Synology (NFSv3)**
+
+- Needs server-side group lookup (`--manage-gids` of the Linux NFS service). Whether DSM
+  exposes it and whether it survives updates is **to be verified on the device**.
+- Fallback if it cannot be enabled: run `portal_nfs` on the nodes (§10.7), or set `teams.max_groups_per_user` (12 suggested) and the
+  portal refuses memberships beyond it. NFS carries only 16 supplementary groups by
+  default, and node-local groups use slots too.
+
+**Compute nodes**
+
+- Mount the NAS as usual (fstab / autofs, outside the portal's scope), at any path: the
+  portal and the kernel module go by the location on the NAS (§10.1, §10.7).
+- Set umask 002 (`pam_umask`). Every user has a private user group, so homes do not
+  become writable by others.
+- Containers default to umask 022 and need it set separately; otherwise the daemon
+  repairs the files afterwards.
+
+**Starting the daemon**: tmux is fine for a trial; for production start it at boot
+(TrueNAS Init Script, Synology scheduled task), or syncing stops when the NAS reboots.
+
+### 10.6 Permissions, API, schema
+
+| Capability | Who |
+|---|---|
+| Register storages (name, address, path), maintain templates | system, org admin |
+| Set `child_policy` and `child_template` for a storage's first level | team admin and above |
+| Issue storage tokens | system, org admin, team admin |
+| Create a project (capped by `max_owned_groups`) | any user of the team |
+| Create a volume | the place allows it (§10.2), and the creator can act for the group it will belong to |
+| Change access and the create-below settings, archive, **restore** | team admin and above, the group's owner and admins |
+| Hand a volume to another group | team admin and above; the owners of both groups |
+| Restore and give to another group, delete an archived volume's record | team admin and above |
+
+```
+GET/POST/PATCH/DELETE /teams/{team}/storages     # resources with kind='storage'; system / org admin
+PATCH  /storages/{s}                             # {name?, nfs_host?, nfs_path?}: org admin; {child_policy?: managers|everyone, child_template?}: team admin
+GET/POST/DELETE /storages/{s}/tokens             # storage tokens (for portal-nasd); plaintext shown once
+GET/POST/PATCH/DELETE /volume-templates          # system / org admin
+POST   /teams/{team}/groups                      # also open to plain users: self-created projects, capped by max_owned_groups
+POST   /storages/{s}/volumes                     # create at the first level of the storage
+POST   /volumes/{v}/children                     # create below v
+                                                 #   same body for both: {name, group? | new_group?: {name, display_name?, visibility?},
+                                                 #   template?, group_mode?, other_mode?}
+                                                 #   neither group nor new_group: belongs to the creator when the place's child_owner is creator, otherwise 422
+                                                 #   template omitted: the place's default; null: none
+                                                 #   returns the new volume and the volumes below created along by the template, the new volume first; 409 when the name is taken
+GET    /groups/{g}/volumes                       # this group's volumes, archived ones included
+GET    /volumes/{v}                              # includes children, the volumes directly below
+PATCH  /volumes/{v}                              # {group?, group_mode?, other_mode?, child_policy?, child_owner?, child_template?}
+DELETE /volumes/{v}                              # archive (data is kept); what is below must be archived first
+POST   /volumes/{v}/restore                      # {group?}: restore. Without group: back to its original group, whose managers may do it
+DELETE /volumes/{v}/record                       # delete an archived volume's record, freeing its name; data on the NAS is untouched; team admin
+GET    /me/volumes                               # my effective access to every volume
+
+GET    /sync/v1/storage                          # portal-nasd pulls its snapshot (no hashes, no ssh keys)
+POST   /sync/v1/storage/status                   # portal-nasd reports the applied serial and problems
+GET    /sync/v1/nodes                            # portal-agent pulls the volume list: address:/path, gid, modes, state (team token)
+```
+
+**Archive and restore**: archiving locks the directory to `root:root 000`; the record stays and
+**keeps its original group**, so that group's owner and admins can restore it themselves, with
+the access it had before archiving. If the level above is archived too, that one has to be
+restored first. The name stays taken until the record is deleted. A team admin may **delete the
+record** to free the name: the portal forgets it, and the directory and data on the NAS are left
+untouched; before reusing the same name, remove or rename the old directory on the NAS, or the
+new volume takes over the old data in it.
+When a group is deleted, its archived volumes lose their group; after that only a team admin can
+restore them, and has to name a new group.
+
+```sql
+-- resources gains kind (§7.2); kind='storage' requires team_id; meta holds the NAS address and path (nfs_host, nfs_path)
+-- and the first level's child_policy and child_template
+ALTER TABLE teams ADD COLUMN max_owned_groups    INTEGER NOT NULL DEFAULT 10;  -- groups a user may own
+ALTER TABLE teams ADD COLUMN max_groups_per_user INTEGER;                      -- groups a user may join; NULL = unlimited (fallback in §10.5)
+ALTER TABLE machine_tokens ADD COLUMN resource_id INTEGER
+      REFERENCES resources(id) ON DELETE CASCADE;       -- non-NULL = storage token
+
+CREATE TABLE volume_templates (
+  key  TEXT PRIMARY KEY,                   -- 'dataset' | 'model-weight' | …
+  name TEXT NOT NULL,
+  spec TEXT NOT NULL                       -- JSON (§10.3)
+) STRICT;
+
+CREATE TABLE volumes (                     -- every level is in this table
+  id          INTEGER PRIMARY KEY,
+  resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE RESTRICT,  -- storage
+  group_id    INTEGER REFERENCES groups(id) ON DELETE SET NULL,   -- kept after archiving; cleared only when the group is deleted
+  parent_id   INTEGER REFERENCES volumes(id) ON DELETE RESTRICT,  -- NULL = first level of the storage
+  template    TEXT NOT NULL DEFAULT '',    -- template key at creation or '', informational
+  name        TEXT NOT NULL,
+  path        TEXT NOT NULL,               -- relative to the storage root: the parent's path plus the name; fixed at creation
+  group_mode  TEXT NOT NULL CHECK (group_mode IN ('ro','rw')),
+  other_mode  TEXT NOT NULL CHECK (other_mode IN ('none','ro','rw')),
+  child_policy TEXT NOT NULL DEFAULT 'managers'
+               CHECK (child_policy IN ('managers','members','everyone')),
+  child_owner TEXT NOT NULL DEFAULT 'project' CHECK (child_owner IN ('project','creator')),
+  child_template TEXT,                     -- template applied by default when creating below here
+  created_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  archived_at INTEGER,
+  UNIQUE (resource_id, path),              -- archived rows count: a name is unique under the same parent, whatever the group
+  CHECK (other_mode <> 'rw' OR group_mode = 'rw'),            -- other ≤ group
+  CHECK (group_id IS NOT NULL OR archived_at IS NOT NULL)     -- an unarchived volume always has a group
+) STRICT;
+```
+
+Invariants (as in §2.4: checked in the app layer, backed by triggers):
+
+1. A volume's group must be in the same team as its storage.
+2. A group with unarchived volumes cannot be deleted (`ON DELETE SET NULL` runs into the last
+   CHECK). User groups count: before deleting a user, hand the volumes under their name to
+   another group or archive them.
+3. A storage with unarchived volumes cannot be deleted; a team with a storage cannot be
+   deleted.
+4. An archived volume keeps its `group_id`, which does not stand in the way of deleting that
+   group: it is set to NULL on deletion.
+5. Any change to volumes bumps the team serial.
+6. `path` is unique on a storage, archived volumes included: a name can be used only once under
+   the same parent, whatever the group (§10.3).
+
+Domain layer (extends §9.2):
+
+```
+enum ResourceKind { Generic, Storage { nfs_host, nfs_path, child_policy, child_template } }   // Gpu { … } later
+Volume { id, storage, group: Option<GroupId>, parent, path, group_mode: Rw, other_mode: OtherMode,
+         child_policy, child_owner, child_template, archived_at }
+TemplateSpec { key, name, group_mode, subs: Vec<SubSpec> }
+SubSpec { name, group_mode, children: Option<ChildSpec { create, owner }>, subs: Vec<SubSpec> }
+
+// core::storage — pure functions shared by the portal UI and the nasd snapshot
+fn effective_access(is_member, group_mode, other_mode) -> Access        // None | ReadOnly | ReadWrite
+fn dir_mode(group_mode, other_mode, has_children: bool) -> u32          // 2750 … 3777
+fn volume_path(parent, name) -> String                                  // the parent's path plus the name; at the first level just the name
+fn nfs_target(host, root, path) -> String                               // "address:/path", where a volume is on the NAS
+fn kmod_nodes(host, root, rules: &[NodeRule]) -> String                 // the node list written to portal_nfs (§10.7)
+
+StorageService   register storages, first-level settings, tokens
+VolumeService    create(Place::Storage | Place::Below, NewVolume) / update / archive / restore / forget
+GroupService     create gains a self-service authorize branch + max_owned_groups check; VolumeService::create goes through it too when it creates a group on the spot
+
+// portal-nasd
+trait AccountBackend { fn apply(&self, users, groups) -> Vec<Problem>; fn flush_group_cache(&self) }
+TrueNasBackend (midclt) / SynologyBackend (synouser, synogroup)
+```
+
+### 10.7 Compute-node kernel module `portal_nfs`
+
+AUTH_SYS, the NFS credential, carries one primary gid and at most 16 supplementary groups per
+request. A user in more groups than that is refused by the NAS on directories of the groups that
+fall off the list. `portal_nfs` is a kernel module for the compute nodes that solves this from
+the client side, and makes everything below a volume carry the group and permissions the volume
+is set to. **Nothing has to be configured on the NAS and no daemon has to cooperate.** The source
+is in `kmod/portal_nfs/`.
+
+**The node list**
+
+The module is configured with a list, one line for every level of volume, giving the directory's
+**location on the NAS**, not a mount path on the node:
+
+```
+# gid  group  other  address:/path on the NAS
+6501 rw none 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio
+6502 rw ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Video
+6501 rw ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Text
+6501 ro ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Text/raw
+6503 rw none 10.0.0.7:/mnt/MainPool/Storage/ModelWeight/llama
+6504 ro none 10.0.0.7:/mnt/MainPool/Storage/Code/trainer
+commit
+```
+
+- **The list is flat**: every level of volume in the tree is a line with its full path, in any order. Each
+  line is called a node below.
+- **Which node governs a file**: the first listed directory found going up from where the file
+  is. `Dataset/Audio/a/b/x` belongs to `Dataset/Audio`; `Dataset/Text/raw/x` belongs to
+  `Dataset/Text/raw`, and `Dataset/Text/notes.txt` to `Dataset/Text`. What has no
+  listed directory above it is not managed, for example `/home` on the same NAS. Partitions and
+  categories (`Dataset`, `Dataset/Audio`) are volumes too, each with a line of its own: files put
+  directly in them belong to the administrative group.
+- **Why the location on the NAS**: once mounted, the kernel knows every object by server address,
+  export path and the path below the mount point. Wherever an export is mounted, whether the
+  whole storage or one directory inside it was mounted, and wherever a container bind-mounts it
+  again, that comes out as the same location. The server is matched by the address actually
+  connected to, so mounting by host name or by IP makes no difference.
+- **Lookup cost does not depend on the length of the list**: in the kernel the list is a tree of
+  path components, with all of its entries in one hash table. A lookup walks down along the
+  object's path, one probe per component, remembers the last node it passed and stops where the
+  path leaves the tree. Measured with lists of 7 and of 100,007 lines, a lookup examines the
+  same number of table entries.
+- **Writing it**: to `/proc/fs/portal_nfs/nodes`; a final line `commit` replaces the whole list
+  at once. If any line is refused, or `commit` is missing, the old list stays in force. The
+  agent writes it from the snapshot (§10.4).
+
+**Behaviour 1: primary gid override**
+
+When a user operates on an object and both conditions below hold, that NFS request goes out with
+the object's group as primary gid:
+
+- the group is the group of some node in the list;
+- the user is a member of it, judged by the node's complete local group list, which has no limit
+  of 16.
+
+The uid never changes, so ownership checks, the other bits and the refusal of non-members are
+still enforced by the NAS. When the conditions do not hold the request goes out untouched, as
+without the module.
+
+This part looks at the group only, not at the path. A directory outside the list whose group is
+the group of some node is reachable for members all the same; but outside the list the module
+changes nothing, and new files get their group and mode by the ordinary NFS rules.
+
+| Operation | Whose group |
+|---|---|
+| Entering or listing a directory, reading or writing an existing file, `stat` | That directory's or file's own group |
+| Remove, link | The containing directory's group |
+| Create below a node | The node's group as primary gid, the containing directory's group guaranteed a place among the supplementary groups |
+| Create outside the list | The primary gid is kept, the containing directory's group guaranteed a place among the supplementary groups |
+| Rename across directories | The new directory's group as primary gid, the old directory's group guaranteed a place among the supplementary groups |
+
+**Behaviour 2: the node's group and permissions are imposed**
+
+When an object is below a node (whether or not the caller is a member), these operations always
+end with what the node says:
+
+| Operation | Result |
+|---|---|
+| Create a file | Group is the node's; group and other read/write bits as the node says; execute only where the owner has it |
+| Create a directory | Group is the node's; group and other bits as the node says; setgid always |
+| `chmod` | Owner bits as given, group and other bits put back to what the node says |
+| `chgrp` | Put back to the node's group |
+| Moved in from another directory | The moved object itself gets corrected once; what a moved directory already contains is left alone |
+
+A node's `group` and `other` settings map to bits as in §10.2: `ro` is `r-x` on directories and
+`r--` on files, `rw` is `rwx` and `rw-`, `none` is nothing.
+
+The result depends on the node only, not on the group and mode the directory above happens to
+have, so a directory with wrong settings does not pass them on to new files. The umask has no
+effect on the result, so the umask 002 that §10.5 asks of nodes and containers is no longer
+needed on nodes with the module. root is exempt: it is as root that the agent creates node
+directories and sets their permissions.
+
+**Settings**
+
+| Item | Meaning |
+|---|---|
+| `/proc/fs/portal_nfs/nodes` | The node list. Reading it shows the one in force |
+| `enabled` | Master switch |
+| `rewrite` | Switch for behaviour 2 |
+| `stats`, `hooks` | Read-only counters for troubleshooting |
+
+The last four live in `/sys/module/portal_nfs/parameters/` and can be changed at any time.
+
+**Implementation**
+
+- The hooks are on the functions of `nfs.ko` that the VFS calls into (permission check, lookup and
+  revalidation, create, remove, rename, `setattr`, open, opendir, readdir, `getattr`); NFSv3 and
+  NFSv4 share them. ftrace redirects each call to a wrapper in the module, which switches the
+  credential, rewrites arguments, calls the original and switches back.
+- An object's location on the NAS comes from the NFS client's own function, the one that produces
+  the source column of `/proc/mounts`. It is only computed for operations that change something
+  (create, `chmod`, `chgrp`, rename); frequent ones such as the permission check cost one lookup
+  in the set of gids.
+- The credential switched to is a copy of the current one with only fsgid changed. Copies are
+  cached so that the permission check also works on its non-sleeping path; on a cache miss there
+  the wrapper asks for a retry and the kernel repeats the walk on the path that may sleep.
+- Recent kernels do file I/O and READDIR with the credential the VFS stored on the `file` at open
+  time, so that one is replaced during open as well.
+- On create the mode argument is rewritten before it is sent. If the client (NFSv3 with ACL
+  support) or the server (NFSv4.2) applies a umask again, or a setgid directory hands down
+  another group, the module follows up with a SETATTR inside the same call.
+- If any function it needs cannot be found the module refuses to load rather than work by halves.
+  When the module fails or is unloaded the result is stock NFS behaviour.
+
+**Relation to the rest**
+
+- Nodes with the module depend neither on the server-side group lookup of §10.5 nor on the
+  `teams.max_groups_per_user` fallback.
+- Node directories are created by the agent as root (§10.4); the module creates nothing and
+  archives nothing. Every level of volume is a line of its own in the list and what is below it
+  uses its own group, so "anyone may create below here, and it belongs to the creator" can be
+  provided.
+- The periodic permission repair (the NAS-side way of §10.4) stops being necessary once every
+  node runs the module.
+- Nodes without the module and non-Linux clients behave as before.
+
+**Limits**
+
+- Below a node a single file cannot be made private with `chmod`.
+- Files hard-linked in, what a moved-in directory already contains, and data that was there
+  before the directory was listed are not corrected.
+- The address in the list must be the NAS address the node is actually connected to; host names
+  are not accepted. If the NAS has several addresses and a node mounts through more than one,
+  list each of them: from NFSv4.1 on, a second mount of the same server reuses the connection of
+  the first.
+- The path is the one given at mount time (the source column of `/proc/mounts`). Where an NFSv4
+  server has a pseudo-root, so that the mounted path differs from the real path on the NAS, the
+  list must use the mounted path.
+- Objects opened by file handle rather than by path do not get behaviour 2.
+- ACLs and xattrs are not handled.
+- It depends on names and signatures of functions inside `nfs.ko`: rebuild and rerun the tests on
+  every kernel upgrade; Secure Boot machines need the module signed (DKMS + MOK).
+- Unloading waits for NFS calls in flight and hangs while the NAS does not answer.
+
+**Verification status**: on kernels 6.8 and 7.0, against Linux `nfsd` over NFSv3, v4.1 and v4.2, the automated suite in `kmod/portal_nfs/test/` (378 checks) passes completely, including on Ubuntu 22.04, 24.04 and 26.04 images. The whole line, from creating a volume in the portal through the agent creating directories and writing the list to a user reading and writing on the node, has its own test in QEMU (`test/e2e-vm.sh`, 67 checks), which passes on kernels 6.8 and 7.0 as well. Synology and TrueNAS hardware, kernels before 6.3 and architectures other than x86_64 have not been tested.
+
+### 10.8 Work on the NAS: importing an old directory and repairing permissions
+
+Moving a directory that already exists on the NAS into a volume, and changing the group and
+permissions of what a volume already holds to the volume's settings, both take somebody acting as
+root on the NAS. The portal only queues the jobs and shows their progress; the acting is done by a
+machine that has the NAS mounted and keeps root, running `portal-agent jobs`, usually the portal's
+own machine.
+
+**`portal-agent jobs`**
+
+- A long-running systemd service (`account-agent-jobs.service`) that asks the portal every 5
+  seconds whether there is a job. To install it, add `--jobs` to the install command (§6.1).
+- **It syncs no accounts**: it leaves the local `passwd` / `shadow` / `group` alone, puts no ssh
+  keys in place and installs no kernel module, so it can run on a machine that is not for users to
+  log in to.
+- **Volume directories are created at once**: as soon as the volume list changes it creates,
+  corrects and archives directories as in §10.4, without waiting for the compute nodes' next sync
+  (`storage.provision = false` turns this off).
+- Any distribution will do; all it needs is the static `portal-agent`.
+
+**Mount points**
+
+- A list kept per team; each entry is a NAS address and a path: the level the NAS actually shares and the machine doing the jobs mounts. Example: for a storage at `/mnt/MainPool/DS/ManagedData` the mount point is `/mnt/MainPool/DS`. Everybody of the team sees the list; **only a system admin adds or removes entries**: it says what the machine doing the jobs mounts, which reaches into the system on the portal's side and is not a team's or an org's to decide.
+- A storage whose path lies below a mount point (on the same NAS) is covered by it; with several, the deepest one counts.
+- The list is **not checked** against the storages: a mount point that covers no storage simply has no effect, and a storage registered later is covered from then on.
+- Migration only works within one mount point (see the conditions below), so it also marks out where users may move things from.
+- **Automount** (v0.14): machines get the mount points with the volume list (`mounts` in `GET /sync/v1/nodes`). `portal-agent jobs` mounts those not there yet at `/mnt/account-portal/{address}/{path}` (`mount -t nfs -o rw,hard,nosuid,nodev,retry=0`), and again on the first round after a boot, so no fstab entry is needed. One that another mount already shows (of the share itself or of a directory above it) is left alone.
+- **Only when it may**: the process has to be root with `CAP_SYS_ADMIN`, and the machine has to have `mount.nfs`; otherwise the whole step is skipped with one line saying why, and mounting is left to the administrator. A share that cannot be mounted (refused by the NAS, unreachable) is reported and tried again every minute; other mount points and jobs go on. **Nothing is unmounted**: a mount point taken off the list stays on the machine. `storage.automount = false` in the config turns it off.
+
+**Importing an old directory** (team admins; the volume's managers too once a mount point covers the storage)
+
+- Give the old directory's absolute path on the NAS and what to move: `contents` (every entry
+  inside it, each moved in under its own name, leaving the old directory behind as an empty shell)
+  or `folder` (the whole directory, which becomes a subdirectory in the volume).
+- Each entry is a single `rename` on the NAS, with no copying, so it is instant whatever the
+  amount of data. Conditions:
+  - the old directory and the storage are on **one file system** (one dataset) on the NAS;
+  - the machine doing the work sees both through **one mount** (Linux cannot rename across mount
+    points, not even between two mounts of the same export): mount a directory that is above both.
+  - If these do not hold the job is refused with the reason given; it does not fall back to
+    copying.
+- The old directory may neither be inside the storage nor contain it: directories there are the
+  portal's to manage.
+- When the volume already has something of the same name, that entry stays where it was and is
+  listed as a problem; nothing is overwritten.
+- What is moved in keeps its original owner, group and permissions and can be used right away;
+  group and permissions are left to "repair permissions".
+- What this decides is whose data becomes whose. A team admin may move in any directory outside the storage.
+- The volume's managers (owner and admins of its group) may do it only when a mount point covers the storage, and then only for a directory **in the same mount point that they own**: the portal hands the requester's uid to the machine doing the job, and the machine goes ahead only if the old directory belongs to that uid.
+
+**Repairing permissions** (the volume's managers: owner and admins of its group, or a team admin)
+
+- Walks every file and directory below the volume and applies the same rules the kernel module
+  (§10.7) applies to new files: the group becomes the volume's group; the group and other
+  permission bits follow the volume's settings; directories get setgid; files get execute bits
+  only where the owner has execute. **The owner is left alone** (this presumes the old data's uids
+  agree with the portal's).
+- A volume below goes by its own settings; its directory itself is managed by §10.4 and is not
+  changed here. Archived ones are skipped entirely.
+- It can be rerun: what is already right is looked at and not changed. The time taken is
+  proportional to the number of files and does not depend on the size of the data.
+- Once the button is pressed the web page shows "Repairing" and the number processed until the
+  run ends; it can be stopped, and what has already been changed stays.
+
+**Security**: as in §10.4, this is root operating in places users can write to. Every step is
+relative to an already open directory and does not follow symbolic links: a link itself only has
+its group changed and what it points to is not touched; before permissions are changed a
+descriptor on the entry is held, so even if the name is replaced afterwards nothing else can be
+changed.
+
+**Life cycle of a job**
+
+```
+queued ──claim──> running ──finish(ok)──> done
+   │                 │─────finish(problems)─> failed       (problems keeps the first 20)
+   └─cancel─> cancelled <──finish after a stop request─┘
+```
+
+- A volume has only one unfinished job at a time.
+- The machine running a job reports progress every 3 seconds; the response says whether to stop.
+- When the machine has not reported for more than 120 seconds, the job can be claimed again (by
+  the same machine after a restart, or by another one). Rerunning is safe for both kinds of job:
+  what has been moved is not moved again, and what has been changed is not changed again.
+- If the volume is archived before the job starts, the job is simply cancelled.
+
+```
+GET/POST /teams/{team}/mounts                    # mount points: {nfs_host, nfs_path}; adding and removing is for system admins
+DELETE /mounts/{m}
+GET    /storages/{s}                             # also carries mount_path: the mount point covering it, or null
+GET    /volumes/{v}/jobs                         # the latest 10, newest first; comes with now and stale_after for the page to judge by
+POST   /volumes/{v}/jobs                         # {kind: "repair"} or {kind: "import", source, mode?: contents|folder}; 409 when there is already an unfinished job
+DELETE /jobs/{j}                                 # queued: cancel; running: request a stop
+
+POST   /sync/v1/jobs/claim                       # a machine claims the next job (team token); 204 when there is none
+POST   /sync/v1/jobs/{j}/progress                # {scanned, changed} → {cancel}
+POST   /sync/v1/jobs/{j}/finish                  # {ok, scanned, changed, problems, message}
+```
+
+```sql
+CREATE TABLE volume_jobs (
+  id          INTEGER PRIMARY KEY,
+  team_id     INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  volume_id   INTEGER NOT NULL REFERENCES volumes(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL CHECK (kind IN ('import','repair')),
+  source      TEXT,                        -- import: the old directory's absolute path on the NAS
+  mode        TEXT CHECK (mode IN ('contents','folder')),
+  status      TEXT NOT NULL DEFAULT 'queued'
+              CHECK (status IN ('queued','running','done','failed','cancelled')),
+  cancel_requested INTEGER NOT NULL DEFAULT 0,
+  scanned     INTEGER NOT NULL DEFAULT 0,  -- entries looked at
+  changed     INTEGER NOT NULL DEFAULT 0,  -- entries moved or changed
+  problems    TEXT NOT NULL DEFAULT '[]',  -- JSON: the first few problems
+  message     TEXT NOT NULL DEFAULT '',
+  created_by  INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+  worker_token_id INTEGER REFERENCES machine_tokens(id) ON DELETE SET NULL,
+  created_at  INTEGER NOT NULL,
+  started_at  INTEGER,
+  heartbeat_at INTEGER,                    -- the machine's last report
+  finished_at INTEGER,
+  owner_uid   INTEGER,                     -- import: the old directory has to belong to this uid; NULL when a team admin asked
+  CHECK ((kind = 'import') = (source IS NOT NULL))
+) STRICT;
+CREATE UNIQUE INDEX volume_jobs_open ON volume_jobs(volume_id) WHERE status IN ('queued','running');
+
+CREATE TABLE mount_points (                -- mount points; no foreign key to a storage
+  id       INTEGER PRIMARY KEY,
+  team_id  INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  nfs_host TEXT NOT NULL,
+  nfs_path TEXT NOT NULL,
+  UNIQUE (team_id, nfs_host, nfs_path)
+) STRICT;
+```
+
+### 10.9 Browsing and scale
+
+There may be thousands of projects, so no page and no API hands out the whole tree at once. Ordinary users start at Volumes in the sidebar and look at one level at a time, as in a file browser.
+
+- **One level, one page**: what is directly in a storage, or directly below a volume, 50 rows a page (200 at most), sorted by name; each row carries the group's names, my effective access, how many volumes are below it, and whether I pinned it.
+- **Search**: with `q` the search goes through every level below `parent` (the whole storage when `parent` is left out) and matches name, path, and the group's id and name, whatever the case. `mine=1` keeps only volumes of groups I am in (member, owner or admin).
+- **The volume page**: a path bar (the storage and every level above) replaces the whole tree; contents, access and settings, import and repair, and archive are a tab each, the last three only for those who manage the volume.
+- **The overview only holds what concerns me**: the volumes of the groups I am in, and the ones I **pinned** (somebody else's public dataset, say). Pins are kept on the server, per account. Its size follows one's own projects, not the size of the site.
+- **Creating**: walk to the level it belongs in and press "Create here"; "Create volume" on a project group's page takes that group along while the place is chosen. There is no drop-down of every place any more.
+- **Indexes**: `volumes(parent_id)`, `volumes(group_id)`. Building the list for the nodes takes time proportional to the number of volumes (it was quadratic before v0.15). Measured with 10,000 projects (30,000 volumes, 10,000 groups): creating one takes 7 ms, the database is 8 MB.
+- **Not done yet**: any change in a team makes every machine fetch the whole list again and go through every directory. With tens of thousands of volumes this has to become work on what changed only.
+
+```
+GET    /storages/{s}/volumes?parent=&q=&mine=1&archived=1&limit=&offset=
+                                                 # {items, total, limit, offset}; an item is a volume plus group, group_label, access, child_count, pinned
+GET    /volumes/{v}                              # the same fields, plus storage and crumbs (id and name of every level above); no list of what is below
+GET    /storages/{s}                             # plus volume_count, archived_count; no list of all volumes
+PUT/DELETE /volumes/{v}/pin                      # keep it on my overview / take it off
+GET    /me/volumes                               # the volumes of the groups I am in, and the ones I pinned
+GET    /teams/{team}/groups?mine=1               # only the groups I am a member, owner or admin of
+```
+
+### 10.10 The file browser
+
+Files in the sidebar starts at a mount point and shows, one directory at a time, the folders and files actually on the NAS: name, kind, owner, group, mode, size, time of last change. It only lists: no contents are read, nothing is downloaded, nothing is changed.
+
+- **Managed and unmanaged**: a path inside a storage is managed; a folder that is a volume says so (with its group, and a link to its volume page), the rest are plain folders and files. Outside the storages everything is unmanaged: it can only be looked at, and a storage's root is marked as managed storage.
+- **What one sees is what one would see on a node**: the portal hands the asker's uid and the gids of their groups to the machine doing the jobs; from the mount point down every level has to be searchable and the directory itself readable, decided on the mode bits the way the kernel does (the owner's bits for the owner, else the group's for a member, else the others'). A team admin is not held to this. Only the mode bits count: ACLs of the NAS beyond them are not taken into account.
+- **Importing**: in the unmanaged part a folder one owns (for a team admin: any folder) has an Import action, provided the mount point covers a storage. The destination is a volume one manages, or one made on the spot (pick an open category, a group and a name, which defaults to the folder's). "Repair permissions right after" queues a repair once the import has succeeded. Rules and execution are those of §10.8.
+- **Live**: the portal has neither the mount nor root, so the question goes to `portal-agent jobs`. That runs a thread of its own which waits for questions on a request held open (25 seconds a round) and answers as soon as one comes, whatever job is running. Measured at about 10 ms a listing (locally). When no machine has waited for 60 seconds the page is told so at once; a question unanswered after 12 seconds times out.
+- **Limits**: at most 1000 entries are described at once (folders first, then by name), the rest is only counted. Symbolic links are shown, never followed.
+
+```
+GET    /mounts/{m}/files?path=                   # path is relative to the mount point. Returns {mount, path, nfs_path, zone: managed|unmanaged, storage, volume, covered,
+                                                 #   entries: [{name, kind: dir|file|link|other, size, mtime, uid, gid, mode, owner, group, volume?, storage?}],
+                                                 #   total, truncated, me: {uid, admin}, code?, message?}
+                                                 #   code: denied | not_found | not_a_directory | not_mounted | failed; no machine answering is a 503 (offline / timeout)
+GET    /storages/{s}/volumes?open=1              # only the places a project's volume can be created in (the categories), for "import into a new volume"
+POST   /volumes/{v}/jobs                         # an import may carry then_repair: true
+POST   /sync/v1/files/claim?wait=25              # a machine waits for a directory to list (team token); 204 when there is none
+POST   /sync/v1/files/{id}                       # the machine's answer: {entries, total} or {code, message}
+```
+
+---
+
+## 11. Future Work (recorded, not planned)
+
+- Event push (long-poll / webhook) instead of polling; a live NSS/PAM backend
+  (SSSD-style).
+- Per-host group filtering, sudoers export, snapshot signing (server signs with
+  a private key, client verifies).
+- libSQL embedded replicas for multi-site reads.
+- A per-team `posix_hash_scheme` fallback switch (generate `$6$` instead) for
+  legacy machines without yescrypt (CentOS 7 / musl).
+- GPU resources: reuse `resources.kind` and the belongs-to-a-group model, with their own quota table rather than the volume tree.
+- Different access for several groups on one directory: needs ACLs, or node-side enforcement with an eBPF LSM (single identity on the NAS).
+- Turning `portal_nfs` (§10.7) into a filesystem-agnostic stacking filesystem, so the same rules can apply to storage other than NFS.

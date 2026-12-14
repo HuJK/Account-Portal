@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Account Portal agent every 2 minutes
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=2min
+RandomizedDelaySec=20s
+
+[Install]
+WantedBy=timers.target

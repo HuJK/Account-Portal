@@ -1,0 +1,1060 @@
+//! Storages, templates and volumes (DESIGN §10).
+
+use serde_json::json;
+
+use crate::authz::{authorize, Action, Actor, TeamScope};
+use crate::entity::*;
+use crate::error::{conflict, invalid, DomainError, Result};
+use crate::ports::{VolumePlace, VolumeQuery, VolumeRow};
+use crate::storage::{
+    check_modes, effective_access, nfs_target, volume_path, Access, OtherMode, Rw, SubSpec, TemplateSpec,
+    MAX_TEMPLATE_DEPTH,
+};
+use crate::vo::{check_label, check_text};
+
+use super::group::{GroupService, NewGroup};
+use super::{AuditScope, Cx};
+
+pub struct StorageService;
+
+impl StorageService {
+    /// Address and path the way the list for the kernel module spells them.
+    pub(crate) fn canonical(host: &str, path: &str) -> Result<(String, String)> {
+        let target = nfs_target(host, path, "x")?;
+        let (addr, rest) = target.rsplit_once(":/").expect("nfs_target always has :/");
+        let host = addr.trim_start_matches('[').trim_end_matches(']').to_string();
+        let path = format!("/{}", rest.strip_suffix("/x").unwrap_or(""));
+        if path == "/" {
+            return invalid("a storage cannot be the root of the NAS");
+        }
+        Ok((host, path))
+    }
+
+    pub fn list(cx: &Cx<'_>, actor: &Actor, team: TeamId) -> Result<Vec<Storage>> {
+        authorize(actor, Action::ViewTeam(cx.scope(team)?))?;
+        cx.store.storage_list(team)
+    }
+
+    pub fn get(cx: &Cx<'_>, actor: &Actor, id: ResourceId) -> Result<Storage> {
+        let storage = cx.store.storage_get(id)?;
+        authorize(actor, Action::ViewTeam(cx.scope(storage.team_id)?))?;
+        Ok(storage)
+    }
+
+    /// A storage is where it is on the NAS: address and path. Where nodes mount it is
+    /// theirs to decide (DESIGN §10.1).
+    pub fn register(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        team: TeamId,
+        name: &str,
+        host: &str,
+        path: &str,
+    ) -> Result<Storage> {
+        let scope = cx.scope(team)?;
+        authorize(actor, Action::RegisterStorage(scope))?;
+        check_label("storage name", name)?;
+        let (host, path) = Self::canonical(host, path)?;
+        if cx.store.storage_list(team)?.iter().any(|s| s.name == name) {
+            return conflict(format!("storage name {name} is taken"));
+        }
+        let id = cx.store.storage_insert(team, scope.org, name, &host, &path)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "storage.register",
+            format!("storage:{name}"),
+            json!({ "nfs_host": host, "nfs_path": path }),
+        )?;
+        cx.store.storage_get(id)
+    }
+
+    pub fn update(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        id: ResourceId,
+        name: Option<&str>,
+        host: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<Storage> {
+        let mut storage = cx.store.storage_get(id)?;
+        let scope = cx.scope(storage.team_id)?;
+        authorize(actor, Action::RegisterStorage(scope))?;
+        let old = storage.name.clone();
+        if let Some(name) = name {
+            check_label("storage name", name)?;
+            let clash = cx.store.storage_list(storage.team_id)?;
+            if clash.iter().any(|s| s.name == name && s.id != id) {
+                return conflict(format!("storage name {name} is taken"));
+            }
+            storage.name = name.to_string();
+        }
+        let (h, p) = Self::canonical(host.unwrap_or(&storage.nfs_host), path.unwrap_or(&storage.nfs_path))?;
+        storage.nfs_host = h;
+        storage.nfs_path = p;
+        cx.store.storage_update(&storage)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "storage.update",
+            format!("storage:{old}"),
+            json!({ "name": storage.name, "nfs_host": storage.nfs_host, "nfs_path": storage.nfs_path }),
+        )?;
+        cx.store.storage_get(id)
+    }
+
+    /// Who may create volumes directly in the storage, and with which template by default
+    /// (DESIGN §10.2). A storage has no group, so it is team admins or everyone.
+    pub fn set_children(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        id: ResourceId,
+        policy: Option<ChildPolicy>,
+        template: Option<Option<String>>,
+    ) -> Result<Storage> {
+        let mut storage = cx.store.storage_get(id)?;
+        let scope = cx.scope(storage.team_id)?;
+        authorize(actor, Action::ManageGroups(scope))?;
+        if let Some(policy) = policy {
+            if policy == ChildPolicy::Members {
+                return invalid("a storage has no members: child_policy is managers or everyone");
+            }
+            storage.child_policy = policy;
+        }
+        if let Some(template) = template {
+            if let Some(key) = &template {
+                cx.store.template_get(key)?;
+            }
+            storage.child_template = template;
+        }
+        cx.store.storage_update(&storage)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "storage.children",
+            format!("storage:{}", storage.name),
+            json!({ "child_policy": storage.child_policy.as_str(), "child_template": storage.child_template }),
+        )?;
+        cx.store.storage_get(id)
+    }
+
+    /// Refused while a volume on it is still live (DESIGN §10.6 invariant 3). Records of
+    /// archived volumes go with it; nothing on the NAS is touched.
+    pub fn delete(cx: &mut Cx<'_>, actor: &Actor, id: ResourceId) -> Result<()> {
+        let storage = cx.store.storage_get(id)?;
+        let scope = cx.scope(storage.team_id)?;
+        authorize(actor, Action::RegisterStorage(scope))?;
+        let mut volumes = cx.store.volumes_of_storage(id)?;
+        if volumes.iter().any(|v| !v.is_archived()) {
+            return conflict("the storage still has volumes that are not archived");
+        }
+        // Children before parents.
+        volumes.sort_by(|a, b| b.path.cmp(&a.path));
+        for v in &volumes {
+            cx.store.volume_delete(v.id)?;
+        }
+        cx.store.storage_delete(id)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "storage.delete",
+            format!("storage:{}", storage.name),
+            json!({ "archived_volumes": volumes.len() }),
+        )
+    }
+}
+
+/// The NFS shares machines mount (DESIGN §10.8). Nothing is checked against the storages:
+/// a share that covers none simply has no effect yet. Everybody of the team sees the list;
+/// only a system admin changes it, since it says what gets mounted on the portal's side.
+pub struct MountService;
+
+impl MountService {
+    fn parts(path: &str) -> Vec<&str> {
+        path.split('/').filter(|p| !p.is_empty()).collect()
+    }
+
+    pub fn list(cx: &Cx<'_>, actor: &Actor, team: TeamId) -> Result<Vec<MountPoint>> {
+        authorize(actor, Action::ViewTeam(cx.scope(team)?))?;
+        cx.store.mount_list(team)
+    }
+
+    pub fn add(cx: &mut Cx<'_>, actor: &Actor, team: TeamId, host: &str, path: &str) -> Result<MountPoint> {
+        let scope = cx.scope(team)?;
+        authorize(actor, Action::ManageMountPoints)?;
+        let (host, path) = StorageService::canonical(host, path)?;
+        if cx
+            .store
+            .mount_list(team)?
+            .iter()
+            .any(|m| m.nfs_host == host && m.nfs_path == path)
+        {
+            return conflict(format!("{host}:{path} is already a mount point"));
+        }
+        let id = cx.store.mount_insert(team, &host, &path)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "mount.add",
+            format!("mount:{host}:{path}"),
+            json!({}),
+        )?;
+        cx.store.mount_get(id)
+    }
+
+    pub fn remove(cx: &mut Cx<'_>, actor: &Actor, id: MountId) -> Result<()> {
+        let mount = cx.store.mount_get(id)?;
+        let scope = cx.scope(mount.team_id)?;
+        authorize(actor, Action::ManageMountPoints)?;
+        cx.store.mount_delete(id)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "mount.remove",
+            format!("mount:{}:{}", mount.nfs_host, mount.nfs_path),
+            json!({}),
+        )
+    }
+
+    /// The share the storage is in: on the same NAS, a directory above the storage. The
+    /// deepest one when several are.
+    pub fn covering(cx: &Cx<'_>, storage: &Storage) -> Result<Option<MountPoint>> {
+        let root = Self::parts(&storage.nfs_path);
+        Ok(cx
+            .store
+            .mount_list(storage.team_id)?
+            .into_iter()
+            .filter(|m| {
+                let share = Self::parts(&m.nfs_path);
+                m.nfs_host == storage.nfs_host && share.len() < root.len() && root.starts_with(&share)
+            })
+            .max_by_key(|m| m.nfs_path.len()))
+    }
+}
+
+pub struct TemplateService;
+
+impl TemplateService {
+    pub fn list(cx: &Cx<'_>, actor: &Actor) -> Result<Vec<TemplateSpec>> {
+        actor.account_id.ok_or(DomainError::Unauthenticated)?;
+        cx.store.template_list()
+    }
+
+    fn check(spec: &TemplateSpec) -> Result<()> {
+        let key_ok = !spec.key.is_empty()
+            && spec.key.len() <= 32
+            && spec
+                .key
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !key_ok {
+            return invalid("template key must be 1 to 32 characters of a-z, 0-9 and -");
+        }
+        if spec.name.is_empty() {
+            return invalid("template name must not be empty");
+        }
+        check_text("template name", &spec.name, 64)?;
+        Self::check_subs(&spec.subs, 1)
+    }
+
+    fn check_subs(subs: &[SubSpec], depth: usize) -> Result<()> {
+        if !subs.is_empty() && depth > MAX_TEMPLATE_DEPTH {
+            return invalid(format!("a template nests at most {MAX_TEMPLATE_DEPTH} levels"));
+        }
+        let mut seen = Vec::new();
+        for sub in subs {
+            volume_path("x", &sub.name)?;
+            if seen.contains(&&sub.name) {
+                return invalid(format!("{} appears twice", sub.name));
+            }
+            seen.push(&sub.name);
+            Self::check_subs(&sub.subs, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Creates or replaces a template. Existing volumes are copies and do not change.
+    pub fn put(cx: &mut Cx<'_>, actor: &Actor, spec: &TemplateSpec) -> Result<()> {
+        authorize(actor, Action::ManageVolumeTemplates)?;
+        Self::check(spec)?;
+        cx.store.template_put(spec)?;
+        cx.audit(
+            actor,
+            AuditScope::Global,
+            "template.put",
+            format!("template:{}", spec.key),
+            serde_json::to_value(spec).unwrap_or_default(),
+        )
+    }
+
+    pub fn delete(cx: &mut Cx<'_>, actor: &Actor, key: &str) -> Result<()> {
+        authorize(actor, Action::ManageVolumeTemplates)?;
+        cx.store.template_get(key)?;
+        cx.store.template_delete(key)?;
+        cx.audit(
+            actor,
+            AuditScope::Global,
+            "template.delete",
+            format!("template:{key}"),
+            json!({}),
+        )
+    }
+}
+
+/// Where a new volume goes: directly in a storage, or below another volume.
+#[derive(Debug, Clone, Copy)]
+pub enum Place {
+    Storage(ResourceId),
+    Below(VolumeId),
+}
+
+/// Whose the new volume is. Every volume belongs to one group (DESIGN §10.2).
+#[derive(Default)]
+pub enum GroupChoice {
+    /// What the place prescribes: the creator's own user group where it says so.
+    #[default]
+    Default,
+    Existing(GroupId),
+    /// A project made on the spot; the creator owns it.
+    New(NewGroup),
+}
+
+#[derive(Default)]
+pub enum TemplateChoice {
+    /// The place's default template where others are invited to create, otherwise none.
+    #[default]
+    Default,
+    None,
+    Key(String),
+}
+
+#[derive(Default)]
+pub struct NewVolume {
+    pub name: String,
+    pub group: GroupChoice,
+    pub template: TemplateChoice,
+    /// Default: the template's, or read-write.
+    pub group_mode: Option<Rw>,
+    /// Default: what the group's visibility gives.
+    pub other_mode: Option<OtherMode>,
+}
+
+#[derive(Default)]
+pub struct VolumePatch {
+    /// Handing the volume to another group: owners only, of both groups.
+    pub group: Option<GroupId>,
+    pub group_mode: Option<Rw>,
+    pub other_mode: Option<OtherMode>,
+    /// Who may create volumes below it in the portal, apart from read / write: writable
+    /// without it means plain mkdir, a directory of this volume's group.
+    pub child_policy: Option<ChildPolicy>,
+    pub child_owner: Option<ChildOwner>,
+    /// `Some(None)`: no default template.
+    pub child_template: Option<Option<String>>,
+}
+
+/// A volume as a list shows it to one person (DESIGN §10.9).
+pub struct Listed {
+    pub volume: Volume,
+    /// `None`: archived, and its group is gone.
+    pub group: Option<Group>,
+    /// What this person may do in it on the NAS.
+    pub access: Access,
+    /// Live volumes directly below it.
+    pub children: u64,
+    pub pinned: bool,
+}
+
+/// One row of the overview: a volume of a group the person is in, or one they pinned.
+pub struct MyVolume {
+    pub storage: Storage,
+    pub listed: Listed,
+}
+
+/// What a list of a storage's volumes is asked for.
+#[derive(Default)]
+pub struct Browse {
+    /// The level to look at; `None`: the storage's top level.
+    pub parent: Option<VolumeId>,
+    /// Name, path or group contains this. With it the search goes through everything
+    /// below `parent`, or the whole storage.
+    pub text: Option<String>,
+    /// Only volumes of groups the asker is in.
+    pub mine: bool,
+    /// Only places where others than the managers may create a project's volume: the
+    /// categories. Searches every level.
+    pub open: bool,
+    pub archived: bool,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+pub struct Page {
+    pub items: Vec<Listed>,
+    /// How many match, of which `items` is one page.
+    pub total: u64,
+}
+
+/// Rows a list hands out at most at once.
+pub const MAX_PAGE: usize = 200;
+
+/// Whose member the asker is on the machines: that, not a role in the portal, is what
+/// the NAS goes by.
+struct Membership {
+    groups: std::collections::BTreeSet<GroupId>,
+    users: Vec<UserId>,
+    gids: Vec<u32>,
+}
+
+impl Membership {
+    fn of(cx: &Cx<'_>, actor: &Actor) -> Result<Self> {
+        let mut gids = Vec::new();
+        for (_, user) in &actor.posix_users {
+            gids.push(cx.store.user_get(*user)?.gid.0);
+        }
+        Ok(Self {
+            groups: actor.member_of.clone(),
+            users: actor.posix_users.iter().map(|(_, u)| *u).collect(),
+            gids,
+        })
+    }
+
+    fn has(&self, g: &Group) -> bool {
+        self.groups.contains(&g.id)
+            || self.gids.contains(&g.gid.0)
+            || matches!(g.kind, GroupKind::User { user_id } if self.users.contains(&user_id))
+    }
+
+    fn access(&self, volume: &Volume, group: Option<&Group>) -> Access {
+        match group {
+            Some(g) if !volume.is_archived() => effective_access(self.has(g), volume.group_mode, volume.other_mode),
+            _ => Access::None,
+        }
+    }
+}
+
+/// The place a volume is created in, storage root or volume alike.
+struct Spot {
+    storage: Storage,
+    scope: TeamScope,
+    parent: Option<VolumeId>,
+    /// `None`: the storage itself, which has no group.
+    group: Option<GroupId>,
+    path: String,
+    other_mode: OtherMode,
+    policy: ChildPolicy,
+    owner: ChildOwner,
+    template: Option<String>,
+}
+
+pub struct VolumeService;
+
+impl VolumeService {
+    fn target(storage: &Storage, path: &str) -> String {
+        format!("storage:{}/{path}", storage.name)
+    }
+
+    fn load(cx: &Cx<'_>, id: VolumeId) -> Result<(Volume, Storage, TeamScope)> {
+        let volume = cx.store.volume_get(id)?;
+        let storage = cx.store.storage_get(volume.storage)?;
+        let scope = cx.scope(storage.team_id)?;
+        Ok((volume, storage, scope))
+    }
+
+    fn live_group(volume: &Volume) -> Result<GroupId> {
+        match volume.group {
+            Some(g) if !volume.is_archived() => Ok(g),
+            _ => conflict("the volume is archived"),
+        }
+    }
+
+    fn spot(cx: &Cx<'_>, place: Place) -> Result<Spot> {
+        match place {
+            Place::Storage(id) => {
+                let storage = cx.store.storage_get(id)?;
+                Ok(Spot {
+                    scope: cx.scope(storage.team_id)?,
+                    parent: None,
+                    group: None,
+                    path: String::new(),
+                    // Everybody of the team may enter the storage root.
+                    other_mode: OtherMode::Ro,
+                    policy: storage.child_policy,
+                    owner: ChildOwner::Project,
+                    template: storage.child_template.clone(),
+                    storage,
+                })
+            }
+            Place::Below(id) => {
+                let (volume, storage, scope) = Self::load(cx, id)?;
+                Ok(Spot {
+                    storage,
+                    scope,
+                    parent: Some(volume.id),
+                    group: Some(Self::live_group(&volume)?),
+                    path: volume.path,
+                    other_mode: volume.other_mode,
+                    policy: volume.child_policy,
+                    owner: volume.child_owner,
+                    template: volume.child_template,
+                })
+            }
+        }
+    }
+
+    /// A volume must be reachable: below a parent that others cannot enter, only the
+    /// parent's own group gets in, and so does a member's own user group, since that member
+    /// passes through the parent as a member (DESIGN §10.2).
+    fn check_reachable(
+        cx: &Cx<'_>,
+        parent_other: OtherMode,
+        parent_group: GroupId,
+        child_group: GroupId,
+    ) -> Result<()> {
+        if parent_other != OtherMode::None || parent_group == child_group {
+            return Ok(());
+        }
+        if let GroupKind::User { user_id } = cx.store.group_get(child_group)?.kind {
+            if cx.store.group_members(parent_group)?.contains(&user_id) {
+                return Ok(());
+            }
+        }
+        invalid("below a volume with other_mode none, a volume must use the same group or the user group of one of its members")
+    }
+
+    /// The most `other_mode` a volume of this group may have. User groups have no ceiling.
+    fn ceiling(g: &Group) -> OtherMode {
+        match g.kind {
+            GroupKind::User { .. } => OtherMode::Rw,
+            GroupKind::Normal { .. } => g.visibility.max_other(),
+        }
+    }
+
+    /// `other` within the visibility of the volume's group.
+    fn check_ceiling(cx: &Cx<'_>, other: OtherMode, group: GroupId) -> Result<()> {
+        let g = cx.store.group_get(group)?;
+        let max = Self::ceiling(&g);
+        if other > max {
+            return invalid(format!(
+                "group {} is {}: other_mode may be at most {}",
+                g.name.as_str(),
+                g.visibility.as_str(),
+                max.as_str()
+            ));
+        }
+        Ok(())
+    }
+
+    /// What others get in a new volume of `g` when nobody says: what the project's
+    /// visibility gives; for somebody's own user group, what the place above gives.
+    fn default_other(g: &Group, group_mode: Rw, above: OtherMode) -> OtherMode {
+        match g.kind {
+            GroupKind::Normal { .. } => g.visibility.other_mode(group_mode),
+            GroupKind::User { .. } if group_mode == Rw::Ro => above.min(OtherMode::Ro),
+            GroupKind::User { .. } => above,
+        }
+    }
+
+    /// After a group's visibility became stricter: every live volume of the group drops to
+    /// `max` (DESIGN §10.2). Returns how many changed.
+    pub(crate) fn lower_to(cx: &mut Cx<'_>, group: GroupId, max: OtherMode) -> Result<usize> {
+        let mut changed = 0;
+        for v in cx.store.volumes_of_group(group)? {
+            if v.is_archived() {
+                continue;
+            }
+            if v.other_mode > max {
+                // What other groups keep below it must stay reachable.
+                for child in cx.store.volume_children(v.id)?.iter().filter(|c| !c.is_archived()) {
+                    if let Some(cg) = child.group {
+                        Self::check_reachable(cx, max, group, cg)
+                            .map_err(|_| DomainError::Conflict(format!("{} would become unreachable", child.path)))?;
+                    }
+                }
+                cx.store.volume_update(v.id, group, v.group_mode, max)?;
+                changed += 1;
+            }
+            // Nobody outside the group can enter any more, so "everyone" means its members.
+            if max == OtherMode::None && v.child_policy == ChildPolicy::Everyone {
+                cx.store
+                    .volume_set_children(v.id, ChildPolicy::Members, v.child_owner, v.child_template.as_deref())?;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Every volume of the group, archived ones included.
+    pub fn list_for_group(cx: &Cx<'_>, actor: &Actor, group: GroupId) -> Result<Vec<Volume>> {
+        let g = cx.store.group_get(group)?;
+        authorize(actor, Action::ViewTeam(cx.scope(g.team_id)?))?;
+        cx.store.volumes_of_group(group)
+    }
+
+    pub fn get(cx: &Cx<'_>, actor: &Actor, id: VolumeId) -> Result<(Volume, Storage)> {
+        let (volume, storage, scope) = Self::load(cx, id)?;
+        authorize(actor, Action::ViewTeam(scope))?;
+        Ok((volume, storage))
+    }
+
+    /// Creates a volume in a storage or below another volume, with what its template
+    /// brings; the new volume first. Two things are needed (DESIGN §10.2): the place lets
+    /// the actor create there, and the actor speaks for the group the volume will belong
+    /// to: their own user group, a group they own or are an admin of, or a project made
+    /// right here.
+    pub fn create(cx: &mut Cx<'_>, actor: &Actor, place: Place, new: NewVolume) -> Result<Vec<Volume>> {
+        let spot = Self::spot(cx, place)?;
+        let scope = spot.scope;
+        authorize(
+            actor,
+            Action::CreateChildVolume {
+                scope,
+                group: spot.group,
+                policy: spot.policy,
+            },
+        )?;
+        let me = actor.user_in(scope.team);
+        let group = match new.group {
+            GroupChoice::New(g) => GroupService::create(cx, actor, scope.team, g)?.id,
+            GroupChoice::Existing(g) => {
+                if cx.store.group_get(g)?.team_id != scope.team {
+                    return Err(DomainError::NotFound(format!("group {}", g.0)));
+                }
+                authorize(actor, Action::ManageVolumes { scope, group: g })?;
+                g
+            }
+            GroupChoice::Default => {
+                let Some(me) = me.filter(|_| spot.owner == ChildOwner::Creator) else {
+                    return invalid("name the group the volume is for");
+                };
+                let user = cx.store.user_get(me)?;
+                cx.store
+                    .group_find_by_name(scope.team, user.username.as_str())?
+                    .ok_or_else(|| DomainError::Internal(format!("user {} has no user group", me.0)))?
+                    .id
+            }
+        };
+        let g = cx.store.group_get(group)?;
+        let template = match new.template {
+            TemplateChoice::None => None,
+            TemplateChoice::Key(key) => Some(cx.store.template_get(&key)?),
+            // A template that was deleted since is no default any more.
+            TemplateChoice::Default => match &spot.template {
+                Some(key) if spot.policy != ChildPolicy::Managers => cx.store.template_get(key).ok(),
+                _ => None,
+            },
+        };
+        let group_mode = new
+            .group_mode
+            .or(template.as_ref().map(|t| t.group_mode))
+            .unwrap_or(Rw::Rw);
+        let other_mode = new
+            .other_mode
+            .unwrap_or_else(|| Self::default_other(&g, group_mode, spot.other_mode));
+        check_modes(group_mode, other_mode)?;
+        Self::check_ceiling(cx, other_mode, group)?;
+        if let Some(above) = spot.group {
+            Self::check_reachable(cx, spot.other_mode, above, group)?;
+        }
+        let path = volume_path(&spot.path, &new.name)?;
+        if cx.store.volume_find_by_path(spot.storage.id, &path)?.is_some() {
+            return conflict(format!("{path} is already taken on storage {}", spot.storage.name));
+        }
+        let key = template.as_ref().map(|t| t.key.clone()).unwrap_or_default();
+        let top = VolumeRow {
+            storage: spot.storage.id,
+            group,
+            parent: spot.parent,
+            template: key.clone(),
+            name: new.name,
+            path: path.clone(),
+            group_mode,
+            other_mode,
+            child_policy: ChildPolicy::Managers,
+            child_owner: ChildOwner::Project,
+            // Made plain, it passes the place's default on: set once on `Dataset`, it holds
+            // for the categories below. Made from a template, it is what the template says.
+            child_template: if template.is_some() { None } else { spot.template },
+            created_by: me,
+        };
+        let id = cx.store.volume_insert(&top)?;
+        let mut ids = vec![id];
+        if let Some(t) = &template {
+            Self::insert_subs(cx, &g, &top, id, &t.subs, &mut ids)?;
+        }
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "volume.create",
+            Self::target(&spot.storage, &path),
+            json!({ "group": g.name.as_str(), "template": key, "group_mode": group_mode.as_str(),
+                    "other_mode": other_mode.as_str(), "with": ids.len() - 1 }),
+        )?;
+        ids.into_iter().map(|id| cx.store.volume_get(id)).collect()
+    }
+
+    /// The volumes a template puts below `above`: same group, never more open than it.
+    fn insert_subs(
+        cx: &mut Cx<'_>,
+        g: &Group,
+        above: &VolumeRow,
+        above_id: VolumeId,
+        subs: &[SubSpec],
+        ids: &mut Vec<VolumeId>,
+    ) -> Result<()> {
+        for sub in subs {
+            let other_mode = Self::default_other(g, sub.group_mode, above.other_mode).min(above.other_mode);
+            let (create, owner) = match sub.children {
+                Some(c) => (c.create, c.owner),
+                None => (ChildPolicy::Managers, ChildOwner::Project),
+            };
+            let row = VolumeRow {
+                parent: Some(above_id),
+                name: sub.name.clone(),
+                path: volume_path(&above.path, &sub.name)?,
+                group_mode: sub.group_mode,
+                other_mode,
+                // Nobody outside the group gets in, so "everyone" means its members.
+                child_policy: match create {
+                    ChildPolicy::Everyone if other_mode == OtherMode::None => ChildPolicy::Members,
+                    p => p,
+                },
+                child_owner: owner,
+                child_template: None,
+                ..above.clone()
+            };
+            let id = cx.store.volume_insert(&row)?;
+            ids.push(id);
+            Self::insert_subs(cx, g, &row, id, &sub.subs, ids)?;
+        }
+        Ok(())
+    }
+
+    /// Modes and what goes for volumes below it: its managers. Handing it to another group:
+    /// the owners of both groups.
+    pub fn update(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId, patch: VolumePatch) -> Result<Volume> {
+        let (volume, storage, scope) = Self::load(cx, id)?;
+        let old_group = Self::live_group(&volume)?;
+        authorize(
+            actor,
+            Action::ManageVolumes {
+                scope,
+                group: old_group,
+            },
+        )?;
+        let group = patch.group.unwrap_or(old_group);
+        if group != old_group {
+            if cx.store.group_get(group)?.team_id != scope.team {
+                return Err(DomainError::NotFound(format!("group {}", group.0)));
+            }
+            authorize(
+                actor,
+                Action::TransferVolume {
+                    scope,
+                    group: old_group,
+                },
+            )?;
+            authorize(actor, Action::TransferVolume { scope, group })?;
+        }
+        let group_mode = patch.group_mode.unwrap_or(volume.group_mode);
+        let other_mode = patch.other_mode.unwrap_or(volume.other_mode);
+        check_modes(group_mode, other_mode)?;
+        Self::check_ceiling(cx, other_mode, group)?;
+        if let Some(parent) = volume.parent {
+            let parent = cx.store.volume_get(parent)?;
+            if let Some(pg) = parent.group {
+                Self::check_reachable(cx, parent.other_mode, pg, group)?;
+            }
+        }
+        for child in cx.store.volume_children(id)?.iter().filter(|c| !c.is_archived()) {
+            if let Some(cg) = child.group {
+                Self::check_reachable(cx, other_mode, group, cg)
+                    .map_err(|_| DomainError::Conflict(format!("{} would become unreachable", child.path)))?;
+            }
+        }
+        if patch.child_policy == Some(ChildPolicy::Everyone) && other_mode == OtherMode::None {
+            return invalid(
+                "others cannot enter this volume (other_mode none): only its members may create volumes below it",
+            );
+        }
+        // Others who can no longer enter lose it; the rest is kept.
+        let mut policy = patch.child_policy.unwrap_or(volume.child_policy);
+        if policy == ChildPolicy::Everyone && other_mode == OtherMode::None {
+            policy = ChildPolicy::Members;
+        }
+        let owner = patch.child_owner.unwrap_or(volume.child_owner);
+        let template = match patch.child_template {
+            Some(t) => {
+                if let Some(key) = &t {
+                    cx.store.template_get(key)?;
+                }
+                t
+            }
+            None => volume.child_template.clone(),
+        };
+        cx.store.volume_update(id, group, group_mode, other_mode)?;
+        if (policy, owner, &template) != (volume.child_policy, volume.child_owner, &volume.child_template) {
+            cx.store.volume_set_children(id, policy, owner, template.as_deref())?;
+        }
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "volume.update",
+            Self::target(&storage, &volume.path),
+            json!({ "group": cx.store.group_get(group)?.name.as_str(),
+                    "group_mode": group_mode.as_str(), "other_mode": other_mode.as_str(),
+                    "child_policy": policy.as_str(), "child_owner": owner.as_str(), "child_template": template }),
+        )?;
+        cx.store.volume_get(id)
+    }
+
+    /// The directory is locked (`root:root`, mode 000) by whoever provisions it; data is
+    /// never deleted (DESIGN §10.4). What is below has to be archived first. The record
+    /// keeps its group, so the same people can restore it.
+    pub fn archive(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId) -> Result<()> {
+        let (volume, storage, scope) = Self::load(cx, id)?;
+        let group = Self::live_group(&volume)?;
+        authorize(actor, Action::ManageVolumes { scope, group })?;
+        let live: Vec<String> = cx
+            .store
+            .volume_children(id)?
+            .into_iter()
+            .filter(|c| !c.is_archived())
+            .map(|c| c.path)
+            .collect();
+        if !live.is_empty() {
+            return conflict(format!("archive what is below it first: {live:?}"));
+        }
+        cx.store.volume_archive(id, cx.now)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "volume.archive",
+            Self::target(&storage, &volume.path),
+            json!({}),
+        )
+    }
+
+    /// Undoes an archive: live again with its modes as they were; the agent sets the
+    /// directory back on its next round (DESIGN §10.4). The managers of its group do this.
+    /// Giving it to another group, or to any group once its own was deleted, takes a team
+    /// admin.
+    pub fn restore(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId, group: Option<GroupId>) -> Result<Volume> {
+        let (volume, storage, scope) = Self::load(cx, id)?;
+        if !volume.is_archived() {
+            return conflict("the volume is not archived");
+        }
+        let Some(group) = group.or(volume.group) else {
+            authorize(actor, Action::ManageGroups(scope))?;
+            return invalid("its group was deleted: name the group it belongs to now");
+        };
+        if Some(group) == volume.group {
+            authorize(actor, Action::ManageVolumes { scope, group })?;
+        } else {
+            authorize(actor, Action::ManageGroups(scope))?;
+            if cx.store.group_get(group)?.team_id != scope.team {
+                return Err(DomainError::NotFound(format!("group {}", group.0)));
+            }
+        }
+        Self::check_ceiling(cx, volume.other_mode, group)?;
+        if let Some(p) = volume.parent {
+            let parent = cx.store.volume_get(p)?;
+            let Some(pg) = parent.group.filter(|_| !parent.is_archived()) else {
+                return conflict(format!("restore {} first", parent.path));
+            };
+            Self::check_reachable(cx, parent.other_mode, pg, group)?;
+        }
+        cx.store.volume_restore(id, group)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "volume.restore",
+            Self::target(&storage, &volume.path),
+            json!({ "group": cx.store.group_get(group)?.name.as_str() }),
+        )?;
+        cx.store.volume_get(id)
+    }
+
+    /// Forgets an archived volume: the record goes and the name is free again. The directory
+    /// stays on the NAS as it is (`root:root`, 000); nobody deletes data (§10.4). A new
+    /// volume at the same path would take that directory over, contents included, so the
+    /// admin removes or renames it on the NAS first. Team admins only.
+    pub fn forget(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId) -> Result<()> {
+        let (volume, storage, scope) = Self::load(cx, id)?;
+        authorize(actor, Action::ManageGroups(scope))?;
+        if !volume.is_archived() {
+            return conflict("archive the volume first");
+        }
+        let below: Vec<String> = cx.store.volume_children(id)?.into_iter().map(|c| c.path).collect();
+        if !below.is_empty() {
+            return conflict(format!("delete the records of what is below it first: {below:?}"));
+        }
+        cx.store.volume_delete(id)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "volume.forget",
+            Self::target(&storage, &volume.path),
+            json!({ "archived_at": volume.archived_at }),
+        )
+    }
+
+    /// One level of a storage, or a search through it, a page at a time (DESIGN §10.9).
+    pub fn page(cx: &Cx<'_>, actor: &Actor, storage: ResourceId, ask: Browse) -> Result<Page> {
+        let storage = cx.store.storage_get(storage)?;
+        authorize(actor, Action::ViewTeam(cx.scope(storage.team_id)?))?;
+        let text = ask.text.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        let place = match (ask.parent, text) {
+            (None, None) if ask.open => VolumePlace::Anywhere,
+            (None, None) => VolumePlace::Top,
+            (None, Some(_)) => VolumePlace::Anywhere,
+            (Some(p), found) => {
+                let parent = cx.store.volume_get(p)?;
+                if parent.storage != storage.id {
+                    return Err(DomainError::NotFound(format!("volume {}", p.0)));
+                }
+                match found {
+                    None => VolumePlace::Children(p),
+                    Some(_) => VolumePlace::Under(parent.path),
+                }
+            }
+        };
+        let mut groups: Vec<GroupId> = actor
+            .member_of
+            .iter()
+            .chain(&actor.owner_of)
+            .chain(&actor.admin_of)
+            .copied()
+            .collect();
+        groups.sort();
+        groups.dedup();
+        let (rows, total) = cx.store.volume_page(&VolumeQuery {
+            storage: storage.id,
+            place,
+            text: text.map(str::to_string),
+            groups: ask.mine.then_some(groups),
+            open: ask.open,
+            archived: ask.archived,
+            limit: ask.limit.clamp(1, MAX_PAGE),
+            offset: ask.offset,
+        })?;
+        let mine = Membership::of(cx, actor)?;
+        let pins = match actor.account_id {
+            Some(a) => cx.store.pins_of(a)?,
+            None => Vec::new(),
+        };
+        let items = rows
+            .into_iter()
+            .map(|r| Listed {
+                access: mine.access(&r.volume, r.group.as_ref()),
+                pinned: pins.contains(&r.volume.id),
+                children: r.children,
+                group: r.group,
+                volume: r.volume,
+            })
+            .collect();
+        Ok(Page { items, total })
+    }
+
+    /// One volume as its own page shows it, with the levels above it, the storage's top
+    /// level first.
+    pub fn one(cx: &Cx<'_>, actor: &Actor, id: VolumeId) -> Result<(Listed, Storage, Vec<Volume>)> {
+        let (volume, storage, scope) = Self::load(cx, id)?;
+        authorize(actor, Action::ViewTeam(scope))?;
+        let mut above = Vec::new();
+        let mut next = volume.parent;
+        while let Some(p) = next {
+            let parent = cx.store.volume_get(p)?;
+            next = parent.parent;
+            above.push(parent);
+        }
+        above.reverse();
+        let group = match volume.group {
+            Some(g) => Some(cx.store.group_get(g)?),
+            None => None,
+        };
+        let children = cx
+            .store
+            .volume_children(id)?
+            .iter()
+            .filter(|c| !c.is_archived())
+            .count() as u64;
+        let pinned = match actor.account_id {
+            Some(a) => cx.store.pins_of(a)?.contains(&id),
+            None => false,
+        };
+        let listed = Listed {
+            access: Membership::of(cx, actor)?.access(&volume, group.as_ref()),
+            pinned,
+            children,
+            group,
+            volume,
+        };
+        Ok((listed, storage, above))
+    }
+
+    /// Keeps a volume on the asker's overview, or takes it off again.
+    pub fn pin(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId, on: bool) -> Result<()> {
+        let (_, _, scope) = Self::load(cx, id)?;
+        authorize(actor, Action::ViewTeam(scope))?;
+        let account = actor.account_id.ok_or(DomainError::Unauthenticated)?;
+        if on {
+            cx.store.pin_set(account, id, cx.now)
+        } else {
+            cx.store.pin_unset(account, id)
+        }
+    }
+
+    /// The overview: the live volumes of the groups the actor is in, and the ones they
+    /// pinned, with what they may do in each. Its size follows the person's own projects,
+    /// not the number of volumes there are.
+    pub fn mine(cx: &Cx<'_>, actor: &Actor) -> Result<Vec<MyVolume>> {
+        let membership = Membership::of(cx, actor)?;
+        let pins = match actor.account_id {
+            Some(a) => cx.store.pins_of(a)?,
+            None => Vec::new(),
+        };
+        let mut groups: Vec<GroupId> = actor
+            .member_of
+            .iter()
+            .chain(&actor.owner_of)
+            .chain(&actor.admin_of)
+            .copied()
+            .collect();
+        groups.sort();
+        groups.dedup();
+        let mut volumes = Vec::new();
+        for g in groups {
+            volumes.extend(cx.store.volumes_of_group(g)?.into_iter().filter(|v| !v.is_archived()));
+        }
+        for id in &pins {
+            if !volumes.iter().any(|v| v.id == *id) {
+                // A pin on a volume of a team the actor has left is not shown.
+                if let Ok(v) = cx.store.volume_get(*id) {
+                    let team = cx.store.storage_get(v.storage)?.team_id;
+                    if authorize(actor, Action::ViewTeam(cx.scope(team)?)).is_ok() {
+                        volumes.push(v);
+                    }
+                }
+            }
+        }
+        volumes.sort_by(|a, b| (a.storage, &a.path).cmp(&(b.storage, &b.path)));
+        let mut out = Vec::with_capacity(volumes.len());
+        for volume in volumes {
+            let group = match volume.group {
+                Some(g) => Some(cx.store.group_get(g)?),
+                None => None,
+            };
+            out.push(MyVolume {
+                storage: cx.store.storage_get(volume.storage)?,
+                listed: Listed {
+                    access: membership.access(&volume, group.as_ref()),
+                    pinned: pins.contains(&volume.id),
+                    children: 0,
+                    group,
+                    volume,
+                },
+            });
+        }
+        Ok(out)
+    }
+}

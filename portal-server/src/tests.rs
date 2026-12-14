@@ -1,0 +1,4005 @@
+//! The API from the outside: every test drives the router the way a client would, against
+//! the real services, the real SQLite schema with its triggers, and libxcrypt.
+
+use axum::body::Body;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, ETAG, IF_NONE_MATCH, RETRY_AFTER, SET_COOKIE};
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use portal_core::service::AuthService;
+use portal_types::nodes::NodesSnapshot;
+use portal_types::snapshot::Snapshot;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use crate::db::Db;
+use crate::http::{router, App, AppRef, Settings};
+
+const ROOT_PW: &str = "root-password-1";
+
+struct T {
+    app: AppRef,
+    router: Router,
+    /// Session of the system admin.
+    root: String,
+}
+
+struct Reply {
+    status: StatusCode,
+    body: Value,
+    /// The body as text, for what is not JSON.
+    text: String,
+    headers: HeaderMap,
+}
+
+impl Reply {
+    fn id(&self) -> i64 {
+        self.body["id"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("no id in {}", self.body))
+    }
+    #[track_caller]
+    fn ok(self) -> Self {
+        assert!(self.status.is_success(), "{} {}", self.status, self.body);
+        self
+    }
+    #[track_caller]
+    fn is(self, status: u16) -> Self {
+        assert_eq!(self.status.as_u16(), status, "{}", self.body);
+        self
+    }
+}
+
+impl T {
+    async fn new() -> Self {
+        Self::with(Db::memory()).await
+    }
+
+    async fn with(db: Db) -> Self {
+        let app = App::new(
+            db,
+            Settings {
+                secure_cookies: true,
+                trust_proxy: false,
+            },
+        );
+        app.db
+            .write(|s| AuthService::bootstrap_admin(&mut app.cx(s), "root", ROOT_PW))
+            .unwrap();
+        let mut t = Self {
+            router: router(app.clone()),
+            app,
+            root: String::new(),
+        };
+        t.root = t.login("root", ROOT_PW).await;
+        t
+    }
+
+    async fn send(&self, req: Request<Body>) -> Reply {
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let (parts, body) = res.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        Reply {
+            status: parts.status,
+            body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            headers: parts.headers,
+        }
+    }
+
+    async fn call(&self, method: &str, path: &str, token: &str, body: Value) -> Reply {
+        let mut req = Request::builder().method(method).uri(path);
+        if !token.is_empty() {
+            req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let body = if body.is_null() {
+            Body::empty()
+        } else {
+            req = req.header(CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        };
+        self.send(req.body(body).unwrap()).await
+    }
+
+    async fn get(&self, path: &str, token: &str) -> Reply {
+        self.call("GET", path, token, Value::Null).await
+    }
+    async fn post(&self, path: &str, token: &str, mut body: Value) -> Reply {
+        // A user added by hand needs a student / employee id (DESIGN §2.6). Tests that are not
+        // about it get the number the user would get as uid, which is what a lab does.
+        let team = path
+            .strip_prefix("/api/v1/teams/")
+            .and_then(|r| r.strip_suffix("/users"))
+            .and_then(|t| t.parse::<i64>().ok());
+        if let (Some(team), Some(obj)) = (team, body.as_object_mut()) {
+            if !obj.contains_key("student_id") {
+                let sid = match obj.get("uid").and_then(Value::as_u64) {
+                    Some(uid) => uid,
+                    None => self.free_uid(team, token).await,
+                };
+                obj.insert("student_id".into(), json!(sid.to_string()));
+            }
+        }
+        self.call("POST", path, token, body).await
+    }
+
+    /// The uid the next user of `team` would get: what the server allocates.
+    async fn free_uid(&self, team: i64, token: &str) -> u64 {
+        let token = if token.is_empty() {
+            self.root.clone()
+        } else {
+            token.to_string()
+        };
+        let t = self.get(&format!("/api/v1/teams/{team}"), &self.root).await.body;
+        let users = self.get(&format!("/api/v1/teams/{team}/users"), &token).await.body;
+        let groups = self.get(&format!("/api/v1/teams/{team}/groups"), &self.root).await.body;
+        let mut used: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        for u in users.as_array().into_iter().flatten() {
+            used.extend(u["uid"].as_u64());
+            used.extend(u["student_id"].as_str().and_then(|s| s.parse::<u64>().ok()));
+        }
+        for g in groups.as_array().into_iter().flatten() {
+            used.extend(g["gid"].as_u64());
+        }
+        for r in t["uid_ranges"].as_array().into_iter().flatten() {
+            let (lo, hi) = (r[0].as_u64().unwrap_or(0), r[1].as_u64().unwrap_or(0));
+            if let Some(n) = (lo..=hi).find(|n| !used.contains(n)) {
+                return n;
+            }
+        }
+        0
+    }
+    async fn put(&self, path: &str, token: &str, body: Value) -> Reply {
+        self.call("PUT", path, token, body).await
+    }
+    async fn patch(&self, path: &str, token: &str, body: Value) -> Reply {
+        self.call("PATCH", path, token, body).await
+    }
+    async fn delete(&self, path: &str, token: &str) -> Reply {
+        self.call("DELETE", path, token, Value::Null).await
+    }
+
+    async fn login(&self, login: &str, password: &str) -> String {
+        let r = self
+            .post(
+                "/api/v1/auth/login",
+                "",
+                json!({ "login": login, "password": password }),
+            )
+            .await
+            .ok();
+        r.body["token"].as_str().unwrap().to_string()
+    }
+
+    /// An org `ntu` with a team `nlplab` (uids 5000–5999, gids 6500–6599). Returns (org, team).
+    async fn team(&self) -> (i64, i64) {
+        let org = self
+            .post("/api/v1/orgs", &self.root, json!({ "name": "ntu" }))
+            .await
+            .ok()
+            .id();
+        let team = self
+            .post(
+                &format!("/api/v1/orgs/{org}/teams"),
+                &self.root,
+                json!({ "name": "nlplab", "uid_ranges": [[5000, 5999]], "gid_ranges": [[6500, 6599]] }),
+            )
+            .await
+            .ok()
+            .id();
+        (org, team)
+    }
+
+    /// A user with an account of the same name and password `<name>-password`; returns
+    /// (user id, session).
+    async fn member(&self, team: i64, name: &str) -> (i64, String) {
+        let password = format!("{name}-password");
+        let id = self
+            .post(
+                &format!("/api/v1/teams/{team}/users"),
+                &self.root,
+                json!({ "username": name, "password": password, "new_account": { "login": name } }),
+            )
+            .await
+            .ok()
+            .id();
+        (id, self.login(name, &password).await)
+    }
+
+    /// A storage laid out as in DESIGN §10.1, all of it the group `lab-admin`'s: `Dataset`
+    /// (whose default template is `dataset`) with the category `Audio`, and `Code`; anyone
+    /// in the team creates below `Audio` and `Code`.
+    async fn tree(&self, team: i64) -> Tree {
+        let storage = self
+            .post(
+                &format!("/api/v1/teams/{team}/storages"),
+                &self.root,
+                json!({ "name": "nas07", "nfs_host": "10.0.0.7", "nfs_path": "/mnt/pool" }),
+            )
+            .await
+            .is(201)
+            .id();
+        let lab = self
+            .post(
+                &format!("/api/v1/teams/{team}/groups"),
+                &self.root,
+                json!({ "name": "lab-admin" }),
+            )
+            .await
+            .ok()
+            .id();
+        let root = format!("/api/v1/storages/{storage}/volumes");
+        let dataset = self
+            .volume(&root, &self.root, json!({ "name": "Dataset", "group": lab }))
+            .await;
+        self.patch(
+            &format!("/api/v1/volumes/{dataset}"),
+            &self.root,
+            json!({ "child_template": "dataset" }),
+        )
+        .await
+        .ok();
+        let below = format!("/api/v1/volumes/{dataset}/children");
+        let audio = self
+            .volume(&below, &self.root, json!({ "name": "Audio", "group": lab }))
+            .await;
+        let code = self
+            .volume(&root, &self.root, json!({ "name": "Code", "group": lab }))
+            .await;
+        for id in [audio, code] {
+            self.patch(
+                &format!("/api/v1/volumes/{id}"),
+                &self.root,
+                json!({ "child_policy": "everyone" }),
+            )
+            .await
+            .ok();
+        }
+        Tree {
+            storage,
+            lab,
+            dataset,
+            audio: format!("/api/v1/volumes/{audio}/children"),
+            code: format!("/api/v1/volumes/{code}/children"),
+        }
+    }
+
+    /// Creates a volume at `at` and returns its id.
+    async fn volume(&self, at: &str, token: &str, body: Value) -> i64 {
+        self.post(at, token, body).await.is(201).body[0]["id"].as_i64().unwrap()
+    }
+
+    /// An account that is nobody's user, with the password `<login>-password`.
+    async fn account(&self, login: &str) -> String {
+        let password = format!("{login}-password");
+        self.post(
+            "/api/v1/accounts",
+            &self.root,
+            json!({ "login": login, "password": password }),
+        )
+        .await
+        .ok();
+        self.login(login, &password).await
+    }
+
+    async fn machine_token(&self, team: i64, name: &str) -> String {
+        let r = self
+            .post(
+                &format!("/api/v1/teams/{team}/tokens"),
+                &self.root,
+                json!({ "name": name }),
+            )
+            .await
+            .ok();
+        r.body["token"].as_str().unwrap().to_string()
+    }
+
+    async fn snapshot(&self, token: &str) -> Snapshot {
+        serde_json::from_value(self.get("/sync/v1/snapshot", token).await.ok().body).unwrap()
+    }
+}
+
+struct Tree {
+    storage: i64,
+    /// The group `lab-admin`.
+    lab: i64,
+    /// Volume id of `Dataset`.
+    dataset: i64,
+    /// Where to POST to create below `Dataset/Audio` and below `Code`.
+    audio: String,
+    code: String,
+}
+
+fn names(v: &Value, key: &str) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x[key].as_str().unwrap().to_string())
+        .collect()
+}
+
+// ---- AUTH-01 ------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn login_sessions_and_logout() {
+    let t = T::new().await;
+    // wrong password and unknown login are the same answer
+    for (login, pw) in [("root", "wrong-password"), ("nobody", ROOT_PW), ("", ""), ("a b", "x")] {
+        t.post("/api/v1/auth/login", "", json!({ "login": login, "password": pw }))
+            .await
+            .is(401);
+    }
+    assert_eq!(t.get("/api/v1/me", "").await.status, 401);
+    assert_eq!(t.get("/api/v1/me", "not-a-session").await.status, 401);
+
+    // the cookie works as well as the bearer token, and is locked down
+    let r = t
+        .post(
+            "/api/v1/auth/login",
+            "",
+            json!({ "login": "ROOT", "password": ROOT_PW }),
+        )
+        .await
+        .ok();
+    let cookie = r.headers[SET_COOKIE].to_str().unwrap().to_string();
+    for attr in ["HttpOnly", "SameSite=Strict", "Secure", "Path=/"] {
+        assert!(cookie.contains(attr), "{cookie}");
+    }
+    let session = cookie.split(';').next().unwrap().to_string();
+    let req = Request::get("/api/v1/me")
+        .header(COOKIE, &session)
+        .body(Body::empty())
+        .unwrap();
+    let me = t.send(req).await.ok();
+    assert_eq!(me.body["account"]["login"], "root");
+    assert_eq!(me.body["account"]["is_system_admin"], true);
+
+    // logout ends that session and only that one
+    let token = r.body["token"].as_str().unwrap().to_string();
+    t.post("/api/v1/auth/logout", &token, Value::Null).await.is(204);
+    assert_eq!(t.get("/api/v1/me", &token).await.status, 401);
+    assert_eq!(t.get("/api/v1/me", &t.root).await.status, 200);
+
+    // the database holds neither the password nor a session token, only hashes
+    let stored: String = t.app.db.raw(|c| {
+        c.query_row(
+            "SELECT (SELECT group_concat(password_hash) FROM accounts) || ' ' ||
+                    (SELECT group_concat(hex(token_hash)) FROM sessions)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    assert!(stored.starts_with("$y$"), "{stored}");
+    assert!(!stored.contains(ROOT_PW));
+    assert!(!stored.to_lowercase().contains(&t.root.to_lowercase()));
+}
+
+/// DESIGN §8: older schemes log in and are upgraded on the spot; md5 never logs in.
+#[tokio::test]
+async fn imported_hashes_log_in_and_are_upgraded() {
+    let t = T::new().await;
+    // `openssl passwd -6 / -1 -salt saltsalt password`, as an import would bring them.
+    let sha512 = "$6$saltsalt$qFmFH.bQmmtXzyBY0s9v7Oicd2z4XSIecDzlB5KiA2/jctKu9YterLp8wwnSq.qc.eoxqOmSuNp2xS0ktL3nh/";
+    let md5 = "$1$saltsalt$qjXMvbEw8oaL.CzflDtaK/";
+    t.app.db.raw(|c| {
+        c.execute(
+            "INSERT INTO accounts (login, password_hash) VALUES ('old', ?1), ('older', ?2)",
+            [sha512, md5],
+        )
+        .unwrap()
+    });
+    let stored = |login: &str| -> String {
+        t.app.db.raw(|c| {
+            c.query_row("SELECT password_hash FROM accounts WHERE login = ?1", [login], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        })
+    };
+    t.post(
+        "/api/v1/auth/login",
+        "",
+        json!({ "login": "old", "password": "wrong-password" }),
+    )
+    .await
+    .is(401);
+    assert_eq!(stored("old"), sha512, "a failed login changes nothing");
+    t.login("old", "password").await;
+    assert!(
+        stored("old").starts_with("$y$"),
+        "upgraded to yescrypt while the plaintext was at hand"
+    );
+    t.login("old", "password").await;
+    t.post(
+        "/api/v1/auth/login",
+        "",
+        json!({ "login": "older", "password": "password" }),
+    )
+    .await
+    .is(401);
+    assert_eq!(stored("older"), md5);
+}
+
+#[tokio::test]
+async fn login_attempts_are_limited() {
+    let t = T::new().await;
+    t.post(
+        "/api/v1/accounts",
+        &t.root,
+        json!({ "login": "carol", "password": "carol-password" }),
+    )
+    .await
+    .ok();
+    for _ in 0..5 {
+        t.post(
+            "/api/v1/auth/login",
+            "",
+            json!({ "login": "carol", "password": "nope-nope" }),
+        )
+        .await
+        .is(401);
+    }
+    // now even the right password waits
+    let r = t
+        .post(
+            "/api/v1/auth/login",
+            "",
+            json!({ "login": "carol", "password": "carol-password" }),
+        )
+        .await
+        .is(429);
+    assert!(r.headers[RETRY_AFTER].to_str().unwrap().parse::<u64>().unwrap() >= 1);
+    // spelling the login differently does not get around it
+    t.post(
+        "/api/v1/auth/login",
+        "",
+        json!({ "login": " Carol ", "password": "carol-password" }),
+    )
+    .await
+    .is(429);
+}
+
+#[tokio::test]
+async fn malformed_requests() {
+    let t = T::new().await;
+    // not JSON, unknown field, wrong type: all 422 with an error text
+    let req = Request::post("/api/v1/orgs")
+        .header(AUTHORIZATION, format!("Bearer {}", t.root))
+        .body(Body::from("name=x"))
+        .unwrap();
+    let r = t.send(req).await.is(422);
+    assert!(r.body["error"].as_str().unwrap().contains("application/json"));
+    t.post("/api/v1/orgs", &t.root, json!({ "name": "x", "admin": true }))
+        .await
+        .is(422);
+    t.post("/api/v1/orgs", &t.root, json!({ "name": 7 })).await.is(422);
+    // endpoints that are not built yet say so
+    t.get("/api/v1/resources", &t.root).await.is(501);
+    assert_eq!(t.get("/healthz", "").await.status, 200);
+}
+
+// ---- SVC-01 -------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn orgs_teams_and_ranges() {
+    let t = T::new().await;
+    let (org, team) = t.team().await;
+    let org_admin = t.account("oa").await;
+    let team_admin = t.account("ta").await;
+    let outsider = t.account("out").await;
+
+    // nobody but the system admin touches orgs or admin lists of orgs
+    t.post("/api/v1/orgs", &org_admin, json!({ "name": "other" }))
+        .await
+        .is(403);
+    t.put(
+        &format!("/api/v1/orgs/{org}/admins"),
+        &t.root,
+        json!({ "accounts": ["oa"] }),
+    )
+    .await
+    .ok();
+    t.put(
+        &format!("/api/v1/orgs/{org}/admins"),
+        &org_admin,
+        json!({ "accounts": ["oa", "ta"] }),
+    )
+    .await
+    .is(403);
+    t.put(
+        &format!("/api/v1/orgs/{org}/admins"),
+        &t.root,
+        json!({ "accounts": ["ghost"] }),
+    )
+    .await
+    .is(404);
+    // the org admin appoints team admins; a team admin cannot
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &team_admin,
+        json!({ "accounts": ["ta"] }),
+    )
+    .await
+    .is(403);
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &org_admin,
+        json!({ "accounts": ["ta"] }),
+    )
+    .await
+    .ok();
+
+    // what each of them sees
+    assert_eq!(
+        names(&t.get("/api/v1/orgs", &org_admin).await.ok().body, "name"),
+        ["ntu"]
+    );
+    assert_eq!(
+        names(&t.get("/api/v1/orgs", &team_admin).await.ok().body, "name"),
+        ["ntu"]
+    );
+    assert!(names(&t.get("/api/v1/orgs", &outsider).await.ok().body, "name").is_empty());
+    t.get(&format!("/api/v1/teams/{team}"), &outsider).await.is(403);
+    let seen = t.get(&format!("/api/v1/teams/{team}"), &team_admin).await.ok();
+    assert_eq!(seen.body["uid_ranges"], json!([[5000, 5999]]));
+
+    // ranges belong to the org admin (DESIGN §3)
+    let path = format!("/api/v1/teams/{team}");
+    t.patch(
+        &path,
+        &team_admin,
+        json!({ "uid_ranges": [[5000, 5999], [7000, 7099]] }),
+    )
+    .await
+    .is(403);
+    t.patch(&path, &team_admin, json!({ "default_shell": "/bin/zsh" }))
+        .await
+        .is(403);
+    let r = t
+        .patch(
+            &path,
+            &org_admin,
+            json!({ "uid_ranges": [[5000, 5999], [7000, 7099]], "default_shell": "/bin/zsh" }),
+        )
+        .await
+        .ok();
+    assert_eq!(r.body["uid_ranges"], json!([[5000, 5999], [7000, 7099]]));
+    assert_eq!(r.body["default_shell"], "/bin/zsh");
+    // below 1000, empty, overlapping (uid against gid too): refused
+    for bad in [
+        json!({ "uid_ranges": [[500, 999]] }),
+        json!({ "uid_ranges": [[6000, 5999]] }),
+        json!({ "uid_ranges": [[5000, 5999], [5999, 6100]] }),
+        json!({ "gid_ranges": [[5500, 5600]] }),
+        json!({ "uid_ranges": [] }),
+        json!({ "default_shell": "bin/sh" }),
+        json!({ "home_pattern": "/home/{username}:x" }),
+    ] {
+        t.patch(&path, &org_admin, bad.clone()).await.is(422);
+    }
+
+    // a range cannot be shrunk away from under a live id (§2.3)
+    t.post(
+        &format!("/api/v1/teams/{team}/users"),
+        &team_admin,
+        json!({ "username": "zed", "uid": 7001 }),
+    )
+    .await
+    .ok();
+    let r = t
+        .patch(&path, &org_admin, json!({ "uid_ranges": [[5000, 5999]] }))
+        .await
+        .is(409);
+    assert!(r.body["error"].as_str().unwrap().contains("zed"));
+
+    // an org with teams stays; a team goes only with its name spelled out
+    t.delete(&format!("/api/v1/orgs/{org}"), &t.root).await.is(409);
+    t.delete(&path, &org_admin).await.is(422);
+    t.delete(&format!("{path}?confirm=nlplab"), &team_admin).await.is(403);
+    t.delete(&format!("{path}?confirm=nlplab"), &org_admin).await.is(204);
+    t.get(&path, &t.root).await.is(404);
+    t.delete(&format!("/api/v1/orgs/{org}"), &t.root).await.is(204);
+}
+
+#[tokio::test]
+async fn accounts_are_the_system_admins_business() {
+    let t = T::new().await;
+    let other = t.account("other").await;
+    t.get("/api/v1/accounts", &other).await.is(403);
+    t.post(
+        "/api/v1/accounts",
+        &other,
+        json!({ "login": "x", "password": "x-password" }),
+    )
+    .await
+    .is(403);
+    t.post(
+        "/api/v1/accounts",
+        &t.root,
+        json!({ "login": "other", "password": "y-password" }),
+    )
+    .await
+    .is(409);
+    t.post(
+        "/api/v1/accounts",
+        &t.root,
+        json!({ "login": "short", "password": "short" }),
+    )
+    .await
+    .is(422);
+    let list = t.get("/api/v1/accounts", &t.root).await.ok();
+    assert_eq!(names(&list.body, "login"), ["other", "root"]);
+    assert!(!list.body.to_string().contains("$y$"), "no hash leaves the API");
+    let root_id = list.body[1]["id"].as_i64().unwrap();
+    let other_id = list.body[0]["id"].as_i64().unwrap();
+
+    // the last system admin cannot be demoted or deleted, and nobody deletes themselves
+    t.patch(
+        &format!("/api/v1/accounts/{root_id}"),
+        &t.root,
+        json!({ "is_system_admin": false }),
+    )
+    .await
+    .is(409);
+    t.delete(&format!("/api/v1/accounts/{root_id}"), &t.root).await.is(422);
+
+    // a reset ends the account's sessions
+    t.put(
+        &format!("/api/v1/accounts/{other_id}/password"),
+        &t.root,
+        json!({ "password": "new-password-2" }),
+    )
+    .await
+    .is(204);
+    assert_eq!(t.get("/api/v1/me", &other).await.status, 401);
+    t.login("other", "new-password-2").await;
+    t.delete(&format!("/api/v1/accounts/{other_id}"), &t.root).await.is(204);
+    t.post(
+        "/api/v1/auth/login",
+        "",
+        json!({ "login": "other", "password": "new-password-2" }),
+    )
+    .await
+    .is(401);
+}
+
+// ---- SVC-03, SVC-04 -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn users_follow_the_invariants() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let users = format!("/api/v1/teams/{team}/users");
+
+    // uids: lowest free in range when not given
+    let a = t
+        .post(
+            &users,
+            &t.root,
+            json!({ "username": "alice", "full_name": "Alice: Wang" }),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        (a.body["uid"].as_i64(), a.body["gid"].as_i64()),
+        (Some(5000), Some(5000))
+    );
+    assert_eq!(a.body["has_password"], false);
+    let b = t
+        .post(&users, &t.root, json!({ "username": "bob", "uid": 5002 }))
+        .await
+        .ok();
+    let c = t.post(&users, &t.root, json!({ "username": "carol" })).await.ok();
+    assert_eq!(c.body["uid"], 5001, "the gap is filled first");
+    t.post(&users, &t.root, json!({ "username": "dave", "uid": 5002 }))
+        .await
+        .is(409);
+    t.post(&users, &t.root, json!({ "username": "dave", "uid": 6500 }))
+        .await
+        .is(422);
+    t.post(&users, &t.root, json!({ "username": "dave", "uid": 999 }))
+        .await
+        .is(422);
+    t.post(&users, &t.root, json!({ "username": "alice" })).await.is(409);
+    for bad in ["Alice", "a:b", "docker", "sudo", "wheel", "", "9lives", "a b"] {
+        t.post(&users, &t.root, json!({ "username": bad })).await.is(422);
+    }
+    t.post(
+        &users,
+        &t.root,
+        json!({ "username": "dave", "shell": "/bin/sh\nroot::0:0" }),
+    )
+    .await
+    .is(422);
+    t.post(&users, &t.root, json!({ "username": "dave", "home": "relative/home" }))
+        .await
+        .is(422);
+    t.post(&users, &t.root, json!({ "username": "dave", "nonsense": 1 }))
+        .await
+        .is(422);
+
+    // invariant 4: every user has a user group with gid = uid, and it follows the user
+    let groups = t.get(&format!("/api/v1/teams/{team}/groups"), &t.root).await.ok();
+    assert_eq!(names(&groups.body, "name"), ["alice", "bob", "carol"]);
+    assert!(groups.body.as_array().unwrap().iter().all(|g| g["kind"] == "user"));
+    let alice = format!("{users}/{}", a.id());
+    let r = t
+        .patch(&alice, &t.root, json!({ "username": "alicia", "uid": 5010 }))
+        .await
+        .ok();
+    assert_eq!(
+        (r.body["uid"].as_i64(), r.body["gid"].as_i64()),
+        (Some(5010), Some(5010))
+    );
+    let groups = t.get(&format!("/api/v1/teams/{team}/groups"), &t.root).await.ok();
+    let g = &groups.body.as_array().unwrap()[0];
+    assert_eq!((g["name"].as_str(), g["gid"].as_i64()), (Some("alicia"), Some(5010)));
+    // a name or uid somebody else holds is refused, including a group's name
+    t.patch(&alice, &t.root, json!({ "username": "bob" })).await.is(409);
+    t.patch(&alice, &t.root, json!({ "uid": 5002 })).await.is(409);
+    t.post(
+        &format!("/api/v1/teams/{team}/groups"),
+        &t.root,
+        json!({ "name": "gpu" }),
+    )
+    .await
+    .ok();
+    t.patch(&alice, &t.root, json!({ "username": "gpu" })).await.is(409);
+    t.post(&users, &t.root, json!({ "username": "gpu" })).await.is(409);
+
+    // invariant 3: the primary gid is the own uid or a normal group, never another user's group
+    t.patch(&alice, &t.root, json!({ "gid": 5002 })).await.is(422);
+    t.patch(&alice, &t.root, json!({ "gid": 6500 })).await.ok();
+    let r = t.patch(&alice, &t.root, json!({ "uid": 5011 })).await.ok();
+    assert_eq!(
+        r.body["gid"], 6500,
+        "a primary gid that is a group stays when the uid moves"
+    );
+    t.patch(
+        &alice,
+        &t.root,
+        json!({ "home": "/data/alicia", "shell": "/bin/zsh", "locked": true }),
+    )
+    .await
+    .ok();
+    let r = t.patch(&alice, &t.root, json!({ "home": null })).await.ok();
+    assert_eq!(
+        (r.body["home"].clone(), r.body["shell"].as_str()),
+        (Value::Null, Some("/bin/zsh"))
+    );
+
+    // a path into another team's user is a 404
+    t.get(&format!("/api/v1/teams/9999/users/{}", b.id()), &t.root)
+        .await
+        .is(404);
+    // deleting takes the user group along
+    t.delete(&format!("{users}/{}", b.id()), &t.root).await.is(204);
+    let groups = t.get(&format!("/api/v1/teams/{team}/groups"), &t.root).await.ok();
+    assert_eq!(names(&groups.body, "name"), ["alicia", "carol", "gpu"]);
+}
+
+#[tokio::test]
+async fn passwords_accounts_and_host_groups() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let users = format!("/api/v1/teams/{team}/users");
+    let machine = t.machine_token(team, "node01").await;
+    let (alice, alice_s) = t.member(team, "alice").await;
+    let (bob, bob_s) = t.member(team, "bob").await;
+    let team_admin = t.account("ta").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["ta"] }),
+    )
+    .await
+    .ok();
+
+    // the account made with the user has the user's password; hashes are the same string
+    let me = t.get("/api/v1/me", &alice_s).await.ok();
+    assert_eq!(me.body["users"][0]["username"], "alice");
+    assert_eq!(me.body["users"][0]["has_password"], true);
+    let hash_of = |snap: &Snapshot, name: &str| {
+        snap.users
+            .iter()
+            .find(|u| u.username == name)
+            .unwrap()
+            .crypt_hash
+            .clone()
+    };
+    let before = hash_of(&t.snapshot(&machine).await, "alice");
+    assert!(before.starts_with("$y$"));
+
+    // what members see of each other is what /etc/passwd shows; admins see everything
+    let seen = t.get(&users, &alice_s).await.ok();
+    let (own, other) = (&seen.body[0], &seen.body[1]);
+    assert!(own.get("email").is_some() && own.get("admin_extra").is_none());
+    assert!(other.get("email").is_none() && other.get("locked").is_none());
+    let seen = t.get(&format!("{users}/{bob}"), &team_admin).await.ok();
+    assert!(seen.body.get("admin_extra").is_some());
+
+    // members manage nobody
+    t.post(&users, &alice_s, json!({ "username": "eve" })).await.is(403);
+    t.patch(&format!("{users}/{bob}"), &alice_s, json!({ "locked": true }))
+        .await
+        .is(403);
+    t.put(
+        &format!("{users}/{bob}/password"),
+        &alice_s,
+        json!({ "password": "hijacked-pw" }),
+    )
+    .await
+    .is(403);
+    t.delete(&format!("{users}/{bob}"), &alice_s).await.is(403);
+
+    // docker / sudo: team admin and above only (§2.8), and it reaches the snapshot
+    let hg = format!("{users}/{alice}/host-groups");
+    t.put(&hg, &alice_s, json!({ "host_groups": ["sudo"] })).await.is(403);
+    t.put(&hg, &team_admin, json!({ "host_groups": ["root"] }))
+        .await
+        .is(422);
+    let r = t
+        .put(&hg, &team_admin, json!({ "host_groups": ["sudo", "docker"] }))
+        .await
+        .ok();
+    assert_eq!(r.body["host_groups"], json!(["docker", "sudo"]));
+    let snap = t.snapshot(&machine).await;
+    assert_eq!(snap.users[0].host_groups.len(), 2);
+    t.put(&hg, &team_admin, json!({ "host_groups": [] })).await.ok();
+
+    // an admin reset changes the machine password, not the portal login behind it
+    t.put(
+        &format!("{users}/{alice}/password"),
+        &team_admin,
+        json!({ "password": "reset-by-admin" }),
+    )
+    .await
+    .is(204);
+    assert_ne!(hash_of(&t.snapshot(&machine).await, "alice"), before);
+    t.login("alice", "alice-password").await;
+    t.post(
+        "/api/v1/auth/login",
+        "",
+        json!({ "login": "alice", "password": "reset-by-admin" }),
+    )
+    .await
+    .is(401);
+
+    // changing one's own password needs the old one; it becomes both passwords and ends
+    // the other sessions
+    let second = t.login("alice", "alice-password").await;
+    t.put(
+        "/api/v1/me/password",
+        &alice_s,
+        json!({ "old_password": "wrong-one", "new_password": "alice-new-pw" }),
+    )
+    .await
+    .is(422);
+    t.put(
+        "/api/v1/me/password",
+        &alice_s,
+        json!({ "old_password": "alice-password", "new_password": "short" }),
+    )
+    .await
+    .is(422);
+    t.put(
+        "/api/v1/me/password",
+        &alice_s,
+        json!({ "old_password": "alice-password", "new_password": "alice-new-pw" }),
+    )
+    .await
+    .is(204);
+    assert_eq!(t.get("/api/v1/me", &alice_s).await.status, 200);
+    assert_eq!(t.get("/api/v1/me", &second).await.status, 401);
+    t.login("alice", "alice-new-pw").await;
+    let after = hash_of(&t.snapshot(&machine).await, "alice");
+    use portal_core::password::{PasswordVerifier, VerifyResult};
+    let verify = |h: &str, p: &str| t.app.crypt.verify(&portal_core::vo::CryptHash::parse(h).unwrap(), p);
+    assert_eq!(verify(&after, "alice-new-pw"), VerifyResult::Ok);
+    assert_eq!(verify(&after, "reset-by-admin"), VerifyResult::Wrong);
+    assert_eq!(
+        hash_of(&t.snapshot(&machine).await, "bob"),
+        hash_of(&snap, "bob"),
+        "bob is untouched"
+    );
+
+    // linking: one user per team for an account; unlinking leaves the account alone
+    t.put(
+        &format!("{users}/{bob}/account"),
+        &team_admin,
+        json!({ "login": "alice" }),
+    )
+    .await
+    .is(409);
+    t.put(&format!("{users}/{bob}/account"), &team_admin, json!({ "login": null }))
+        .await
+        .ok();
+    let me = t.get("/api/v1/me", &bob_s).await.ok();
+    assert_eq!(me.body["users"], json!([]));
+    t.put(
+        &format!("{users}/{bob}/account"),
+        &team_admin,
+        json!({ "login": "bob" }),
+    )
+    .await
+    .ok();
+    // deleting the user keeps the account (§2.5)
+    t.delete(&format!("{users}/{bob}"), &team_admin).await.is(204);
+    assert_eq!(t.get("/api/v1/me", &bob_s).await.ok().body["account"]["login"], "bob");
+}
+
+// ---- SVC-05, AUTHZ-02 ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn groups_and_their_roles() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let groups = format!("/api/v1/teams/{team}/groups");
+    let (alice, alice_s) = t.member(team, "alice").await;
+    let (_, bob_s) = t.member(team, "bob").await;
+    let (_, carol_s) = t.member(team, "carol").await;
+    t.member(team, "dave").await;
+
+    // a project of one's own: owned by the creator, gid allocated, capped (§10.1)
+    let g = t.post(&groups, &alice_s, json!({ "name": "llm-proj" })).await.ok();
+    assert_eq!(
+        (g.body["gid"].as_i64(), g.body["owner_user_id"].as_i64()),
+        (Some(6500), Some(alice))
+    );
+    // whoever starts a project is in it; an owner named by an admin is not added
+    let detail = t.get(&format!("/api/v1/groups/{}", g.id()), &alice_s).await.ok();
+    assert_eq!(detail.body["members"], json!(["alice"]));
+    t.post(&groups, &alice_s, json!({ "name": "pick-gid", "gid": 6550 }))
+        .await
+        .is(403);
+    t.post(&groups, &alice_s, json!({ "name": "for-bob", "owner": "bob" }))
+        .await
+        .is(403);
+    t.post(&groups, &alice_s, json!({ "name": "llm-proj" })).await.is(409);
+    t.post(&groups, &alice_s, json!({ "name": "sudo" })).await.is(422);
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "max_owned_groups": 2 }),
+    )
+    .await
+    .ok();
+    t.post(&groups, &alice_s, json!({ "name": "second" })).await.ok();
+    t.post(&groups, &alice_s, json!({ "name": "third" })).await.is(409);
+    // somebody without a user in the team cannot
+    let outsider = t.account("out").await;
+    t.post(&groups, &outsider, json!({ "name": "mine" })).await.is(403);
+    // admins pick the gid and the owner, inside the gid ranges
+    t.post(&groups, &t.root, json!({ "name": "gpu", "gid": 5500 }))
+        .await
+        .is(422);
+    t.post(&groups, &t.root, json!({ "name": "gpu", "gid": 6500 }))
+        .await
+        .is(409);
+    let gpu = t
+        .post(&groups, &t.root, json!({ "name": "gpu", "gid": 6510, "owner": "bob" }))
+        .await
+        .ok()
+        .id();
+    assert_eq!(
+        t.get(&format!("/api/v1/groups/{gpu}"), &t.root).await.ok().body["members"],
+        json!([])
+    );
+
+    // owner: admins and members. group admin: members only. member: nothing.
+    let proj = format!("/api/v1/groups/{}", g.id());
+    t.put(&format!("{proj}/admins"), &bob_s, json!({ "users": ["bob"] }))
+        .await
+        .is(403);
+    t.put(&format!("{proj}/admins"), &alice_s, json!({ "users": ["bob"] }))
+        .await
+        .ok();
+    t.put(&format!("{proj}/admins"), &bob_s, json!({ "users": ["bob", "carol"] }))
+        .await
+        .is(403);
+    let r = t
+        .put(
+            &format!("{proj}/members"),
+            &bob_s,
+            json!({ "users": ["carol", "dave", "carol"] }),
+        )
+        .await
+        .ok();
+    assert_eq!(r.body["members"], json!(["carol", "dave"]));
+    assert_eq!(
+        (r.body["owner"].as_str(), r.body["admins"].clone()),
+        (Some("alice"), json!(["bob"]))
+    );
+    t.put(&format!("{proj}/members"), &carol_s, json!({ "users": [] }))
+        .await
+        .is(403);
+    t.put(&format!("{proj}/members"), &alice_s, json!({ "users": ["ghost"] }))
+        .await
+        .is(404);
+
+    // The display name is free text and the owner's; the id (the POSIX name) is not.
+    let r = t
+        .patch(&proj, &alice_s, json!({ "display_name": "  語音辨識  ASR v2.0 " }))
+        .await
+        .ok();
+    assert_eq!(r.body["display_name"], "語音辨識 ASR v2.0");
+    assert_eq!(r.body["name"], json!(detail.body["name"]), "the id stays");
+    t.patch(&proj, &alice_s, json!({ "name": "renamed" })).await.is(403);
+    t.patch(&proj, &bob_s, json!({ "display_name": "x" })).await.is(403);
+    t.patch(&proj, &alice_s, json!({ "display_name": "a\u{7}b" }))
+        .await
+        .is(422);
+    let made = t
+        .post(
+            &groups,
+            &t.root,
+            json!({ "name": "nlp-2", "display_name": "NLP 組 2.0" }),
+        )
+        .await
+        .ok();
+    assert_eq!(made.body["display_name"], "NLP 組 2.0");
+    t.post(&groups, &t.root, json!({ "name": "NLP 組" })).await.is(422);
+    // only team admins move ownership or rename
+    t.put(&format!("{proj}/owner"), &alice_s, json!({ "user": "bob" }))
+        .await
+        .is(403);
+    t.patch(&proj, &alice_s, json!({ "name": "renamed" })).await.is(403);
+    t.delete(&proj, &alice_s).await.is(403);
+
+    // one's own user group: members yes, anything else no (invariant 4)
+    let all = t.get(&groups, &alice_s).await.ok();
+    let own = all
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "alice")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let own = format!("/api/v1/groups/{own}");
+    t.put(&format!("{own}/members"), &alice_s, json!({ "users": ["bob"] }))
+        .await
+        .ok();
+    t.put(&format!("{own}/members"), &bob_s, json!({ "users": [] }))
+        .await
+        .is(403);
+    t.patch(&own, &t.root, json!({ "gid": 6520 })).await.is(422);
+    t.put(&format!("{own}/owner"), &t.root, json!({ "user": "bob" }))
+        .await
+        .is(422);
+    t.delete(&own, &t.root).await.is(422);
+
+    // max_groups_per_user: nobody is added past it (§10.5), not even into a group of their own
+    let (_, erin_s) = t.member(team, "erin").await;
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "max_groups_per_user": 1 }),
+    )
+    .await
+    .ok();
+    let r = t
+        .put(
+            &format!("/api/v1/groups/{gpu}/members"),
+            &t.root,
+            json!({ "users": ["carol", "erin"] }),
+        )
+        .await
+        .is(409);
+    assert!(r.body["error"].as_str().unwrap().contains("carol") && !r.body["error"].as_str().unwrap().contains("erin"));
+    t.put(
+        &format!("/api/v1/groups/{gpu}/members"),
+        &t.root,
+        json!({ "users": ["erin"] }),
+    )
+    .await
+    .ok();
+    t.post(&groups, &erin_s, json!({ "name": "erins" })).await.is(409);
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "max_groups_per_user": null }),
+    )
+    .await
+    .ok();
+    t.post(&groups, &erin_s, json!({ "name": "erins" })).await.ok();
+
+    // invariant 7: a group that is a primary gid goes only with force, which moves the users back
+    let users = format!("/api/v1/teams/{team}/users");
+    t.patch(&format!("{users}/{alice}"), &t.root, json!({ "gid": 6510 }))
+        .await
+        .ok();
+    // changing the gid of the group carries the users along
+    t.patch(
+        &format!("/api/v1/groups/{gpu}"),
+        &t.root,
+        json!({ "gid": 6511, "name": "gpus" }),
+    )
+    .await
+    .ok();
+    assert_eq!(t.get(&format!("{users}/{alice}"), &t.root).await.ok().body["gid"], 6511);
+    t.delete(&format!("/api/v1/groups/{gpu}"), &t.root).await.is(409);
+    t.delete(&format!("/api/v1/groups/{gpu}?force=true"), &t.root)
+        .await
+        .is(204);
+    assert_eq!(t.get(&format!("{users}/{alice}"), &t.root).await.ok().body["gid"], 5000);
+    // deleting the owner leaves the group without one (invariant 6)
+    t.delete(&format!("{users}/{alice}"), &t.root).await.is(204);
+    assert_eq!(t.get(&proj, &t.root).await.ok().body["owner"], Value::Null);
+}
+
+// ---- SVC-06 -------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn self_service() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (alice, alice_s) = t.member(team, "alice").await;
+    let (bob, _) = t.member(team, "bob").await;
+    let machine = t.machine_token(team, "node01").await;
+
+    // the whitelist, and only one's own user
+    let r = t
+        .patch(
+            "/api/v1/me",
+            &alice_s,
+            json!({ "full_name": "Alice Wang", "email": "a@example.edu",
+                                                "extra": { "line_id": "alice.w" } }),
+        )
+        .await
+        .ok();
+    assert_eq!(r.body["extra"]["line_id"], "alice.w");
+    for forbidden in [
+        json!({ "admin_extra": { "note": "x" } }),
+        json!({ "uid": 5999 }),
+        json!({ "host_groups": ["sudo"] }),
+        json!({ "locked": false }),
+    ] {
+        t.patch("/api/v1/me", &alice_s, forbidden.clone()).await.is(422);
+    }
+    t.patch("/api/v1/me", &alice_s, json!({ "email": "not an address" }))
+        .await
+        .is(422);
+    t.patch("/api/v1/me", &alice_s, json!({ "extra": [1, 2] }))
+        .await
+        .is(422);
+    t.patch(&format!("/api/v1/me?user={bob}"), &alice_s, json!({ "full_name": "x" }))
+        .await
+        .is(404);
+    // a GECOS that would forge a passwd line is defused on the way out (§2.6)
+    t.patch("/api/v1/me", &alice_s, json!({ "full_name": "Alice:x,y" }))
+        .await
+        .ok();
+    assert_eq!(t.snapshot(&machine).await.users[0].gecos, "Alicexy");
+
+    // ssh keys
+    let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPortalTestKeyAAAAAAAAAAAAAAAAAAAAAAAAAAAA alice@laptop";
+    let k = t
+        .post("/api/v1/me/ssh-keys", &alice_s, json!({ "key": key }))
+        .await
+        .is(201);
+    assert_eq!(k.body["comment"], "alice@laptop");
+    t.post("/api/v1/me/ssh-keys", &alice_s, json!({ "key": key }))
+        .await
+        .is(409);
+    for bad in [
+        "command=\"sh\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPortalTestKeyAAAA",
+        "ssh-ed25519 AAAA\nssh-ed25519 BBBB",
+        "ssh-dss AAAAB3NzaC1kc3MAAACBAJ",
+    ] {
+        t.post("/api/v1/me/ssh-keys", &alice_s, json!({ "key": bad }))
+            .await
+            .is(422);
+    }
+    assert_eq!(t.snapshot(&machine).await.users[0].ssh_keys, [key]);
+    // a team admin manages the keys of a user nobody has claimed, a member does not
+    let keys = format!("/api/v1/teams/{team}/users/{bob}/ssh-keys");
+    t.post(&keys, &alice_s, json!({ "key": key })).await.is(403);
+    t.post(&keys, &t.root, json!({ "key": key })).await.is(201);
+    t.delete(&format!("/api/v1/me/ssh-keys/{}", k.id()), &alice_s)
+        .await
+        .is(204);
+    t.delete(&format!("/api/v1/me/ssh-keys/{}", k.id()), &alice_s)
+        .await
+        .is(404);
+    assert!(t
+        .get("/api/v1/me/ssh-keys", &alice_s)
+        .await
+        .ok()
+        .body
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let _ = alice;
+}
+
+// ---- SVC-07, SYNC-01 ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn machine_tokens_and_the_snapshot() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    t.member(team, "bob").await;
+    let users = format!("/api/v1/teams/{team}/users");
+    let g = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &t.root,
+            json!({ "name": "gpu" }),
+        )
+        .await
+        .ok()
+        .id();
+    t.put(
+        &format!("/api/v1/groups/{g}/members"),
+        &t.root,
+        json!({ "users": ["bob", "alice"] }),
+    )
+    .await
+    .ok();
+
+    // issuing: admins only, plaintext exactly once, only the hash is kept
+    let tokens = format!("/api/v1/teams/{team}/tokens");
+    t.post(&tokens, &alice_s, json!({ "name": "node01" })).await.is(403);
+    let issued = t.post(&tokens, &t.root, json!({ "name": "node01" })).await.is(201);
+    let token = issued.body["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("apt_") && token.len() == 68);
+    let list = t.get(&tokens, &t.root).await.ok();
+    assert!(!list.body.to_string().contains(&token[4..]));
+    assert_eq!(list.body[0]["last_used_at"], Value::Null);
+
+    // no token, a wrong token, a session: no snapshot
+    for bad in ["", "apt_0000", t.root.as_str()] {
+        t.get("/sync/v1/snapshot", bad).await.is(401);
+    }
+
+    // the snapshot is the shape of DESIGN §4.2
+    let r = t.get("/sync/v1/snapshot", &token).await.ok();
+    let etag = r.headers[ETAG].to_str().unwrap().to_string();
+    let snap: Snapshot = serde_json::from_value(r.body).unwrap();
+    assert_eq!(etag, format!("\"{}\"", snap.serial));
+    assert_eq!(snap.team.name, "nlplab");
+    assert_eq!(
+        (snap.team.uid_ranges.clone(), snap.team.gid_ranges.clone()),
+        (vec![(5000, 5999)], vec![(6500, 6599)])
+    );
+    assert_eq!(
+        snap.users
+            .iter()
+            .map(|u| (u.username.as_str(), u.uid))
+            .collect::<Vec<_>>(),
+        [("alice", 5000), ("bob", 5001)]
+    );
+    assert!(snap.users[0].password_changed_days.unwrap() > 19000);
+    assert_eq!(snap.users[0].home, None);
+    let groups: Vec<_> = snap
+        .groups
+        .iter()
+        .map(|g| (g.name.as_str(), g.gid, g.members.clone()))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            ("alice", 5000, vec![]),
+            ("bob", 5001, vec![]),
+            ("gpu", 6500, vec!["alice".to_string(), "bob".to_string()])
+        ]
+    );
+    assert!(t.get(&tokens, &t.root).await.ok().body[0]["last_used_at"].is_i64());
+
+    // nothing changed: 304 and no body
+    let poll = |etag: String| {
+        let req = Request::get("/sync/v1/snapshot")
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(IF_NONE_MATCH, etag)
+            .body(Body::empty())
+            .unwrap();
+        t.send(req)
+    };
+    let r = poll(etag.clone()).await.is(304);
+    assert_eq!(r.body, Value::Null);
+    assert_eq!(r.headers[ETAG].to_str().unwrap(), etag);
+    // anything that reaches the machines moves the serial: lock, key, membership, range
+    let alice = snap.users[0].uid;
+    let alice_id = t.get(&users, &t.root).await.ok().body[0]["id"].as_i64().unwrap();
+    let mut last = etag;
+    for (method, path, body) in [
+        ("PATCH", format!("{users}/{alice_id}"), json!({ "locked": true })),
+        (
+            "PUT",
+            format!("/api/v1/groups/{g}/members"),
+            json!({ "users": ["bob"] }),
+        ),
+        (
+            "PATCH",
+            format!("/api/v1/teams/{team}"),
+            json!({ "gid_ranges": [[6500, 6599], [8000, 8009]] }),
+        ),
+        (
+            "PUT",
+            format!("{users}/{alice_id}/host-groups"),
+            json!({ "host_groups": ["docker"] }),
+        ),
+    ] {
+        t.call(method, &path, &t.root, body).await.ok();
+        let r = poll(last.clone()).await.is(200);
+        let now = r.headers[ETAG].to_str().unwrap().to_string();
+        assert_ne!(now, last, "{path}");
+        last = now;
+    }
+    // a member list sent again unchanged does not
+    t.put(
+        &format!("/api/v1/groups/{g}/members"),
+        &t.root,
+        json!({ "users": ["bob"] }),
+    )
+    .await
+    .ok();
+    poll(last.clone()).await.is(304);
+    let snap = t.snapshot(&token).await;
+    assert!(snap.users[0].locked && snap.users[0].uid == alice);
+
+    // revoked: 401 at once; another team's token never sees this team
+    let id = issued.id();
+    t.delete(&format!("/api/v1/teams/9999/tokens/{id}"), &t.root)
+        .await
+        .is(404);
+    t.delete(&format!("{tokens}/{id}"), &t.root).await.is(204);
+    t.get("/sync/v1/snapshot", &token).await.is(401);
+    assert!(t.get(&tokens, &t.root).await.ok().body[0]["revoked_at"].is_i64());
+}
+
+// ---- STO-01 … STO-04, SYNC-02 -------------------------------------------------------------
+
+#[tokio::test]
+async fn storages_volumes_and_the_node_list() {
+    let t = T::new().await;
+    let (org, team) = t.team().await;
+    let (alice, alice_s) = t.member(team, "alice").await;
+    let (bob, bob_s) = t.member(team, "bob").await;
+    let (_, carol_s) = t.member(team, "carol").await;
+    let team_admin = t.account("ta").await;
+    let org_admin = t.account("oa").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["ta"] }),
+    )
+    .await
+    .ok();
+    t.put(
+        &format!("/api/v1/orgs/{org}/admins"),
+        &t.root,
+        json!({ "accounts": ["oa"] }),
+    )
+    .await
+    .ok();
+    let machine = t.machine_token(team, "node01").await;
+
+    // a storage is registered by where it is on the NAS, by the org admin (§10.1, §10.6)
+    let storages = format!("/api/v1/teams/{team}/storages");
+    let body = json!({ "name": "nas07", "nfs_host": "10.0.0.7", "nfs_path": "/mnt/MainPool//Storage/" });
+    t.post(&storages, &team_admin, body.clone()).await.is(403);
+    for bad in [
+        json!({ "name": "nas07", "nfs_host": "nas07.local", "nfs_path": "/mnt/MainPool/Storage" }),
+        json!({ "name": "nas07", "nfs_host": "10.0.0.7", "nfs_path": "mnt/MainPool/Storage" }),
+        json!({ "name": "nas07", "nfs_host": "10.0.0.7", "nfs_path": "/mnt/../etc" }),
+        json!({ "name": "nas07", "nfs_host": "10.0.0.7", "nfs_path": "/" }),
+        json!({ "name": "nas 07", "nfs_host": "10.0.0.7", "nfs_path": "/mnt/x" }),
+    ] {
+        t.post(&storages, &org_admin, bad.clone()).await.is(422);
+    }
+    let s = t.post(&storages, &org_admin, body.clone()).await.is(201);
+    assert_eq!(s.body["nfs_path"], "/mnt/MainPool/Storage");
+    t.post(&storages, &org_admin, body).await.is(409);
+    let storage = s.id();
+    assert_eq!(names(&t.get(&storages, &alice_s).await.ok().body, "name"), ["nas07"]);
+
+    let tpl = t.get("/api/v1/volume-templates", &alice_s).await.ok();
+    assert_eq!(names(&tpl.body, "key"), ["dataset", "model-weight"]);
+
+    // directly in the storage: team admins, until it is opened; every volume has a group
+    let groups = format!("/api/v1/teams/{team}/groups");
+    let lab = t
+        .post(&groups, &team_admin, json!({ "name": "lab-admin" }))
+        .await
+        .ok()
+        .id();
+    let llm = t.post(&groups, &alice_s, json!({ "name": "llm-proj" })).await.ok().id();
+    let vision = t.post(&groups, &bob_s, json!({ "name": "vision" })).await.ok().id();
+    let root = format!("/api/v1/storages/{storage}/volumes");
+    t.post(&root, &alice_s, json!({ "name": "Dataset", "group": llm }))
+        .await
+        .is(403);
+    t.post(&root, &team_admin, json!({ "name": "Dataset" })).await.is(422);
+    let made = t
+        .post(&root, &team_admin, json!({ "name": "Dataset", "group": lab }))
+        .await
+        .is(201);
+    assert_eq!(names(&made.body, "path"), ["Dataset"]);
+    assert_eq!(
+        (made.body[0]["child_policy"].clone(), made.body[0]["parent_id"].clone()),
+        (json!("managers"), Value::Null)
+    );
+    let dataset = made.body[0]["id"].as_i64().unwrap();
+    let code = t
+        .volume(&root, &team_admin, json!({ "name": "Code", "group": lab }))
+        .await;
+    // what goes for creating in the storage is the team admin's to say
+    let st = format!("/api/v1/storages/{storage}");
+    t.patch(&st, &alice_s, json!({ "child_policy": "everyone" }))
+        .await
+        .is(403);
+    t.patch(&st, &team_admin, json!({ "child_policy": "members" }))
+        .await
+        .is(422);
+    t.patch(&st, &team_admin, json!({ "child_template": "nope" }))
+        .await
+        .is(404);
+    t.patch(&st, &team_admin, json!({ "name": "nas08" })).await.is(403);
+    let r = t
+        .patch(&st, &team_admin, json!({ "child_policy": "everyone" }))
+        .await
+        .ok();
+    assert_eq!(r.body["child_policy"], "everyone");
+    let own = t
+        .volume(&root, &alice_s, json!({ "name": "Scratch", "group": llm }))
+        .await;
+    t.patch(&st, &team_admin, json!({ "child_policy": "managers" }))
+        .await
+        .ok();
+    t.delete(&format!("/api/v1/volumes/{own}"), &alice_s).await.is(204);
+    t.delete(&format!("/api/v1/volumes/{own}/record"), &team_admin)
+        .await
+        .is(204);
+
+    // a category below `Dataset`: made plain, it passes the default template on (§10.3)
+    let r = t
+        .patch(
+            &format!("/api/v1/volumes/{dataset}"),
+            &team_admin,
+            json!({ "child_template": "dataset" }),
+        )
+        .await
+        .ok();
+    assert_eq!(r.body["child_template"], "dataset");
+    let made = t
+        .post(
+            &format!("/api/v1/volumes/{dataset}/children"),
+            &team_admin,
+            json!({ "name": "Audio", "group": lab }),
+        )
+        .await
+        .is(201);
+    assert_eq!(names(&made.body, "path"), ["Dataset/Audio"]);
+    assert_eq!(made.body[0]["child_template"], "dataset");
+    let audio = made.body[0]["id"].as_i64().unwrap();
+    let audio_below = format!("/api/v1/volumes/{audio}/children");
+    let code_below = format!("/api/v1/volumes/{code}/children");
+    let new = json!({ "name": "imagenet", "group": llm });
+    t.post(&audio_below, &alice_s, new.clone()).await.is(403);
+    for id in [audio, code] {
+        t.patch(
+            &format!("/api/v1/volumes/{id}"),
+            &team_admin,
+            json!({ "child_policy": "everyone" }),
+        )
+        .await
+        .ok();
+    }
+
+    // below an open place: anyone, for a group they speak for, with the place's template
+    t.post(&audio_below, &bob_s, new.clone()).await.is(403);
+    let made = t.post(&audio_below, &alice_s, new.clone()).await.is(201);
+    assert_eq!(
+        names(&made.body, "path"),
+        [
+            "Dataset/Audio/imagenet",
+            "Dataset/Audio/imagenet/raw",
+            "Dataset/Audio/imagenet/preprocessed"
+        ]
+    );
+    let (top, raw, pre) = (
+        made.body[0]["id"].as_i64().unwrap(),
+        made.body[1]["id"].as_i64().unwrap(),
+        made.body[2]["id"].as_i64().unwrap(),
+    );
+    assert_eq!(
+        (made.body[0]["template"].clone(), made.body[0]["child_template"].clone()),
+        (json!("dataset"), Value::Null)
+    );
+    assert_eq!(
+        (
+            made.body[2]["child_policy"].clone(),
+            made.body[2]["child_owner"].clone()
+        ),
+        (json!("everyone"), json!("creator"))
+    );
+    // a name is taken once in its place, whoever asks (§10.3)
+    t.post(&audio_below, &bob_s, json!({ "name": "imagenet", "group": vision }))
+        .await
+        .is(409);
+    for bad in ["", ".hidden", "a/b", "..", " x"] {
+        t.post(&audio_below, &bob_s, json!({ "name": bad, "group": vision }))
+            .await
+            .is(422);
+    }
+    let body = json!({ "name": "x", "group": vision, "template": "nope" });
+    t.post(&audio_below, &bob_s, body).await.is(404);
+    t.post(&audio_below, &bob_s, json!({ "name": "x" })).await.is(422);
+    // no template where the place has none, or when asked for none
+    let tools = t
+        .post(&code_below, &bob_s, json!({ "name": "Audio Tools", "group": vision }))
+        .await
+        .is(201);
+    assert_eq!(names(&tools.body, "path"), ["Code/Audio Tools"]);
+    let plain = t
+        .post(
+            &audio_below,
+            &bob_s,
+            json!({ "name": "plain", "group": vision, "template": null }),
+        )
+        .await
+        .is(201);
+    assert_eq!(names(&plain.body, "path"), ["Dataset/Audio/plain"]);
+    let weights = t
+        .post(
+            &code_below,
+            &bob_s,
+            json!({ "name": "w", "group": vision, "template": "model-weight" }),
+        )
+        .await
+        .is(201);
+    assert_eq!(names(&weights.body, "path"), ["Code/w", "Code/w/adapters"]);
+    for v in [&plain, &weights] {
+        for id in v.body.as_array().unwrap().iter().rev() {
+            t.delete(&format!("/api/v1/volumes/{}", id["id"]), &bob_s).await.is(204);
+            t.delete(&format!("/api/v1/volumes/{}/record", id["id"]), &t.root)
+                .await
+                .is(204);
+        }
+    }
+
+    // below preprocessed everybody opens a volume of their own; below raw only managers
+    let kid = t
+        .post(
+            &format!("/api/v1/volumes/{pre}/children"),
+            &carol_s,
+            json!({ "name": "carol-224px" }),
+        )
+        .await
+        .is(201);
+    let kid = kid.body[0].clone();
+    assert_eq!(kid["path"], "Dataset/Audio/imagenet/preprocessed/carol-224px");
+    assert_eq!(
+        (kid["group_mode"].as_str(), kid["other_mode"].as_str()),
+        (Some("rw"), Some("ro"))
+    );
+    let carol_group = kid["group_id"].as_i64().unwrap();
+    assert_eq!(
+        t.get(&format!("/api/v1/groups/{carol_group}"), &t.root).await.ok().body["name"],
+        "carol"
+    );
+    let kid = kid["id"].as_i64().unwrap();
+    t.post(
+        &format!("/api/v1/volumes/{pre}/children"),
+        &carol_s,
+        json!({ "name": "carol-224px" }),
+    )
+    .await
+    .is(409);
+    t.post(
+        &format!("/api/v1/volumes/{pre}/children"),
+        &carol_s,
+        json!({ "name": "x", "group": llm }),
+    )
+    .await
+    .is(403);
+    t.post(
+        &format!("/api/v1/volumes/{raw}/children"),
+        &carol_s,
+        json!({ "name": "x", "group": carol_group }),
+    )
+    .await
+    .is(403);
+    t.post(
+        &format!("/api/v1/volumes/{raw}/children"),
+        &alice_s,
+        json!({ "name": "2012", "group": llm, "other_mode": "none" }),
+    )
+    .await
+    .is(201);
+    let outsider = t.account("out").await;
+    t.post(
+        &format!("/api/v1/volumes/{pre}/children"),
+        &outsider,
+        json!({ "name": "x" }),
+    )
+    .await
+    .is(403);
+
+    // modes: other never above group; nothing unreachable (§10.2)
+    let vol = format!("/api/v1/volumes/{top}");
+    t.patch(&vol, &alice_s, json!({ "group_mode": "ro", "other_mode": "rw" }))
+        .await
+        .is(422);
+    t.patch(&vol, &bob_s, json!({ "other_mode": "none" })).await.is(403);
+    t.patch(
+        &format!("/api/v1/volumes/{pre}"),
+        &alice_s,
+        json!({ "other_mode": "none" }),
+    )
+    .await
+    .is(409);
+    t.patch(&vol, &alice_s, json!({ "other_mode": "none" })).await.ok();
+    // handing over takes both sides: alice owns llm-proj but not vision
+    t.patch(&vol, &alice_s, json!({ "group": vision })).await.is(403);
+
+    // what the node gets: every level, parents first, gid, modes, sticky where something is below
+    let r = t.get("/sync/v1/nodes", &machine).await.ok();
+    let nodes: NodesSnapshot = serde_json::from_value(r.body).unwrap();
+    assert_eq!(r.headers[ETAG].to_str().unwrap(), format!("\"{}\"", nodes.serial));
+    let st = &nodes.storages[0];
+    assert_eq!(
+        (st.nfs_host.as_str(), st.nfs_path.as_str()),
+        ("10.0.0.7", "/mnt/MainPool/Storage")
+    );
+    let rows: Vec<_> = st
+        .volumes
+        .iter()
+        .map(|v| (v.path.as_str(), v.gid, v.mode.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("Code", 6500, "3775"),
+            ("Code/Audio Tools", 6502, "2775"),
+            ("Dataset", 6500, "3775"),
+            ("Dataset/Audio", 6500, "3775"),
+            ("Dataset/Audio/imagenet", 6501, "3770"),
+            ("Dataset/Audio/imagenet/preprocessed", 6501, "3775"),
+            ("Dataset/Audio/imagenet/preprocessed/carol-224px", 5002, "2775"),
+            ("Dataset/Audio/imagenet/raw", 6501, "3775"),
+            ("Dataset/Audio/imagenet/raw/2012", 6501, "2770"),
+        ]
+    );
+    assert_eq!(
+        nodes.kmod_list().unwrap(),
+        "6500 rw ro 10.0.0.7:/mnt/MainPool/Storage/Code\n\
+         6502 rw ro 10.0.0.7:/mnt/MainPool/Storage/Code/Audio Tools\n\
+         6500 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset\n\
+         6500 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio\n\
+         6501 rw none 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet\n\
+         6501 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet/preprocessed\n\
+         5002 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet/preprocessed/carol-224px\n\
+         6501 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet/raw\n\
+         6501 rw none 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet/raw/2012\n\
+         commit\n"
+    );
+    let req = Request::get("/sync/v1/nodes")
+        .header(AUTHORIZATION, format!("Bearer {machine}"))
+        .header(IF_NONE_MATCH, format!("\"{}\"", nodes.serial))
+        .body(Body::empty())
+        .unwrap();
+    t.send(req).await.is(304);
+
+    // "my access": member → group mode, otherwise other mode
+    let mine = |v: Value| -> Vec<(String, String)> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| {
+                (
+                    x["path"].as_str().unwrap().to_string(),
+                    x["access"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    // the overview: only the volumes of my groups, whatever else I may read
+    let seen = mine(t.get("/api/v1/me/volumes", &carol_s).await.ok().body);
+    assert_eq!(
+        seen,
+        [(
+            "Dataset/Audio/imagenet/preprocessed/carol-224px".to_string(),
+            "rw".to_string()
+        )]
+    );
+    let seen = mine(t.get("/api/v1/me/volumes", &alice_s).await.ok().body);
+    assert_eq!(seen[0], ("Dataset/Audio/imagenet".to_string(), "rw".to_string()));
+    assert_eq!(seen.len(), 4, "imagenet, preprocessed, raw, raw/2012");
+    // everything else is looked at a level at a time, with what I may do in each
+    let list = format!("/api/v1/storages/{storage}/volumes");
+    let level = |v: Value| mine(v["items"].clone());
+    let top = t.get(&list, &carol_s).await.ok();
+    assert_eq!(
+        level(top.body.clone()),
+        [
+            ("Code".to_string(), "ro".to_string()),
+            ("Dataset".to_string(), "ro".to_string())
+        ]
+    );
+    assert_eq!(
+        (top.body["total"].clone(), top.body["items"][1]["child_count"].clone()),
+        (json!(2), json!(1))
+    );
+    let below = level(t.get(&format!("{list}?parent={audio}"), &carol_s).await.ok().body);
+    assert_eq!(below, [("Dataset/Audio/imagenet".to_string(), "none".to_string())]);
+    let below = level(t.get(&format!("{list}?parent={audio}"), &alice_s).await.ok().body);
+    assert_eq!(below, [("Dataset/Audio/imagenet".to_string(), "rw".to_string())]);
+    // a search goes through every level: by name, by path, by group
+    let found = |q: &str, who: &str| {
+        let url = format!("{list}?q={q}");
+        let who = who.to_string();
+        let t = &t;
+        async move { names(&t.get(&url, &who).await.ok().body["items"], "path") }
+    };
+    assert_eq!(
+        found("CAROL", &alice_s).await,
+        ["Dataset/Audio/imagenet/preprocessed/carol-224px"]
+    );
+    assert_eq!(found("vision", &alice_s).await, ["Code/Audio Tools"]);
+    assert_eq!(found("100%25", &alice_s).await, Vec::<String>::new());
+    let under = t.get(&format!("{list}?parent={dataset}&q=raw"), &alice_s).await.ok();
+    assert_eq!(
+        names(&under.body["items"], "path"),
+        ["Dataset/Audio/imagenet/raw", "Dataset/Audio/imagenet/raw/2012"]
+    );
+    // only mine, and a page at a time
+    let own = t.get(&format!("{list}?mine=1&q=a"), &carol_s).await.ok();
+    assert_eq!(
+        names(&own.body["items"], "path"),
+        ["Dataset/Audio/imagenet/preprocessed/carol-224px"]
+    );
+    let page = t
+        .get(&format!("{list}?q=imagenet&limit=2&offset=1"), &alice_s)
+        .await
+        .ok();
+    assert_eq!(
+        (page.body["total"].clone(), page.body["items"].as_array().unwrap().len()),
+        (json!(5), 2)
+    );
+    assert_eq!(page.body["items"][0]["path"], "Dataset/Audio/imagenet/preprocessed");
+    t.get(&format!("{list}?parent=999999"), &alice_s).await.is(404);
+    t.get(&list, &outsider).await.is(403);
+    // one volume: where it is in the tree, without the list of what is below
+    let one = t.get(&format!("/api/v1/volumes/{pre}"), &carol_s).await.ok();
+    assert_eq!(names(&one.body["crumbs"], "name"), ["Dataset", "Audio", "imagenet"]);
+    assert_eq!(
+        (
+            one.body["child_count"].clone(),
+            one.body["access"].clone(),
+            one.body["group"].clone()
+        ),
+        (json!(1), json!("ro"), json!("llm-proj"))
+    );
+    // pins: somebody else's volume kept on my overview
+    let pin = format!("/api/v1/volumes/{}/pin", tools.body[0]["id"]);
+    t.put(&pin, &outsider, json!({})).await.is(403);
+    t.put(&pin, &carol_s, json!({})).await.is(204);
+    t.put(&pin, &carol_s, json!({})).await.is(204);
+    let seen = t.get("/api/v1/me/volumes", &carol_s).await.ok();
+    assert_eq!(
+        names(&seen.body, "path"),
+        ["Code/Audio Tools", "Dataset/Audio/imagenet/preprocessed/carol-224px"]
+    );
+    assert_eq!(
+        (seen.body[0]["pinned"].clone(), seen.body[0]["access"].clone()),
+        (json!(true), json!("ro"))
+    );
+    assert_eq!(
+        t.get(&format!("{list}?parent={code}"), &carol_s).await.ok().body["items"][0]["pinned"],
+        true
+    );
+    t.delete(&pin, &carol_s).await.is(204);
+    assert_eq!(
+        t.get("/api/v1/me/volumes", &carol_s)
+            .await
+            .ok()
+            .body
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // the groups I am in, without the team's whole list
+    let mine_groups = t
+        .get(&format!("/api/v1/teams/{team}/groups?mine=1"), &carol_s)
+        .await
+        .ok();
+    assert_eq!(names(&mine_groups.body, "name"), ["carol"]);
+
+    // invariant 2: a group or user with live volumes cannot be deleted
+    let r = t.delete(&format!("/api/v1/groups/{llm}"), &t.root).await.is(409);
+    assert!(r.body["error"].as_str().unwrap().contains("Dataset/Audio/imagenet"));
+    let users = format!("/api/v1/teams/{team}/users");
+    let carol = t.get(&users, &t.root).await.ok().body[2]["id"].as_i64().unwrap();
+    t.delete(&format!("{users}/{carol}"), &t.root).await.is(409);
+
+    // archiving: what is below first; the record stays and keeps its group, the name stays
+    // taken; an archived volume does not hold up deleting its group, it just loses it
+    t.delete(&vol, &alice_s).await.is(409);
+    for id in [kid, pre] {
+        t.delete(&format!("/api/v1/volumes/{id}"), &t.root).await.is(204);
+    }
+    let v = t.get(&format!("/api/v1/volumes/{kid}"), &t.root).await.ok();
+    assert_eq!(v.body["group_id"], json!(carol_group));
+    t.delete(&format!("{users}/{carol}"), &t.root).await.is(204);
+    let v = t.get(&format!("/api/v1/volumes/{kid}"), &t.root).await.ok();
+    assert_eq!(v.body["group_id"], Value::Null);
+    t.post(
+        &format!("/api/v1/volumes/{pre}/children"),
+        &alice_s,
+        json!({ "name": "late", "group": llm }),
+    )
+    .await
+    .is(409);
+    t.patch(
+        &format!("/api/v1/volumes/{pre}"),
+        &alice_s,
+        json!({ "other_mode": "ro" }),
+    )
+    .await
+    .is(409);
+    let nodes: NodesSnapshot = serde_json::from_value(t.get("/sync/v1/nodes", &machine).await.ok().body).unwrap();
+    let archived: Vec<_> = nodes.storages[0]
+        .volumes
+        .iter()
+        .filter(|v| v.state == portal_types::storage::VolumeState::Archived)
+        .map(|v| (v.path.as_str(), v.gid, v.mode.as_str()))
+        .collect();
+    assert_eq!(
+        archived,
+        [
+            ("Dataset/Audio/imagenet/preprocessed", 0, "0"),
+            ("Dataset/Audio/imagenet/preprocessed/carol-224px", 0, "0")
+        ]
+    );
+    assert!(!nodes.kmod_list().unwrap().contains("preprocessed"));
+
+    // restoring: the managers of its group; once that group is gone, a team admin names one
+    let restore = |id: i64| format!("/api/v1/volumes/{id}/restore");
+    t.post(&restore(kid), &t.root, json!({ "group": llm })).await.is(409); // its parent first
+    t.post(&restore(pre), &bob_s, json!({})).await.is(403);
+    let back = t.post(&restore(pre), &alice_s, json!({})).await.ok();
+    assert_eq!(
+        (back.body["archived_at"].clone(), back.body["group_id"].clone()),
+        (Value::Null, json!(llm))
+    );
+    t.post(&restore(pre), &alice_s, json!({})).await.is(409);
+    t.post(&restore(kid), &alice_s, json!({ "group": llm })).await.is(403);
+    t.post(&restore(kid), &t.root, json!({})).await.is(422);
+    let back = t.post(&restore(kid), &t.root, json!({ "group": llm })).await.ok();
+    assert_eq!(back.body["group_id"], json!(llm));
+
+    // invariant 3: a storage with live volumes stays, and so does its team
+    t.delete(&format!("/api/v1/storages/{storage}"), &org_admin)
+        .await
+        .is(409);
+    t.delete(&format!("/api/v1/teams/{team}?confirm=nlplab"), &t.root)
+        .await
+        .is(409);
+    let _ = (alice, bob, top);
+}
+
+#[tokio::test]
+async fn templates_are_rows() {
+    let t = T::new().await;
+    let (org, team) = t.team().await;
+    let org_admin = t.account("oa").await;
+    t.put(
+        &format!("/api/v1/orgs/{org}/admins"),
+        &t.root,
+        json!({ "accounts": ["oa"] }),
+    )
+    .await
+    .ok();
+    let (_, alice_s) = t.member(team, "alice").await;
+    let spec = json!({ "key": "checkpoint", "name": "Checkpoint", "group_mode": "rw",
+                       "subs": [{ "name": "runs", "group_mode": "rw",
+                                  "subs": [{ "name": "best", "group_mode": "ro" }] }] });
+    t.put("/api/v1/volume-templates/checkpoint", &alice_s, spec.clone())
+        .await
+        .is(403);
+    t.put("/api/v1/volume-templates/other-key", &org_admin, spec.clone())
+        .await
+        .is(422);
+    t.put("/api/v1/volume-templates/checkpoint", &org_admin, spec)
+        .await
+        .ok();
+    let deep = (0..5).fold(
+        json!([]),
+        |subs, i| json!([{ "name": format!("l{i}"), "group_mode": "rw", "subs": subs }]),
+    );
+    for bad in [
+        json!({ "key": "Bad", "name": "Bad", "group_mode": "rw" }),
+        json!({ "key": "bad", "name": "", "group_mode": "rw" }),
+        json!({ "key": "bad", "name": "Bad", "group_mode": "rw", "subs": [{ "name": "a/b", "group_mode": "rw" }] }),
+        json!({ "key": "bad", "name": "Bad", "group_mode": "rw",
+                "subs": [{ "name": "x", "group_mode": "rw" }, { "name": "x", "group_mode": "rw" }] }),
+        json!({ "key": "bad", "name": "Bad", "group_mode": "rw", "subs": deep }),
+    ] {
+        t.put("/api/v1/volume-templates/bad", &org_admin, bad.clone())
+            .await
+            .is(422);
+    }
+    let list = t.get("/api/v1/volume-templates", &alice_s).await.ok();
+    assert_eq!(names(&list.body, "key"), ["dataset", "model-weight", "checkpoint"]);
+    // nested volumes come with it, each inside the one above
+    let tree = t.tree(team).await;
+    let proj = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &alice_s,
+            json!({ "name": "proj" }),
+        )
+        .await
+        .ok()
+        .id();
+    let made = t
+        .post(
+            &tree.code,
+            &alice_s,
+            json!({ "name": "ckpt", "group": proj, "template": "checkpoint" }),
+        )
+        .await
+        .is(201);
+    assert_eq!(
+        names(&made.body, "path"),
+        ["Code/ckpt", "Code/ckpt/runs", "Code/ckpt/runs/best"]
+    );
+    assert_eq!(made.body[2]["parent_id"], made.body[1]["id"]);
+    assert_eq!(made.body[2]["group_mode"], "ro");
+    // a default template that is deleted is no default any more
+    t.patch(
+        &format!("/api/v1/volumes/{}", made.body[0]["id"]),
+        &alice_s,
+        json!({ "child_template": "checkpoint", "child_policy": "members" }),
+    )
+    .await
+    .ok();
+    t.delete("/api/v1/volume-templates/checkpoint", &org_admin)
+        .await
+        .is(204);
+    t.delete("/api/v1/volume-templates/checkpoint", &org_admin)
+        .await
+        .is(404);
+    let made = t
+        .post(
+            &format!("/api/v1/volumes/{}/children", made.body[0]["id"]),
+            &alice_s,
+            json!({ "name": "later", "group": proj }),
+        )
+        .await
+        .is(201);
+    assert_eq!(names(&made.body, "path"), ["Code/ckpt/later"]);
+    let _ = (tree.storage, tree.lab, tree.dataset, tree.audio);
+}
+
+// ---- SVC-08 -------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn every_write_is_audited_without_secrets() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (alice, alice_s) = t.member(team, "alice").await;
+    let team_admin = t.account("ta").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["ta"] }),
+    )
+    .await
+    .ok();
+    let users = format!("/api/v1/teams/{team}/users");
+    t.put(
+        &format!("{users}/{alice}/host-groups"),
+        &team_admin,
+        json!({ "host_groups": ["sudo"] }),
+    )
+    .await
+    .ok();
+    t.put(
+        &format!("{users}/{alice}/password"),
+        &team_admin,
+        json!({ "password": "secret-reset-pw" }),
+    )
+    .await
+    .is(204);
+    let token = t.machine_token(team, "node01").await;
+
+    let all = t.get("/api/v1/audit?limit=1000", &t.root).await.ok();
+    let actions: Vec<_> = names(&all.body, "action");
+    for expected in [
+        "account.bootstrap_admin",
+        "org.create",
+        "team.create",
+        "user.create",
+        "account.create",
+        "team.set_admins",
+        "user.set_host_groups",
+        "user.reset_password",
+        "token.issue",
+    ] {
+        assert!(
+            actions.contains(&expected.to_string()),
+            "{expected} missing from {actions:?}"
+        );
+    }
+    // who did it is recorded; passwords, hashes and tokens are not
+    let row = all
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["action"] == "user.set_host_groups")
+        .unwrap();
+    assert_eq!(row["detail"], json!({ "before": [], "after": ["sudo"] }));
+    assert_eq!(row["target"], "team:nlplab/user:alice");
+    assert!(row["account_id"].is_i64());
+    let text = all.body.to_string();
+    for secret in ["secret-reset-pw", "alice-password", ROOT_PW, "$y$", &token[4..]] {
+        assert!(!text.contains(secret), "{secret} is in the audit log");
+    }
+
+    // a team admin reads the rows of the team, a member reads none
+    let own = t.get("/api/v1/audit", &team_admin).await.ok();
+    assert!(!own.body.as_array().unwrap().is_empty());
+    assert!(own.body.as_array().unwrap().iter().all(|r| r["team_id"] == team));
+    t.get("/api/v1/audit", &alice_s).await.is(403);
+    t.get(&format!("/api/v1/audit?team={team}"), &alice_s).await.is(403);
+    // paging
+    let first = t.get("/api/v1/audit?limit=2", &t.root).await.ok();
+    let next = t
+        .get(
+            &format!("/api/v1/audit?limit=2&before={}", first.body[1]["id"]),
+            &t.root,
+        )
+        .await
+        .ok();
+    assert!(next.body[0]["id"].as_i64() < first.body[1]["id"].as_i64());
+}
+
+// ---- DB-02 --------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn one_writer_many_readers() {
+    use portal_core::ports::Store;
+    let path = std::env::temp_dir().join(format!("portal-test-{}.db", std::process::id()));
+    let path_s = path.to_str().unwrap().to_string();
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{path_s}{suffix}"));
+    }
+    let t = T::with(Db::open(&path_s).unwrap()).await;
+    let (_, team) = t.team().await;
+
+    // a read connection cannot write, whatever the code asks for
+    assert!(t.app.db.read(|s| s.org_insert("sneaky")).is_err());
+    // a failed unit of work leaves nothing behind
+    let r: Result<(), _> = t.app.db.write(|s| {
+        s.org_insert("half")?;
+        Err(portal_core::DomainError::Invalid("stop".into()))
+    });
+    assert!(r.is_err());
+    assert_eq!(names(&t.get("/api/v1/orgs", &t.root).await.ok().body, "name"), ["ntu"]);
+
+    // writers and readers at the same time: nobody sees SQLITE_BUSY
+    let mut tasks = Vec::new();
+    for n in 0..24u32 {
+        let (router, root) = (t.router.clone(), t.root.clone());
+        tasks.push(tokio::spawn(async move {
+            let req = if n % 3 == 0 {
+                Request::get(format!("/api/v1/teams/{team}/users"))
+                    .header(AUTHORIZATION, format!("Bearer {root}"))
+                    .body(Body::empty())
+                    .unwrap()
+            } else {
+                Request::post(format!("/api/v1/teams/{team}/users"))
+                    .header(AUTHORIZATION, format!("Bearer {root}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "username": format!("user{n}"), "student_id": (5500 + n).to_string() }).to_string(),
+                    ))
+                    .unwrap()
+            };
+            router.oneshot(req).await.unwrap().status()
+        }));
+    }
+    for task in tasks {
+        assert!(task.await.unwrap().is_success());
+    }
+    let users = t.get(&format!("/api/v1/teams/{team}/users"), &t.root).await.ok();
+    let uids: std::collections::BTreeSet<i64> = users
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["uid"].as_i64().unwrap())
+        .collect();
+    assert_eq!(uids.len(), 16, "sixteen users, sixteen different uids");
+    // each one got its student / employee id as uid (5500 + n, n not a multiple of 3)
+    assert_eq!((*uids.first().unwrap(), *uids.last().unwrap()), (5501, 5523));
+    drop(t);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{path_s}{suffix}"));
+    }
+}
+
+/// The page and its script come from this server with a policy that forbids inline code, and
+/// the API carries what the page needs to decide which buttons to offer.
+#[tokio::test]
+async fn the_web_interface() {
+    let t = T::new().await;
+    for (path, kind) in [
+        ("/", "text/html"),
+        ("/assets/app.js", "text/javascript"),
+        ("/assets/app.css", "text/css"),
+    ] {
+        let res = t
+            .router
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        let h = res.headers();
+        assert!(h[CONTENT_TYPE].to_str().unwrap().starts_with(kind), "{path}");
+        assert!(h["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("script-src 'self'"));
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["x-frame-options"], "DENY");
+    }
+    let page = t
+        .router
+        .clone()
+        .oneshot(Request::get("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let html = page.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8_lossy(&html);
+    assert!(html.contains(r#"<script src="/assets/app.js" defer>"#));
+    assert!(!html.contains("<script>"), "no inline script");
+
+    // Team lists carry the ranges, for the overview of an org admin.
+    let (org, team) = t.team().await;
+    let teams = t.get(&format!("/api/v1/orgs/{org}/teams"), &t.root).await.ok().body;
+    assert_eq!(teams[0]["uid_ranges"], json!([[5000, 5999]]));
+    assert_eq!(teams[0]["gid_ranges"], json!([[6500, 6599]]));
+
+    // /me names the groups the caller owns, runs and belongs to.
+    let (_, alice) = t.member(team, "alice").await;
+    let project = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &alice,
+            json!({ "name": "speech" }),
+        )
+        .await
+        .ok()
+        .id();
+    let me = t.get("/api/v1/me", &alice).await.ok().body;
+    assert!(me["owner_of"].as_array().unwrap().contains(&json!(project)));
+    assert!(me["member_of"].as_array().unwrap().contains(&json!(project)));
+    assert_eq!(me["admin_of"], json!([]));
+
+    // A volume lists its sub-volumes, a storage its volumes.
+    let storage = t
+        .post(
+            &format!("/api/v1/teams/{team}/storages"),
+            &t.root,
+            json!({ "name": "nas07", "nfs_host": "10.0.0.7", "nfs_path": "/volume1/nas07" }),
+        )
+        .await
+        .ok()
+        .id();
+    let volume = t
+        .volume(
+            &format!("/api/v1/storages/{storage}/volumes"),
+            &t.root,
+            json!({ "name": "Audio", "group": project, "template": "dataset" }),
+        )
+        .await;
+    let v = t.get(&format!("/api/v1/volumes/{volume}"), &alice).await.ok().body;
+    assert_eq!(v["child_count"], 2);
+    let below = t
+        .get(&format!("/api/v1/storages/{storage}/volumes?parent={volume}"), &alice)
+        .await
+        .ok()
+        .body;
+    assert_eq!(names(&below["items"], "name"), ["preprocessed", "raw"]);
+    let s = t.get(&format!("/api/v1/storages/{storage}"), &alice).await.ok().body;
+    assert_eq!(
+        (s["volume_count"].clone(), s["archived_count"].clone()),
+        (json!(3), json!(0))
+    );
+    assert_eq!(s["child_policy"], "managers");
+}
+
+// ---- bulk import (DESIGN §5) ------------------------------------------------------------
+
+/// `openssl passwd -6 -salt saltsalt password`
+const SHA512_PASSWORD: &str =
+    "$6$saltsalt$qFmFH.bQmmtXzyBY0s9v7Oicd2z4XSIecDzlB5KiA2/jctKu9YterLp8wwnSq.qc.eoxqOmSuNp2xS0ktL3nh/";
+
+impl T {
+    async fn preview(&self, team: i64, input: Value) -> Value {
+        self.post(&format!("/api/v1/teams/{team}/import/preview"), &self.root, input)
+            .await
+            .ok()
+            .body
+    }
+
+    /// Commits `input` with the given decisions; `None` takes every item's default action.
+    async fn commit(&self, team: i64, input: Value, decisions: Option<Vec<(&str, &str)>>) -> Reply {
+        let plan = self.preview(team, input.clone()).await;
+        let decisions: Vec<Value> = match decisions {
+            Some(d) => d.into_iter().map(|(id, a)| json!({ "id": id, "action": a })).collect(),
+            None => plan["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["selectable"] == json!(true))
+                .map(|i| json!({ "id": i["id"], "action": i["action"] }))
+                .collect(),
+        };
+        self.post(
+            &format!("/api/v1/teams/{team}/import/commit"),
+            &self.root,
+            json!({ "input": input, "plan_digest": plan["plan_digest"], "decisions": decisions }),
+        )
+        .await
+    }
+}
+
+fn item<'a>(plan: &'a Value, id: &str) -> &'a Value {
+    plan["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == json!(id))
+        .unwrap_or_else(|| panic!("no item {id} in {plan}"))
+}
+
+/// The old roster took uids from the student id column; rows that share a uid exclude each
+/// other, and a capitalised username is lowered but keeps its home (§5.4).
+#[tokio::test]
+async fn import_sheet_with_uid_column() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let sheet = "Username\tYour Name\tYour Student ID\n\
+                 Alyson\tA\t5100\n\
+                 carol\tC\t\n\
+                 dave\tD\t5100\n\
+                 erin\tE\t5101\n\
+                 erin\tE2\t5102\n";
+    let input =
+        json!({ "source": "sheet", "sheet": sheet, "uid_column": "Your Student ID", "target": "account_and_user" });
+    let plan = t.preview(team, input.clone()).await;
+    assert_eq!(
+        item(&plan, "sheet:3")["classification"],
+        "invalid",
+        "no uid, not created"
+    );
+    assert_eq!(item(&plan, "sheet:4")["action"], "skip");
+    assert_eq!(item(&plan, "sheet:4")["exclusive_with"], json!(["sheet:2"]));
+
+    // Two rows of one uid cannot both be created.
+    let both = t
+        .commit(
+            team,
+            input.clone(),
+            Some(vec![("sheet:2", "create"), ("sheet:4", "create")]),
+        )
+        .await
+        .is(422);
+    assert!(
+        both.body["error"].as_str().unwrap().contains("choose one"),
+        "{}",
+        both.body
+    );
+
+    // dave instead of Alyson, and the second erin row.
+    let done = t
+        .commit(team, input, Some(vec![("sheet:4", "create"), ("sheet:6", "create")]))
+        .await
+        .ok()
+        .body;
+    assert_eq!(done["created_users"], json!(["dave", "erin"]));
+    let users = t.get(&format!("/api/v1/teams/{team}/users"), &t.root).await.ok().body;
+    let find = |name: &str| {
+        users
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["username"] == name)
+            .cloned()
+    };
+    assert_eq!(find("dave").unwrap()["uid"], 5100);
+    assert_eq!(find("erin").unwrap()["uid"], 5102);
+    assert_eq!(find("erin").unwrap()["full_name"], "E2");
+
+    // Alyson on her own: lower-case username and login, home as she spelled it.
+    let input = json!({ "source": "sheet", "sheet": "Username\tYour Student ID\nAlyson\t5103\n", "uid_column": "Your Student ID", "target": "account_and_user" });
+    let done = t.commit(team, input, None).await.ok().body;
+    assert_eq!(done["created_accounts"], json!(["alyson"]));
+    let users = t.get(&format!("/api/v1/teams/{team}/users"), &t.root).await.ok().body;
+    let alyson = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "alyson")
+        .unwrap();
+    assert_eq!(
+        (alyson["uid"].clone(), alyson["home"].clone()),
+        (json!(5103), json!("/home/Alyson"))
+    );
+
+    // The old machine spells her with a capital too: her shadow line reaches the same user.
+    let input = json!({
+        "source": "posix",
+        "passwd": "Alyson:x:5103:5103::/home/Alyson:/bin/bash\n",
+        "shadow": format!("Alyson:{SHA512_PASSWORD}:20000:0:99999:7:::\n"),
+        "group": "",
+        "target": "account_and_user",
+    });
+    let plan = t.preview(team, input.clone()).await;
+    assert_eq!(item(&plan, "passwd:1")["classification"], "conflict");
+    t.commit(team, input, Some(vec![("passwd:1", "update_password")]))
+        .await
+        .ok();
+    let users = t.get(&format!("/api/v1/teams/{team}/users"), &t.root).await.ok().body;
+    let alyson = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "alyson")
+        .unwrap();
+    assert_eq!(alyson["has_password"], true);
+}
+
+/// The roster sheet the lab kept by hand (Google Form), then the old machine's files: the
+/// second paste fills in the passwords of the people the first one created (§5.6).
+#[tokio::test]
+async fn import_sheet_then_posix() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let sheet = "Username\tYour Name\tYour Student ID\tPhone number\tLine ID\tLine Display Name\tFacebook ID\tTelegram ID\tWhatsapp ID\t電子郵件地址\tNote\t時間戳記\n\
+                 \thttps://forms.gle/example\t\t\t\t\t\t\t\t\t\t\n\
+                 alice\t王小明\tR12922001\t0912345678\talice_l\t小明\t1000123\talice_t\t無\talice@example.edu\t碩二\t2023/7/13 下午 1:32:24\n\
+                 bob\t陳大文\t\t\t\t\t\t\t\tbob@example.edu\t\t2023/7/14 上午 9:00:00\n";
+    let input = json!({ "source": "sheet", "sheet": sheet, "target": "account_and_user" });
+    let plan = t.preview(team, input.clone()).await;
+    assert_eq!(item(&plan, "sheet:2")["classification"], "invalid");
+    assert_eq!(item(&plan, "sheet:3")["uid"], 5000);
+    assert_eq!(item(&plan, "sheet:3")["creates_account"], true);
+    let done = t.commit(team, input, None).await.ok().body;
+    assert_eq!(done["created_users"], json!(["alice", "bob"]));
+    assert_eq!(done["created_accounts"], json!(["alice", "bob"]));
+
+    let users = t.get(&format!("/api/v1/teams/{team}/users"), &t.root).await.ok().body;
+    let alice = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "alice")
+        .unwrap();
+    assert_eq!(alice["student_id"], "R12922001");
+    assert_eq!(alice["extra"]["line_display_name"], "小明");
+    assert_eq!(alice["extra"].get("whatsapp_id"), None, "無 means nothing");
+    assert_eq!(alice["admin_extra"]["note"], "碩二");
+    assert_eq!(alice["admin_extra"]["submitted_at"], "2023/7/13 下午 1:32:24");
+    assert_eq!(alice["has_password"], false);
+    assert_eq!(alice["locked"], false, "no password is not locked");
+
+    // The old machine: alice had uid 5001 there, bob's account is locked on it.
+    let passwd = "root:x:0:0:root:/root:/bin/bash\n\
+                  alice:x:5001:5001:Alice:/home/alice:/bin/bash\n\
+                  bob:x:5002:5002::/home/bob:/bin/zsh\n\
+                  carol:x:5003:5003:Carol:/home/carol:/bin/bash\n";
+    let shadow = format!(
+        "root:*:20000:0:99999:7:::\nalice:{SHA512_PASSWORD}:20659:0:99999:7:::\nbob:!{SHA512_PASSWORD}:20600:0:99999:7:::\ncarol:{SHA512_PASSWORD}:20000:0:99999:7:::\n"
+    );
+    let input =
+        json!({ "source": "posix", "passwd": passwd, "shadow": shadow, "group": "", "target": "account_and_user" });
+    let plan = t.preview(team, input.clone()).await;
+    assert_eq!(item(&plan, "passwd:2")["classification"], "conflict");
+    assert_eq!(item(&plan, "passwd:2")["action"], "skip", "never overwrite unasked");
+    assert!(!plan.to_string().contains("saltsalt"), "no hash leaves the server");
+    let done = t
+        .commit(
+            team,
+            input,
+            Some(vec![
+                ("passwd:2", "update_all"),
+                ("passwd:3", "update_password"),
+                ("passwd:4", "create"),
+            ]),
+        )
+        .await
+        .is(422);
+    // alice's old uid 5001 is bob's now: bob has to move as well, or nobody does.
+    assert!(done.body["error"].as_str().unwrap().contains("bob"), "{}", done.body);
+    let done = t
+        .commit(
+            team,
+            json!({ "source": "posix", "passwd": passwd, "shadow": shadow, "group": "", "target": "account_and_user" }),
+            Some(vec![
+                ("passwd:2", "update_all"),
+                ("passwd:3", "update_all"),
+                ("passwd:4", "create"),
+            ]),
+        )
+        .await
+        .ok()
+        .body;
+    assert_eq!(done["created_users"], json!(["carol"]));
+    assert_eq!(done["updated_users"], json!(["alice", "bob"]));
+
+    let users = t.get(&format!("/api/v1/teams/{team}/users"), &t.root).await.ok().body;
+    let get = |name: &str| {
+        users
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["username"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        (get("alice")["uid"].clone(), get("alice")["gid"].clone()),
+        (json!(5001), json!(5001))
+    );
+    assert_eq!(get("alice")["full_name"], "王小明", "GECOS fills only an empty name");
+    assert_eq!(get("bob")["locked"], true);
+    assert_eq!(
+        (get("bob")["uid"].clone(), get("bob")["shell"].clone()),
+        (json!(5002), json!("/bin/zsh"))
+    );
+    // The account made from the sheet had no password; it now has alice's old one.
+    t.login("alice", "password").await;
+    t.login("carol", "password").await;
+
+    let token = t.machine_token(team, "node").await;
+    let snap = t.snapshot(&token).await;
+    let alice = snap.users.iter().find(|u| u.username == "alice").unwrap();
+    assert_eq!(alice.crypt_hash, SHA512_PASSWORD);
+    assert_eq!(alice.password_changed_days, Some(20659));
+
+    let audit = t.get("/api/v1/audit?limit=500", &t.root).await.ok().body.to_string();
+    assert!(audit.contains("import.commit"));
+    assert!(!audit.contains("saltsalt"), "no hash in the audit log");
+}
+
+#[tokio::test]
+async fn import_posix_groups_swaps_and_stale_previews() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    for (name, uid) in [("ann", 5010), ("ben", 5011)] {
+        t.post(
+            &format!("/api/v1/teams/{team}/users"),
+            &t.root,
+            json!({ "username": name, "uid": uid }),
+        )
+        .await
+        .ok();
+    }
+    // ann and ben swap uids; a new project group with members, one of them unknown.
+    let passwd = "ann:x:5011:5011::/home/ann:/bin/bash\nben:x:5010:5010::/home/ben:/bin/bash\ncid:x:5012:6501::/home/cid:/bin/bash\n";
+    let group = "speech:x:6501:ann,cid,nobody\ncid:x:5012:ann\n";
+    let input = json!({ "source": "posix", "passwd": passwd, "shadow": "", "group": group, "target": "user_only" });
+    let plan = t.preview(team, input.clone()).await;
+    assert!(item(&plan, "passwd:1")["options"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("update_all")));
+
+    // A preview goes stale when the team changes in between.
+    let stale = plan["plan_digest"].clone();
+    t.post(
+        &format!("/api/v1/teams/{team}/users"),
+        &t.root,
+        json!({ "username": "dan" }),
+    )
+    .await
+    .ok();
+    t.post(
+        &format!("/api/v1/teams/{team}/import/commit"),
+        &t.root,
+        json!({ "input": input, "plan_digest": stale, "decisions": [] }),
+    )
+    .await
+    .is(409);
+
+    // cid's primary group comes from the same batch; leaving it out is refused, whole batch.
+    t.commit(team, input.clone(), Some(vec![("passwd:3", "create")]))
+        .await
+        .is(422);
+    assert!(t
+        .get(&format!("/api/v1/teams/{team}/users"), &t.root)
+        .await
+        .body
+        .to_string()
+        .find("\"cid\"")
+        .is_none());
+
+    let done = t
+        .commit(
+            team,
+            input,
+            Some(vec![
+                ("passwd:1", "update_all"),
+                ("passwd:2", "update_all"),
+                ("passwd:3", "create"),
+                ("group:1", "create"),
+            ]),
+        )
+        .await
+        .ok()
+        .body;
+    assert_eq!(done["created_groups"], json!(["speech"]));
+    let token = t.machine_token(team, "node").await;
+    let snap = t.snapshot(&token).await;
+    let uid = |n: &str| snap.users.iter().find(|u| u.username == n).unwrap().uid;
+    assert_eq!((uid("ann"), uid("ben")), (5011, 5010), "swapped through a free uid");
+    let cid = snap.users.iter().find(|u| u.username == "cid").unwrap();
+    assert_eq!(cid.gid, 6501);
+    let members = |n: &str| snap.groups.iter().find(|g| g.name == n).unwrap().members.clone();
+    assert_eq!(members("speech"), ["ann", "cid"], "unknown members are dropped");
+    assert_eq!(members("cid"), ["ann"], "a user group's members come from its line");
+
+    // Only admins import.
+    let (_, ann) = (0, t.account("someone").await);
+    t.post(
+        &format!("/api/v1/teams/{team}/import/preview"),
+        &ann,
+        json!({ "source": "sheet", "sheet": "Username\nx\n", "target": "user_only" }),
+    )
+    .await
+    .is(403);
+}
+
+// ---- self-registration (DESIGN §2.7) ----------------------------------------------------
+
+/// Each applicant's own student / employee id, inside the test team's uid range (5000-5999)
+/// and clear of the uids that users get from 5000 up.
+fn student_id_of(username: &str) -> String {
+    let n = ["alice", "bob", "carol", "dave", "dave2", "erin", "bad"]
+        .iter()
+        .position(|u| *u == username)
+        .unwrap_or(50);
+    (5900 + n).to_string()
+}
+
+fn application(username: &str) -> Value {
+    json!({
+        "username": username, "password": format!("{username}-password"),
+        "full_name": "林小艾", "student_id": student_id_of(username), "email": format!("{username}@example.edu"),
+        "phone": "0912345678",
+        "contacts": { "line_id": "l_id", "line_display_name": "小艾", "facebook_id": "1000", "telegram_id": "t", "whatsapp_id": "w" },
+        "note": "碩一",
+    })
+}
+
+#[tokio::test]
+async fn registration_with_approval() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let url = format!("/api/v1/register/{team}");
+    t.get(&url, "").await.is(404);
+    t.post(&url, "", application("alice")).await.is(404);
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "registration_mode": "approval", "registration_code": "lab-2026" }),
+    )
+    .await
+    .ok();
+    let form = t.get(&url, "").await.ok().body;
+    assert_eq!(
+        (form["team"].clone(), form["code_required"].clone()),
+        (json!("nlplab"), json!(true))
+    );
+
+    t.post(&url, "", application("alice")).await.is(422);
+    let mut app = application("alice");
+    app["code"] = json!("lab-2026");
+    let r = t.post(&url, "", app.clone()).await.is(201);
+    assert!(r.headers.get(SET_COOKIE).is_some(), "the new account is logged in");
+    assert_eq!(r.body["request"]["status"], "pending");
+    let id = r.body["request"]["id"].as_i64().unwrap();
+    t.post(&url, "", app.clone()).await.is(409);
+    let mut bad = application("bad");
+    bad["code"] = json!("lab-2026");
+    bad["contacts"] = json!({ "icq": "1" });
+    t.post(&url, "", bad).await.is(422);
+
+    // The applicant sees the request; no user yet.
+    let alice = t.login("alice", "alice-password").await;
+    let me = t.get("/api/v1/me", &alice).await.ok().body;
+    assert_eq!(me["users"], json!([]));
+    assert_eq!(me["registrations"][0]["status"], "pending");
+    assert_eq!(me["registrations"][0]["team"], "nlplab");
+
+    let queue = t
+        .get(&format!("/api/v1/teams/{team}/registrations"), &t.root)
+        .await
+        .ok()
+        .body;
+    assert_eq!(queue[0]["detail"]["extra"]["line_display_name"], "小艾");
+    t.get(&format!("/api/v1/teams/{team}/registrations"), &alice)
+        .await
+        .is(403);
+
+    let ok = t
+        .post(
+            &format!("/api/v1/teams/{team}/registrations/{id}"),
+            &t.root,
+            json!({ "action": "approve", "username": "alice2", "uid": 5100 }),
+        )
+        .await
+        .ok()
+        .body;
+    assert_eq!(
+        (ok["username"].clone(), ok["uid"].clone()),
+        (json!("alice2"), json!(5100))
+    );
+    t.post(
+        &format!("/api/v1/teams/{team}/registrations/{id}"),
+        &t.root,
+        json!({ "action": "reject" }),
+    )
+    .await
+    .is(409);
+
+    let me = t.get("/api/v1/me", &alice).await.ok().body;
+    let u = &me["users"][0];
+    assert_eq!(u["username"], "alice2");
+    assert_eq!(u["extra"]["whatsapp_id"], "w");
+    assert_eq!(u["has_password"], true);
+    let user = t
+        .get(&format!("/api/v1/teams/{team}/users/{}", u["id"]), &t.root)
+        .await
+        .ok()
+        .body;
+    assert_eq!(user["admin_extra"]["note"], "碩一");
+    assert!(user["admin_extra"]["submitted_at"].as_str().unwrap().ends_with("UTC"));
+
+    // The password chosen when applying is the machine password.
+    let token = t.machine_token(team, "node").await;
+    let snap = t.snapshot(&token).await;
+    assert!(snap
+        .users
+        .iter()
+        .any(|u| u.username == "alice2" && u.crypt_hash.starts_with("$y$")));
+
+    // A rejection keeps the account; somebody logged in applies without a password.
+    let mut bob = application("bob");
+    bob["code"] = json!("lab-2026");
+    let id = t.post(&url, "", bob).await.is(201).body["request"]["id"]
+        .as_i64()
+        .unwrap();
+    t.post(
+        &format!("/api/v1/teams/{team}/registrations/{id}"),
+        &t.root,
+        json!({ "action": "reject", "reason": "不是本實驗室成員" }),
+    )
+    .await
+    .ok();
+    let bob = t.login("bob", "bob-password").await;
+    let me = t.get("/api/v1/me", &bob).await.ok().body;
+    assert_eq!(me["registrations"][0]["reason"], "不是本實驗室成員");
+    let all = t
+        .get(&format!("/api/v1/teams/{team}/registrations?status=all"), &t.root)
+        .await
+        .ok()
+        .body;
+    assert_eq!(all.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn registration_open_and_with_a_session() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "registration_mode": "open" }),
+    )
+    .await
+    .ok();
+    let url = format!("/api/v1/register/{team}");
+    let r = t.post(&url, "", application("carol")).await.is(201).body;
+    assert_eq!(r["request"]["status"], "approved");
+    assert!(r["user_id"].is_i64());
+    let carol = t.login("carol", "carol-password").await;
+    assert_eq!(
+        t.get("/api/v1/me", &carol).await.ok().body["users"][0]["username"],
+        "carol"
+    );
+
+    // An existing account applies with its session: no password, login unchanged.
+    let dave = t.account("dave-account").await;
+    let mut app = application("dave");
+    app.as_object_mut().unwrap().remove("password");
+    let r = t.post(&url, &dave, app).await.is(201).body;
+    assert_eq!(
+        (r["new_account"].clone(), r["request"]["login"].clone()),
+        (json!(false), json!("dave-account"))
+    );
+    t.post(&url, &dave, application("dave2")).await.is(409);
+
+    // A username somebody has is refused before an account is made.
+    t.post(&url, "", application("carol")).await.is(409);
+    let mut missing = application("erin");
+    missing["email"] = json!("");
+    t.post(&url, "", missing).await.is(422);
+    t.post(
+        "/api/v1/auth/login",
+        "",
+        json!({ "login": "erin", "password": "erin-password" }),
+    )
+    .await
+    .is(401);
+}
+
+/// §5.6: roster first then the old machine's files, or the other way round, ends in the
+/// same users (IMP-07).
+#[tokio::test]
+async fn import_orders_agree() {
+    let t = T::new().await;
+    let org = t
+        .post("/api/v1/orgs", &t.root, json!({ "name": "lab" }))
+        .await
+        .ok()
+        .id();
+    let mut teams = Vec::new();
+    for name in ["first", "second"] {
+        teams.push(
+            t.post(
+                &format!("/api/v1/orgs/{org}/teams"),
+                &t.root,
+                json!({ "name": name, "uid_ranges": [[5000, 5999]], "gid_ranges": [[6500, 6599]] }),
+            )
+            .await
+            .ok()
+            .id(),
+        );
+    }
+    let sheet = json!({ "source": "sheet", "target": "user_only",
+        "sheet": "Username\tYour Name\tLine ID\tNote\nann\t安\tann_l\t博一\nben\t班\t\t\n" });
+    let posix = json!({ "source": "posix", "target": "user_only", "group": "",
+        "passwd": "ann:x:5007:5007:Ann:/home/ann:/bin/bash\nben:x:5008:5008:Ben:/home/ben:/bin/zsh\n",
+        "shadow": format!("ann:{SHA512_PASSWORD}:20000:0:99999:7:::\nben:{SHA512_PASSWORD}:20001:0:99999:7:::\n") });
+
+    // Roster, then files with update_all (the uids go back to the old machine's).
+    t.commit(teams[0], sheet.clone(), None).await.ok();
+    t.commit(
+        teams[0],
+        posix.clone(),
+        Some(vec![("passwd:1", "update_all"), ("passwd:2", "update_all")]),
+    )
+    .await
+    .ok();
+    // Files, then roster with update.
+    t.commit(teams[1], posix, None).await.ok();
+    t.commit(
+        teams[1],
+        sheet,
+        Some(vec![("sheet:2", "update"), ("sheet:3", "update")]),
+    )
+    .await
+    .ok();
+
+    let users = |team: i64| {
+        let t = &t;
+        async move {
+            let list = t.get(&format!("/api/v1/teams/{team}/users"), &t.root).await.ok().body;
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|u| {
+                    json!([
+                        u["username"],
+                        u["uid"],
+                        u["gid"],
+                        u["home"],
+                        u["shell"],
+                        u["full_name"],
+                        u["extra"],
+                        u["admin_extra"],
+                        u["has_password"],
+                        u["locked"]
+                    ])
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let (a, b) = (users(teams[0]).await, users(teams[1]).await);
+    assert_eq!(a, b);
+    assert_eq!(a[0][1], 5007);
+    assert_eq!(a[0][5], "安", "the roster's name wins over GECOS either way");
+    assert_eq!(a[1][4], "/bin/zsh");
+}
+
+/// Bulk lock / unlock / delete / link on the user list: all or none.
+#[tokio::test]
+async fn bulk_user_actions() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let sheet = |names: &str| json!({ "source": "sheet", "sheet": format!("Username\tYour Name\n{names}"), "target": "user_only" });
+    t.commit(team, sheet("ann\tAnn\nben\tBen\n"), None).await.ok();
+    // dan's account outlives his user (§2.5): no password, no role, nobody on it.
+    t.commit(
+        team,
+        json!({ "source": "sheet", "sheet": "Username\tYour Name\ndan\tDan\n", "target": "account_and_user" }),
+        None,
+    )
+    .await
+    .ok();
+    let ids = |names: &'static [&'static str]| t.user_ids(team, names);
+    let bulk = |action: &'static str, users: Vec<Value>| t.bulk(team, action, users);
+
+    let r = bulk("lock", ids(&["ann", "ben"]).await).await.ok().body;
+    assert_eq!(r["changed"], json!(["ann", "ben"]));
+    let r = bulk("lock", ids(&["ann"]).await).await.ok().body;
+    assert_eq!(r["changed"], json!([]), "already locked");
+    let r = bulk("unlock", ids(&["ann", "ben"]).await).await.ok().body;
+    assert_eq!(r["changed"], json!(["ann", "ben"]));
+
+    bulk("delete", ids(&["dan"]).await).await.ok();
+    t.commit(team, sheet("dan\tDan\n"), None).await.ok();
+    // eve's left-over account has a password: somebody may be using it.
+    t.post(
+        &format!("/api/v1/teams/{team}/users"),
+        &t.root,
+        json!({ "username": "eve", "password": "eve-pass-123", "new_account": { "login": "eve", "display_name": "Eve" } }),
+    )
+    .await
+    .ok();
+    bulk("delete", ids(&["eve"]).await).await.ok();
+    t.commit(team, sheet("eve\tEve\n"), None).await.ok();
+
+    let refused = bulk("link", ids(&["ann", "dan", "eve"]).await).await.is(409);
+    assert!(
+        refused.body["error"].as_str().unwrap().contains("eve"),
+        "{}",
+        refused.body
+    );
+    let users = t.get(&format!("/api/v1/teams/{team}/users"), &t.root).await.ok().body;
+    assert!(
+        users.as_array().unwrap().iter().all(|u| u["account_id"].is_null()),
+        "nothing changed"
+    );
+
+    let r = bulk("link", ids(&["ann", "dan"]).await).await.ok().body;
+    assert_eq!(r["changed"], json!(["ann", "dan"]));
+    let users = t.get(&format!("/api/v1/teams/{team}/users"), &t.root).await.ok().body;
+    let linked = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|u| !u["account_id"].is_null())
+        .count();
+    assert_eq!(linked, 2);
+    let accounts = t.get("/api/v1/accounts", &t.root).await.ok().body;
+    let dans = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["login"] == "dan")
+        .count();
+    assert_eq!(dans, 1, "dan's old account is reused, not duplicated");
+
+    // Users of another team are not found.
+    let other = t
+        .post(
+            "/api/v1/orgs/1/teams",
+            &t.root,
+            json!({ "name": "other", "uid_ranges": [[7000, 7999]], "gid_ranges": [[8000, 8099]] }),
+        )
+        .await
+        .ok()
+        .body["id"]
+        .clone();
+    let r = t
+        .post(
+            &format!("/api/v1/teams/{other}/users/bulk"),
+            &t.root,
+            json!({ "action": "lock", "users": ids(&["ann"]).await }),
+        )
+        .await;
+    assert_eq!(r.status, 404, "{}", r.body);
+}
+
+impl T {
+    async fn user_ids(&self, team: i64, names: &[&str]) -> Vec<Value> {
+        let users = self
+            .get(&format!("/api/v1/teams/{team}/users"), &self.root)
+            .await
+            .ok()
+            .body;
+        names
+            .iter()
+            .map(|n| {
+                users
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|u| u["username"] == json!(n))
+                    .unwrap()["id"]
+                    .clone()
+            })
+            .collect()
+    }
+
+    async fn bulk(&self, team: i64, action: &str, users: Vec<Value>) -> Reply {
+        self.post(
+            &format!("/api/v1/teams/{team}/users/bulk"),
+            &self.root,
+            json!({ "action": action, "users": users }),
+        )
+        .await
+    }
+}
+
+/// A project's visibility sets the other_mode its volumes start with and caps it; "read
+/// only, members open their own volume below" works on a private project too (§10.2).
+#[tokio::test]
+async fn visibility_and_creating_below() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let (_, bob_s) = t.member(team, "bob").await;
+    let (_, carol_s) = t.member(team, "carol").await;
+    let tree = t.tree(team).await;
+    let groups = format!("/api/v1/teams/{team}/groups");
+    let modes = |body: &Value| -> Vec<(String, String)> {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                (
+                    v["path"].as_str().unwrap().to_string(),
+                    v["other_mode"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+
+    // public: others read and write
+    let open = t
+        .post(&groups, &alice_s, json!({ "name": "open", "visibility": "public" }))
+        .await
+        .ok();
+    assert_eq!(open.body["visibility"], "public");
+    let open = open.id();
+    let made = t
+        .post(&tree.audio, &alice_s, json!({ "name": "pub", "group": open }))
+        .await
+        .is(201);
+    assert_eq!(
+        modes(&made.body),
+        [
+            ("Dataset/Audio/pub".to_string(), "rw".to_string()),
+            ("Dataset/Audio/pub/raw".into(), "rw".into()),
+            ("Dataset/Audio/pub/preprocessed".into(), "rw".into()),
+        ]
+    );
+    let pub_top = made.body[0]["id"].as_i64().unwrap();
+    // what the template brings is never more open than the volume it is in
+    let made = t
+        .post(
+            &tree.audio,
+            &alice_s,
+            json!({ "name": "shy", "group": open, "other_mode": "ro" }),
+        )
+        .await
+        .is(201);
+    assert!(modes(&made.body).iter().all(|(_, m)| m == "ro"), "{}", made.body);
+
+    // private: nobody else; the template's "anyone may create below" becomes its members
+    let closed = t
+        .post(&groups, &alice_s, json!({ "name": "closed", "visibility": "private" }))
+        .await
+        .ok()
+        .id();
+    t.put(
+        &format!("/api/v1/groups/{closed}/members"),
+        &alice_s,
+        json!({ "users": ["alice", "bob"] }),
+    )
+    .await
+    .ok();
+    let made = t
+        .post(&tree.audio, &alice_s, json!({ "name": "priv", "group": closed }))
+        .await
+        .is(201);
+    assert!(modes(&made.body).iter().all(|(_, m)| m == "none"), "{}", made.body);
+    let top = made.body[0]["id"].clone();
+    assert_eq!(made.body[2]["child_policy"], "members");
+    let vol = format!("/api/v1/volumes/{top}");
+    let below = format!("{vol}/children");
+
+    // read only, members open their own volume below
+    let r = t
+        .patch(
+            &vol,
+            &alice_s,
+            json!({ "group_mode": "ro", "child_policy": "members", "child_owner": "creator" }),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        (
+            r.body["group_mode"].clone(),
+            r.body["child_policy"].clone(),
+            r.body["child_owner"].clone()
+        ),
+        (json!("ro"), json!("members"), json!("creator"))
+    );
+    let mine = t.post(&below, &bob_s, json!({ "name": "bob-work" })).await.is(201);
+    assert_eq!(
+        (mine.body[0]["group_mode"].clone(), mine.body[0]["other_mode"].clone()),
+        (json!("rw"), json!("none")),
+        "bob's own user group, read-write, still private"
+    );
+    assert_ne!(mine.body[0]["group_id"], json!(closed));
+    t.post(&below, &carol_s, json!({ "name": "carol" })).await.is(403);
+    // a project of somebody outside could not be reached in there
+    let carols = t.post(&groups, &carol_s, json!({ "name": "carols" })).await.ok().id();
+    t.put(
+        &format!("/api/v1/groups/{carols}/members"),
+        &carol_s,
+        json!({ "users": ["carol", "bob"] }),
+    )
+    .await
+    .ok();
+    t.put(
+        &format!("/api/v1/groups/{carols}/admins"),
+        &carol_s,
+        json!({ "users": ["bob"] }),
+    )
+    .await
+    .ok();
+    t.post(&below, &bob_s, json!({ "name": "theirs", "group": carols }))
+        .await
+        .is(422);
+    // where the place says "a project's", somebody has to name the group
+    t.patch(&vol, &alice_s, json!({ "child_owner": "project" })).await.ok();
+    t.post(&below, &bob_s, json!({ "name": "again" })).await.is(422);
+    t.patch(
+        &vol,
+        &alice_s,
+        json!({ "child_policy": "managers", "child_owner": "creator" }),
+    )
+    .await
+    .ok();
+    t.post(&below, &bob_s, json!({ "name": "again" })).await.is(403);
+
+    // nobody outside a private volume gets in, so "everyone" cannot create below it
+    t.patch(&vol, &alice_s, json!({ "child_policy": "everyone" }))
+        .await
+        .is(422);
+    // a private project stays private: others cannot be given access, not even read
+    t.patch(&vol, &alice_s, json!({ "other_mode": "ro" })).await.is(422);
+    t.post(
+        &tree.audio,
+        &alice_s,
+        json!({ "name": "leak", "group": closed, "other_mode": "ro" }),
+    )
+    .await
+    .is(422);
+
+    // making a project private brings every volume of it down to none
+    t.patch(
+        &format!("/api/v1/volumes/{pub_top}"),
+        &alice_s,
+        json!({ "child_policy": "everyone" }),
+    )
+    .await
+    .ok();
+    t.patch(
+        &format!("/api/v1/groups/{open}"),
+        &alice_s,
+        json!({ "visibility": "private" }),
+    )
+    .await
+    .ok();
+    let vols = t.get(&format!("/api/v1/groups/{open}/volumes"), &alice_s).await.ok();
+    assert!(modes(&vols.body).iter().all(|(_, m)| m == "none"), "{}", vols.body);
+    let v = t.get(&format!("/api/v1/volumes/{pub_top}"), &alice_s).await.ok();
+    assert_eq!(v.body["child_policy"], "members", "others cannot get in any more");
+    // but not while it would lock other groups out of what they keep below
+    let r = t
+        .patch(
+            &format!("/api/v1/groups/{}", tree.lab),
+            &t.root,
+            json!({ "visibility": "private" }),
+        )
+        .await
+        .is(409);
+    assert!(r.body["error"].as_str().unwrap().contains("unreachable"), "{}", r.body);
+
+    // the owner may change the visibility; a plain member may not
+    t.patch(
+        &format!("/api/v1/groups/{closed}"),
+        &bob_s,
+        json!({ "visibility": "public" }),
+    )
+    .await
+    .is(403);
+    let r = t
+        .patch(
+            &format!("/api/v1/groups/{closed}"),
+            &alice_s,
+            json!({ "visibility": "public_read" }),
+        )
+        .await
+        .ok();
+    assert_eq!(r.body["visibility"], "public_read");
+    t.post(&groups, &alice_s, json!({ "name": "bad", "visibility": "secret" }))
+        .await
+        .is(422);
+    let _ = (tree.storage, tree.dataset, tree.code);
+}
+
+/// A project made on the spot, what the admins of a group may do with its volumes, and
+/// archive, restore, forget (§10.2, §10.4).
+#[tokio::test]
+async fn projects_on_the_spot_admins_restore_and_forget() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let (_, bob_s) = t.member(team, "bob").await;
+    let (_, carol_s) = t.member(team, "carol").await;
+    let tree = t.tree(team).await;
+
+    // alice starts a project right where she creates its volume, and owns it
+    let new = json!({ "name": "Llama 3.1",
+                      "new_group": { "name": "llama-3-1", "display_name": "Llama 3.1", "visibility": "public_read" },
+                      "template": "model-weight" });
+    let made = t.post(&tree.code, &alice_s, new.clone()).await.is(201);
+    assert_eq!(names(&made.body, "path"), ["Code/Llama 3.1", "Code/Llama 3.1/adapters"]);
+    let llama = made.body[0]["group_id"].as_i64().unwrap();
+    let g = t.get(&format!("/api/v1/groups/{llama}"), &alice_s).await.ok();
+    assert_eq!(
+        (
+            g.body["name"].clone(),
+            g.body["display_name"].clone(),
+            g.body["owner"].clone()
+        ),
+        (json!("llama-3-1"), json!("Llama 3.1"), json!("alice"))
+    );
+    assert_eq!(g.body["members"], json!(["alice"]));
+    // nothing is left behind when the volume cannot be made
+    t.post(&tree.code, &alice_s, new).await.is(409);
+    t.post(
+        &tree.code,
+        &alice_s,
+        json!({ "name": "x", "group": llama, "new_group": { "name": "both" } }),
+    )
+    .await
+    .is(422);
+    let taken = json!({ "name": "Llama 3.1", "new_group": { "name": "second-try" } });
+    t.post(&tree.code, &alice_s, taken).await.is(409);
+    let all = t.get(&format!("/api/v1/teams/{team}/groups"), &alice_s).await.ok();
+    assert!(!names(&all.body, "name").contains(&"second-try".to_string()));
+    let top = made.body[0]["id"].as_i64().unwrap();
+    let adapters = made.body[1]["id"].as_i64().unwrap();
+    let vol = format!("/api/v1/volumes/{top}");
+
+    // everybody opens their own volume below adapters; it is theirs, not the project owner's
+    let mine = t
+        .post(
+            &format!("/api/v1/volumes/{adapters}/children"),
+            &carol_s,
+            json!({ "name": "carol-lora" }),
+        )
+        .await
+        .is(201);
+    let cid = mine.body[0]["id"].as_i64().unwrap();
+    assert_eq!(
+        (mine.body[0]["group_mode"].clone(), mine.body[0]["other_mode"].clone()),
+        (json!("rw"), json!("ro")),
+        "carol's own user group, read-write"
+    );
+    t.delete(&format!("/api/v1/volumes/{cid}"), &alice_s).await.is(403);
+    t.delete(&format!("/api/v1/volumes/{cid}"), &carol_s).await.is(204);
+    t.post(
+        &format!("/api/v1/volumes/{adapters}/children"),
+        &carol_s,
+        json!({ "name": "carol-lora" }),
+    )
+    .await
+    .is(409);
+    let restore = format!("/api/v1/volumes/{cid}/restore");
+    t.post(&restore, &alice_s, json!({})).await.is(403);
+    let back = t.post(&restore, &carol_s, json!({})).await.ok();
+    assert_eq!(back.body["archived_at"], Value::Null);
+    t.post(&restore, &carol_s, json!({})).await.is(409);
+    // forgetting: only an archived record, only by a team admin; the name is free again
+    let record = format!("/api/v1/volumes/{cid}/record");
+    t.delete(&record, &t.root).await.is(409);
+    t.delete(&format!("/api/v1/volumes/{cid}"), &carol_s).await.is(204);
+    t.delete(&record, &carol_s).await.is(403);
+    t.delete(&record, &t.root).await.is(204);
+    t.get(&format!("/api/v1/volumes/{cid}"), &t.root).await.is(404);
+    t.post(
+        &format!("/api/v1/volumes/{adapters}/children"),
+        &carol_s,
+        json!({ "name": "carol-lora" }),
+    )
+    .await
+    .is(201);
+
+    // an admin of the group does what its owner does with volumes, short of handing them over
+    t.put(
+        &format!("/api/v1/groups/{llama}/members"),
+        &alice_s,
+        json!({ "users": ["alice", "bob", "carol"] }),
+    )
+    .await
+    .ok();
+    let more = json!({ "name": "Llama tools", "group": llama });
+    t.post(&tree.code, &bob_s, more.clone()).await.is(403);
+    t.put(
+        &format!("/api/v1/groups/{llama}/admins"),
+        &alice_s,
+        json!({ "users": ["bob"] }),
+    )
+    .await
+    .ok();
+    t.post(&tree.code, &carol_s, more.clone()).await.is(403);
+    let tools = t.volume(&tree.code, &bob_s, more).await;
+    let tools = format!("/api/v1/volumes/{tools}");
+    t.patch(&tools, &carol_s, json!({ "group_mode": "ro" })).await.is(403);
+    let r = t
+        .patch(&tools, &bob_s, json!({ "group_mode": "ro", "child_policy": "members" }))
+        .await
+        .ok();
+    assert_eq!(r.body["child_policy"], "members");
+    let bobs = t.get(&format!("/api/v1/teams/{team}/groups"), &bob_s).await.ok();
+    let bobs = bobs
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "bob")
+        .unwrap()["id"]
+        .clone();
+    t.patch(&tools, &bob_s, json!({ "group": bobs })).await.is(403);
+    t.post(
+        &format!("{vol}/children"),
+        &bob_s,
+        json!({ "name": "notes", "group": llama }),
+    )
+    .await
+    .is(201);
+    t.delete(&tools, &bob_s).await.is(204);
+    t.post(&format!("{tools}/restore"), &carol_s, json!({})).await.is(403);
+    t.post(&format!("{tools}/restore"), &bob_s, json!({})).await.ok();
+    // giving an archived volume to another group is a team admin's
+    t.delete(&tools, &bob_s).await.is(204);
+    t.post(&format!("{tools}/restore"), &alice_s, json!({ "group": bobs }))
+        .await
+        .is(403);
+    let moved = t
+        .post(&format!("{tools}/restore"), &t.root, json!({ "group": bobs }))
+        .await
+        .ok();
+    assert_eq!(moved.body["group_id"], bobs);
+    let _ = (tree.storage, tree.lab, tree.dataset, tree.audio);
+}
+
+/// Creating below is its own permission: writable is not enough, and "everyone" drops to
+/// members when others can no longer get in (DESIGN §10.2).
+#[tokio::test]
+async fn creating_below_is_apart_from_write() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let (_, bob_s) = t.member(team, "bob").await;
+    let tree = t.tree(team).await;
+    let proj = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &alice_s,
+            json!({ "name": "proj" }),
+        )
+        .await
+        .ok()
+        .id();
+    t.put(
+        &format!("/api/v1/groups/{proj}/members"),
+        &alice_s,
+        json!({ "users": ["alice", "bob"] }),
+    )
+    .await
+    .ok();
+    let made = t
+        .post(&tree.code, &alice_s, json!({ "name": "Trainer", "group": proj }))
+        .await
+        .is(201);
+    let top = made.body[0]["id"].as_i64().unwrap();
+    let vol = format!("/api/v1/volumes/{top}");
+    let child = format!("{vol}/children");
+    assert_eq!(
+        (made.body[0]["group_mode"].clone(), made.body[0]["child_policy"].clone()),
+        (json!("rw"), json!("managers"))
+    );
+
+    // bob may write here, but only mkdir: no volume of his own without the box
+    t.post(&child, &bob_s, json!({ "name": "bob-exp" })).await.is(403);
+    t.patch(
+        &vol,
+        &alice_s,
+        json!({ "child_policy": "members", "child_owner": "creator" }),
+    )
+    .await
+    .ok();
+    let c = t.post(&child, &bob_s, json!({ "name": "bob-exp" })).await.is(201);
+    assert_ne!(c.body[0]["group_id"], json!(proj), "bob's own user group");
+    // a member is not somebody who speaks for the project
+    t.post(&child, &bob_s, json!({ "name": "for-proj", "group": proj }))
+        .await
+        .is(403);
+
+    // everyone, then others lose their way in: back to members
+    let r = t
+        .patch(&vol, &alice_s, json!({ "child_policy": "everyone" }))
+        .await
+        .ok();
+    assert_eq!(r.body["child_policy"], "everyone");
+    let r = t.patch(&vol, &alice_s, json!({ "other_mode": "none" })).await.ok();
+    assert_eq!(
+        (r.body["child_policy"].clone(), r.body["child_owner"].clone()),
+        (json!("members"), json!("creator"))
+    );
+    t.patch(&vol, &alice_s, json!({ "child_policy": "everyone" }))
+        .await
+        .is(422);
+    // read only stays apart from it too
+    let r = t
+        .patch(
+            &vol,
+            &alice_s,
+            json!({ "group_mode": "ro", "child_policy": "managers" }),
+        )
+        .await
+        .ok();
+    assert_eq!(r.body["child_policy"], "managers");
+    let _ = (tree.storage, tree.lab, tree.dataset, tree.audio);
+}
+
+/// Jobs on the NAS (§10.8): who may ask for a repair or an import, one at a time per
+/// volume, and the machine's side: claim, progress, cancel, finish.
+#[tokio::test]
+async fn volume_jobs() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let (_, bob_s) = t.member(team, "bob").await;
+    let tree = t.tree(team).await;
+    let machine = t.machine_token(team, "portal").await;
+    let proj = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &alice_s,
+            json!({ "name": "proj" }),
+        )
+        .await
+        .ok()
+        .id();
+    t.put(
+        &format!("/api/v1/groups/{proj}/members"),
+        &alice_s,
+        json!({ "users": ["alice", "bob"] }),
+    )
+    .await
+    .ok();
+    let vol = t
+        .volume(&tree.code, &alice_s, json!({ "name": "Trainer", "group": proj }))
+        .await;
+    let jobs = format!("/api/v1/volumes/{vol}/jobs");
+    let claim = "/sync/v1/jobs/claim";
+
+    t.post(claim, &machine, json!({})).await.is(204);
+    t.post(claim, &alice_s, json!({})).await.is(401);
+
+    // a repair: the volume's managers; one job at a time
+    t.post(&jobs, &bob_s, json!({ "kind": "repair" })).await.is(403);
+    t.post(&jobs, &alice_s, json!({ "kind": "repair", "source": "/x" }))
+        .await
+        .is(422);
+    let job = t.post(&jobs, &alice_s, json!({ "kind": "repair" })).await.is(201);
+    assert_eq!(job.body["status"], "queued");
+    let id = job.id();
+    t.post(&jobs, &alice_s, json!({ "kind": "repair" })).await.is(409);
+    // moving somebody's old directory in is a team admin's
+    let old = json!({ "kind": "import", "source": "/mnt/old/trainer" });
+    t.post(&jobs, &alice_s, old.clone()).await.is(403);
+    t.post(&jobs, &t.root, old.clone()).await.is(409);
+
+    // the machine takes it, and takes it again after a restart
+    let order = t.post(claim, &machine, json!({})).await.ok();
+    assert_eq!(
+        (
+            order.body["id"].clone(),
+            order.body["kind"].clone(),
+            order.body["path"].clone()
+        ),
+        (json!(id), json!("repair"), json!("Code/Trainer"))
+    );
+    assert_eq!(t.post(claim, &machine, json!({})).await.ok().body["id"], json!(id));
+    let progress = format!("/sync/v1/jobs/{id}/progress");
+    let ack = t
+        .post(&progress, &machine, json!({ "scanned": 10, "changed": 4 }))
+        .await
+        .ok();
+    assert_eq!(ack.body["cancel"], false);
+    let seen = t.get(&jobs, &bob_s).await.ok();
+    assert_eq!(
+        (
+            seen.body["jobs"][0]["status"].clone(),
+            seen.body["jobs"][0]["scanned"].clone(),
+            seen.body["jobs"][0]["changed"].clone()
+        ),
+        (json!("running"), json!(10), json!(4))
+    );
+    // somebody else's machine has no business with it
+    let (_, other_team) = {
+        let org = t
+            .post("/api/v1/orgs", &t.root, json!({ "name": "other" }))
+            .await
+            .ok()
+            .id();
+        let team = t
+            .post(
+                &format!("/api/v1/orgs/{org}/teams"),
+                &t.root,
+                json!({ "name": "others", "uid_ranges": [[7000, 7099]], "gid_ranges": [[7500, 7599]] }),
+            )
+            .await
+            .ok()
+            .id();
+        (org, team)
+    };
+    let stranger = t.machine_token(other_team, "elsewhere").await;
+    t.post(&progress, &stranger, json!({ "scanned": 0, "changed": 0 }))
+        .await
+        .is(404);
+    let second = t.machine_token(team, "node02").await;
+    t.post(&progress, &second, json!({ "scanned": 0, "changed": 0 }))
+        .await
+        .is(409);
+    t.post(claim, &second, json!({})).await.is(204);
+
+    // stopping a running job: it hears so at its next report
+    t.delete(&format!("/api/v1/jobs/{id}"), &bob_s).await.is(403);
+    let r = t.delete(&format!("/api/v1/jobs/{id}"), &alice_s).await.ok();
+    assert_eq!(
+        (r.body["status"].clone(), r.body["cancel_requested"].clone()),
+        (json!("running"), json!(true))
+    );
+    let ack = t
+        .post(&progress, &machine, json!({ "scanned": 12, "changed": 5 }))
+        .await
+        .ok();
+    assert_eq!(ack.body["cancel"], true);
+    let finish = format!("/sync/v1/jobs/{id}/finish");
+    t.post(
+        &finish,
+        &machine,
+        json!({ "ok": false, "scanned": 12, "changed": 5, "message": "stopped on request" }),
+    )
+    .await
+    .is(204);
+    t.post(&finish, &machine, json!({ "ok": true, "scanned": 0, "changed": 0 }))
+        .await
+        .is(409);
+    let seen = t.get(&jobs, &alice_s).await.ok();
+    assert_eq!(seen.body["jobs"][0]["status"], "cancelled");
+    t.delete(&format!("/api/v1/jobs/{id}"), &alice_s).await.is(409);
+
+    // an import: only a directory outside the storage (it is /mnt/pool), spelled out
+    for bad in [
+        "old/trainer",
+        "/",
+        "/mnt",
+        "/mnt/pool",
+        "/mnt/pool/Code",
+        "/mnt/old/../pool",
+    ] {
+        t.post(&jobs, &t.root, json!({ "kind": "import", "source": bad }))
+            .await
+            .is(422);
+    }
+    t.post(&jobs, &t.root, json!({ "kind": "import" })).await.is(422);
+    let job = t
+        .post(
+            &jobs,
+            &t.root,
+            json!({ "kind": "import", "source": "/mnt/old//trainer/" }),
+        )
+        .await
+        .is(201);
+    assert_eq!(
+        (job.body["source"].clone(), job.body["mode"].clone()),
+        (json!("/mnt/old/trainer"), json!("contents"))
+    );
+    // a queued job is simply dropped
+    let r = t.delete(&format!("/api/v1/jobs/{}", job.id()), &t.root).await.ok();
+    assert_eq!(r.body["status"], "cancelled");
+    t.post(claim, &machine, json!({})).await.is(204);
+    let job = t
+        .post(
+            &jobs,
+            &t.root,
+            json!({ "kind": "import", "source": "/mnt/old/trainer", "mode": "folder" }),
+        )
+        .await
+        .is(201);
+    let order = t.post(claim, &second, json!({})).await.ok();
+    assert_eq!(
+        (order.body["source"].clone(), order.body["mode"].clone()),
+        (json!("/mnt/old/trainer"), json!("folder"))
+    );
+    t.post(
+        &format!("/sync/v1/jobs/{}/finish", job.id()),
+        &second,
+        json!({ "ok": false, "scanned": 1, "changed": 0, "problems": ["trainer: the volume already has this name"] }),
+    )
+    .await
+    .is(204);
+    let seen = t.get(&jobs, &alice_s).await.ok();
+    assert_eq!(
+        (
+            seen.body["jobs"][0]["status"].clone(),
+            seen.body["jobs"][0]["problems"][0].clone()
+        ),
+        (json!("failed"), json!("trainer: the volume already has this name"))
+    );
+    assert_eq!(seen.body["jobs"].as_array().unwrap().len(), 3);
+
+    // mount points are a list of their own; one that covers no storage does nothing, and a
+    // volume's managers move their own directories in once one covers the storage
+    let mounts = format!("/api/v1/teams/{team}/mounts");
+    let share = |path: &str| json!({ "nfs_host": "10.0.0.7", "nfs_path": path });
+    t.post(&mounts, &alice_s, share("/mnt")).await.is(403);
+    // not a team admin's either: it says what the portal's side mounts
+    let team_admin = t.account("ta").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["ta"] }),
+    )
+    .await
+    .ok();
+    t.post(&mounts, &team_admin, share("/mnt")).await.is(403);
+    for bad in ["mnt", "/mnt/../etc", "/"] {
+        t.post(&mounts, &t.root, share(bad)).await.is(422);
+    }
+    t.post(&mounts, &t.root, json!({ "nfs_host": "nas07", "nfs_path": "/mnt" }))
+        .await
+        .is(422);
+    // beside the storage, the storage itself, another NAS: allowed, and no use
+    for idle in ["/elsewhere", "/mnt/pool", "/mnt/pool/Code"] {
+        t.post(&mounts, &t.root, share(idle)).await.is(201);
+    }
+    t.post(&mounts, &t.root, json!({ "nfs_host": "10.0.0.8", "nfs_path": "/mnt" }))
+        .await
+        .is(201);
+    let st = format!("/api/v1/storages/{}", tree.storage);
+    assert_eq!(t.get(&st, &alice_s).await.ok().body["mount_path"], Value::Null);
+    t.post(&jobs, &alice_s, old.clone()).await.is(403);
+    let m = t.post(&mounts, &t.root, share("/mnt//")).await.is(201);
+    assert_eq!(m.body["nfs_path"], "/mnt");
+    t.post(&mounts, &t.root, share("/mnt")).await.is(409);
+    assert_eq!(t.get(&mounts, &alice_s).await.ok().body.as_array().unwrap().len(), 5);
+    assert_eq!(t.get(&st, &alice_s).await.ok().body["mount_path"], "/mnt");
+    // machines get the list with the volumes, and hear of a change like of any other
+    let nodes = t.get("/sync/v1/nodes", &machine).await.ok();
+    let listed = nodes.body["mounts"].as_array().unwrap();
+    assert_eq!(listed.len(), 5);
+    assert!(listed.contains(&json!({ "nfs_host": "10.0.0.7", "nfs_path": "/mnt" })));
+    let before = nodes.body["serial"].as_u64().unwrap();
+    let extra = t.post(&mounts, &t.root, share("/srv")).await.is(201);
+    let after = t.get("/sync/v1/nodes", &machine).await.ok().body["serial"]
+        .as_u64()
+        .unwrap();
+    assert!(after > before);
+    t.delete(&format!("/api/v1/mounts/{}", extra.id()), &t.root)
+        .await
+        .is(204);
+    assert!(
+        t.get("/sync/v1/nodes", &machine).await.ok().body["serial"]
+            .as_u64()
+            .unwrap()
+            > after
+    );
+    t.post(&jobs, &bob_s, old.clone()).await.is(403);
+    for bad in ["/elsewhere/trainer", "/mnt", "/mnt/pool/Code/x"] {
+        t.post(&jobs, &alice_s, json!({ "kind": "import", "source": bad }))
+            .await
+            .is(422);
+    }
+    let mine = t.post(&jobs, &alice_s, old.clone()).await.is(201);
+    let alice_uid = t.get("/api/v1/me", &alice_s).await.ok().body["users"][0]["uid"].clone();
+    assert_eq!(mine.body["owner_uid"], alice_uid);
+    let order = t.post(claim, &machine, json!({})).await.ok();
+    assert_eq!(order.body["owner_uid"], alice_uid);
+    t.delete(&format!("/api/v1/jobs/{}", mine.id()), &bob_s).await.is(403);
+    t.delete(&format!("/api/v1/jobs/{}", mine.id()), &alice_s).await.ok();
+    t.post(
+        &format!("/sync/v1/jobs/{}/finish", mine.id()),
+        &machine,
+        json!({ "ok": false, "scanned": 0, "changed": 0 }),
+    )
+    .await
+    .is(204);
+    // a team admin is not held to that place, nor to their own directories
+    let any = t
+        .post(
+            &jobs,
+            &t.root,
+            json!({ "kind": "import", "source": "/elsewhere/trainer" }),
+        )
+        .await
+        .is(201);
+    assert_eq!(any.body["owner_uid"], Value::Null);
+    t.delete(&format!("/api/v1/jobs/{}", any.id()), &t.root).await.ok();
+    // without the mount point it is the team admin's alone again
+    t.delete(&format!("/api/v1/mounts/{}", m.id()), &alice_s).await.is(403);
+    t.delete(&format!("/api/v1/mounts/{}", m.id()), &team_admin)
+        .await
+        .is(403);
+    assert_eq!(t.get(&mounts, &team_admin).await.ok().body.as_array().unwrap().len(), 5);
+    t.delete(&format!("/api/v1/mounts/{}", m.id()), &t.root).await.is(204);
+    t.post(&jobs, &alice_s, old.clone()).await.is(403);
+
+    // an archived volume takes no jobs, and one waiting for it is dropped
+    t.post(&jobs, &alice_s, json!({ "kind": "repair" })).await.is(201);
+    t.delete(&format!("/api/v1/volumes/{vol}"), &alice_s).await.is(204);
+    t.post(claim, &machine, json!({})).await.is(204);
+    assert_eq!(t.get(&jobs, &alice_s).await.ok().body["jobs"][0]["status"], "cancelled");
+    t.post(&jobs, &alice_s, json!({ "kind": "repair" })).await.is(409);
+    let _ = (tree.storage, tree.lab, tree.dataset, tree.audio);
+}
+
+/// Looking into a directory of the NAS (§10.10): the page's question waits for the machine,
+/// which is told whose eyes to look with; the portal adds what it knows about the entries.
+#[tokio::test]
+async fn file_listings_go_through_the_machine() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let tree = t.tree(team).await;
+    let machine = t.machine_token(team, "portal").await;
+    let outsider = t.account("out").await;
+    let mount = t
+        .post(
+            &format!("/api/v1/teams/{team}/mounts"),
+            &t.root,
+            json!({ "nfs_host": "10.0.0.7", "nfs_path": "/mnt" }),
+        )
+        .await
+        .is(201)
+        .id();
+    let files = format!("/api/v1/mounts/{mount}/files");
+
+    // nobody to ask
+    let r = t.get(&files, &alice_s).await.is(503);
+    assert_eq!(r.body["code"], "offline");
+    t.get(&files, &outsider).await.is(403);
+    t.get(&format!("{files}?path=../etc"), &alice_s).await.is(422);
+    t.post("/sync/v1/files/claim", &alice_s, json!({})).await.is(401);
+    t.post("/sync/v1/files/claim", &machine, json!({})).await.is(204);
+
+    // the machine waits; alice asks; the machine answers what it found
+    let answer = |entries: Value| {
+        let (t, machine) = (&t, machine.clone());
+        async move {
+            let order = t
+                .post("/sync/v1/files/claim?wait=5", &machine, json!({}))
+                .await
+                .ok()
+                .body;
+            let reply = json!({ "entries": entries, "total": 7 });
+            t.post(&format!("/sync/v1/files/{}", order["id"]), &machine, reply)
+                .await
+                .is(204);
+            order
+        }
+    };
+    let entry = |name: &str, kind: &str, uid: u64, gid: u64| json!({ "name": name, "kind": kind, "size": 3, "mtime": 1_700_000_000, "uid": uid, "gid": gid, "mode": 0o2775 });
+    let dataset = format!("{files}?path=pool//Dataset/");
+    let (seen, order) = tokio::join!(
+        t.get(&dataset, &alice_s),
+        answer(json!([
+            entry("Audio", "dir", 0, 6500),
+            entry("stray", "dir", 5000, 4321),
+            entry("README", "file", 5000, 6500)
+        ]))
+    );
+    assert_eq!(
+        (
+            order["nfs_host"].clone(),
+            order["nfs_path"].clone(),
+            order["uid"].clone()
+        ),
+        (json!("10.0.0.7"), json!("/mnt/pool/Dataset"), json!(5000))
+    );
+    assert!(order["gids"].as_array().unwrap().contains(&json!(5000)));
+    let seen = seen.ok().body;
+    assert_eq!(
+        (
+            seen["zone"].clone(),
+            seen["path"].clone(),
+            seen["storage"]["name"].clone(),
+            seen["volume"]["name"].clone()
+        ),
+        (
+            json!("managed"),
+            json!("pool/Dataset"),
+            json!("nas07"),
+            json!("Dataset")
+        )
+    );
+    assert_eq!(
+        (seen["total"].clone(), seen["truncated"].clone()),
+        (json!(7), json!(true))
+    );
+    let rows = seen["entries"].as_array().unwrap();
+    // a volume, a plain directory beside it, a file; with the names behind the numbers
+    assert_eq!(
+        (
+            rows[0]["volume"]["name"].clone(),
+            rows[0]["volume"]["group_label"].clone(),
+            rows[0]["group"].clone()
+        ),
+        (json!("Audio"), json!("lab-admin"), json!("lab-admin"))
+    );
+    assert_eq!(
+        (
+            rows[1]["volume"].clone(),
+            rows[1]["owner"].clone(),
+            rows[1]["group"].clone()
+        ),
+        (Value::Null, json!("alice"), Value::Null)
+    );
+    assert_eq!(rows[2].get("volume"), None);
+    assert_eq!(
+        (seen["me"]["uid"].clone(), seen["me"]["admin"].clone()),
+        (json!(5000), json!(false))
+    );
+
+    // outside the storage nothing is managed, but the storage itself is pointed out; an
+    // admin is not held to their own permissions
+    let (seen, order) = tokio::join!(
+        t.get(&files, &t.root),
+        answer(json!([entry("old", "dir", 5000, 5000), entry("pool", "dir", 0, 0)]))
+    );
+    assert_eq!(
+        (order["nfs_path"].clone(), order["uid"].clone()),
+        (json!("/mnt"), Value::Null)
+    );
+    let seen = seen.ok().body;
+    assert_eq!(
+        (seen["zone"].clone(), seen["path"].clone(), seen["storage"].clone()),
+        (json!("unmanaged"), json!(""), Value::Null)
+    );
+    assert_eq!(
+        (
+            seen["entries"][0]["storage"].clone(),
+            seen["entries"][1]["storage"]["name"].clone()
+        ),
+        (Value::Null, json!("nas07"))
+    );
+    // what the machine could not list comes back as it said it
+    let refused = async {
+        let order = t
+            .post("/sync/v1/files/claim?wait=5", &machine, json!({}))
+            .await
+            .ok()
+            .body;
+        let reply = json!({ "code": "denied", "message": "you may not list this directory" });
+        t.post(&format!("/sync/v1/files/{}", order["id"]), &machine, reply)
+            .await
+            .is(204);
+    };
+    let old = format!("{files}?path=old");
+    let (seen, ()) = tokio::join!(t.get(&old, &alice_s), refused);
+    assert_eq!(seen.ok().body["code"], "denied");
+    t.post("/sync/v1/files/424242", &machine, json!({})).await.is(204);
+
+    // the places a project's volume goes: for the "import into a new volume" choice
+    let open = t
+        .get(&format!("/api/v1/storages/{}/volumes?open=1", tree.storage), &alice_s)
+        .await
+        .ok();
+    assert_eq!(names(&open.body["items"], "path"), ["Code", "Dataset/Audio"]);
+
+    // an import that is followed by a repair once it is done
+    let vol = t
+        .volume(
+            &tree.code,
+            &alice_s,
+            json!({ "name": "Mine", "new_group": { "name": "mine" } }),
+        )
+        .await;
+    let jobs = format!("/api/v1/volumes/{vol}/jobs");
+    t.post(&jobs, &alice_s, json!({ "kind": "repair", "then_repair": true }))
+        .await
+        .is(422);
+    let job = t
+        .post(
+            &jobs,
+            &alice_s,
+            json!({ "kind": "import", "source": "/mnt/old/mine", "then_repair": true }),
+        )
+        .await
+        .is(201);
+    assert_eq!(
+        (job.body["then_repair"].clone(), job.body["owner_uid"].clone()),
+        (json!(true), json!(5000))
+    );
+    let order = t.post("/sync/v1/jobs/claim", &machine, json!({})).await.ok();
+    t.post(
+        &format!("/sync/v1/jobs/{}/finish", order.body["id"]),
+        &machine,
+        json!({ "ok": true, "scanned": 2, "changed": 2 }),
+    )
+    .await
+    .is(204);
+    let list = t.get(&jobs, &alice_s).await.ok();
+    assert_eq!(
+        (
+            list.body["jobs"][0]["kind"].clone(),
+            list.body["jobs"][0]["status"].clone(),
+            list.body["jobs"][1]["status"].clone()
+        ),
+        (json!("repair"), json!("queued"), json!("done"))
+    );
+    let _ = (tree.lab, tree.dataset, tree.audio);
+}
+
+/// What a node being installed fetches, without a session (DESIGN §6.1).
+#[tokio::test]
+async fn node_install_files() {
+    let t = T::new().await;
+    let script = t.get("/install/node.sh", "").await.ok();
+    assert!(script.text.contains("portal-agent sync --dry-run"), "{}", script.text);
+    let unit = t.get("/install/account-agent.service", "").await.ok();
+    assert!(unit.text.contains("ExecStart=/usr/local/bin/portal-agent sync"));
+    t.get("/install/account-agent.timer", "").await.ok();
+    t.get("/install/SHA256SUMS", "").await.ok();
+    // Only the three known names; nothing else in or outside the directory.
+    t.get("/install/files/passwd", "").await.is(404);
+    t.get("/install/files/..%2Fportal.db", "").await.is(404);
+    let info = t.get("/api/v1/install", "").await.ok();
+    assert!(info.body["files"].is_object());
+}
+
+/// The student / employee id: required, a number inside the uid ranges, nobody else's id or
+/// uid; on approval it becomes the uid (DESIGN §2.6).
+#[tokio::test]
+async fn student_ids() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let users = format!("/api/v1/teams/{team}/users");
+    // bob: uid 5000, id 5000
+    let bob = t.post(&users, &t.root, json!({ "username": "bob" })).await.ok();
+    assert_eq!(
+        (bob.body["uid"].clone(), bob.body["student_id"].clone()),
+        (json!(5000), json!("5000"))
+    );
+    // by hand: required, a number, in range, not taken
+    for (sid, status) in [("", 422), ("R12922001", 422), ("4999", 422), ("5000", 409)] {
+        let r = t
+            .post(&users, &t.root, json!({ "username": "zed", "student_id": sid }))
+            .await;
+        assert_eq!(r.status, status, "{sid}: {}", r.body);
+    }
+    // an id is kept for its owner: the next automatic uid skips it
+    let carol = t
+        .post(&users, &t.root, json!({ "username": "carol", "student_id": "5001" }))
+        .await
+        .ok();
+    assert_eq!(carol.body["uid"], 5001);
+    let dan = t
+        .post(&users, &t.root, json!({ "username": "dan", "student_id": "5100" }))
+        .await
+        .ok();
+    assert_eq!(dan.body["uid"], 5100, "the id is the uid unless one is given");
+    let eve = t
+        .post(
+            &users,
+            &t.root,
+            json!({ "username": "eve", "student_id": "5200", "uid": 5002 }),
+        )
+        .await
+        .ok();
+    assert_eq!(eve.body["uid"], 5002);
+    let erin = t.post(&users, &t.root, json!({ "username": "erin" })).await.ok();
+    assert_eq!(erin.body["uid"], 5003);
+    // an automatic uid skips numbers kept as somebody's id
+    let fred = t
+        .call(
+            "POST",
+            &users,
+            &t.root,
+            json!({ "username": "fred", "student_id": "5004", "uid": 5010 }),
+        )
+        .await;
+    assert_eq!(fred.status, 201);
+    let gus = t
+        .call(
+            "POST",
+            &users,
+            &t.root,
+            json!({ "username": "gus", "student_id": "5300", "uid": 5005 }),
+        )
+        .await;
+    assert_eq!(gus.status, 201);
+    t.patch(&format!("{users}/{}", gus.id()), &t.root, json!({ "student_id": "x" }))
+        .await
+        .is(422);
+
+    // editing: a changed id is checked, an unchanged or empty-from-import one is not
+    let dan_url = format!("{users}/{}", dan.id());
+    t.patch(&dan_url, &t.root, json!({ "student_id": "5001" }))
+        .await
+        .is(409);
+    t.patch(&dan_url, &t.root, json!({ "student_id": "" })).await.is(422);
+    t.patch(&dan_url, &t.root, json!({ "student_id": "5100", "full_name": "Dan" }))
+        .await
+        .ok();
+    let sheet = json!({ "source": "sheet", "sheet": "Username\tYour Name\nfay\tFay\n", "target": "user_only" });
+    t.commit(team, sheet, None).await.ok();
+    let list = t.get(&users, &t.root).await.ok().body;
+    let fay = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "fay")
+        .unwrap()["id"]
+        .clone();
+    t.patch(&format!("{users}/{fay}"), &t.root, json!({ "full_name": "Fay Lin" }))
+        .await
+        .ok();
+
+    // registration: the same checks, plus requests still waiting; approval takes it as uid
+    let url = format!("/api/v1/register/{team}");
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "registration_mode": "approval" }),
+    )
+    .await
+    .ok();
+    let mut app = application("grace");
+    app["student_id"] = json!("5100");
+    t.post(&url, "", app.clone()).await.is(409);
+    app["student_id"] = json!("6000");
+    t.post(&url, "", app.clone()).await.is(422);
+    app["student_id"] = json!("5555");
+    let r = t.post(&url, "", app.clone()).await.is(201);
+    let request = r.body["request"]["id"].as_i64().unwrap();
+    let mut other = application("henry");
+    other["student_id"] = json!("5555");
+    t.post(&url, "", other).await.is(409);
+    let done = t
+        .post(
+            &format!("/api/v1/teams/{team}/registrations/{request}"),
+            &t.root,
+            json!({ "action": "approve" }),
+        )
+        .await
+        .ok();
+    assert_eq!(done.body["uid"], 5555);
+}
