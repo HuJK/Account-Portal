@@ -263,8 +263,8 @@ function checkGroupId(id) {
 }
 
 // What a project is for and how much it may use (DESIGN §2.9). In the forms the quota is in
-// GB and 0 means no limit; a new project gets 100 GB.
-const DEFAULT_QUOTA_GB = 100;
+// GB and 0 means no limit; a new project gets 1 TB, a person's own group 100 GB.
+const DEFAULT_QUOTA_GB = 1024;
 const quotaText = (bytes) => (bytes ? sizeText(bytes) : tr('不限', 'no limit'));
 const quotaBytes = (v) => {
   const n = v == null || v === '' ? DEFAULT_QUOTA_GB : Number(v);
@@ -275,7 +275,7 @@ const descriptionField = (value = '') => ({ name: 'description', label: tr('用�
   hint: tr('這個專案做什麼、要放哪些資料；審核的人會看到', 'What the project does and what data it will hold; whoever approves it reads this') });
 const quotaField = (bytes, hint) => ({ name: 'quota', label: tr('容量上限（GB）', 'Quota (GB)'), type: 'number',
   value: bytes == null ? DEFAULT_QUOTA_GB : Math.round((bytes / 1024 ** 3) * 100) / 100,
-  hint: hint ?? tr('預設 100（100 GB）；0 = 不限', 'Default 100 (100 GB); 0 = no limit') });
+  hint: hint ?? tr('預設 1024（1 TB）；0 = 不限', 'Default 1024 (1 TB); 0 = no limit') });
 const GROUP_NAME_FIELDS = [
   { name: 'display_name', label: tr('名稱', 'Name'), required: true, wide: true, hint: tr('可以有大寫、空白、. 與中文', 'May contain capitals, spaces, . and non-Latin text') },
   { name: 'name', label: 'id', required: true, wide: true, hint: tr('節點上的群組名稱，建立後只有 team admin 能改。打名稱時自動產生，也可以自己改',
@@ -724,7 +724,7 @@ async function pageHome() {
     ...quotas.filter((q) => q.rows.length).map((q) => panel(tr('我的用量', 'My usage'), { flush: true,
       sub: h('span', null, mono(`${q.mount.nfs_host}:${q.mount.nfs_path}`), q.mount.quota_mode === 'observe' ? tr(' · 上限還沒有套用到 NAS', ' · limits are not enforced on the NAS yet') : null) },
       table([tr('對象', 'Whose'), tr('用量', 'Used'), tr('上限', 'Limit')], q.rows.map((r) => h('tr', null,
-        h('td', null, r.kind === 'user' ? tr(`我（${r.name}）`, `me (${r.name})`) : tr(`專案 ${r.label}`, `project ${r.label}`)),
+        h('td', null, r.kind === 'user' ? tr(`我（${r.name}）`, `me (${r.name})`) : r.personal ? tr(`我的 user group（${r.name}）`, `my user group (${r.name})`) : tr(`專案 ${r.label}`, `project ${r.label}`)),
         h('td', null, usageBar(r.used, r.limit)),
         h('td', null, limitText(r.limit))))))),
     me.users.length ? panel(tr('我的存放區', 'My volumes'), { flush: true, sub: tr('我的專案群組的存放區，加上我釘選的', 'The volumes of my project groups, and the ones I pinned'),
@@ -735,8 +735,8 @@ async function pageHome() {
 
 function createProject(teamId) {
   const fields = [...GROUP_NAME_FIELDS, descriptionField(),
-    quotaField(null, tr('預設 100（100 GB）；0 = 不限。超過 100 GB 或不限要有人同意：開啟審核的 team 由審核的人決定，其他 team 請先用 100 GB 建立，再請 team admin 調高',
-      'Default 100 (100 GB); 0 = no limit. More than 100 GB, or no limit, takes somebody\'s yes: where projects are reviewed, whoever approves decides; elsewhere create it with 100 GB and ask a team admin to raise it'))];
+    quotaField(null, tr('預設 1024（1 TB）；0 = 不限。超過 1 TB 或不限要有人同意：開啟審核的 team 由審核的人決定，其他 team 請先用 1 TB 建立，再請 team admin 調高',
+      'Default 1024 (1 TB); 0 = no limit. More than 1 TB, or no limit, takes somebody\'s yes: where projects are reviewed, whoever approves decides; elsewhere create it with 1 TB and ask a team admin to raise it'))];
   if (!teamId && me.users.length > 1) {
     fields.unshift({ name: 'team', label: 'Team', type: 'select', wide: true,
       options: me.users.map((u) => [u.team_id, teamCache.get(u.team_id)?.name ?? `#${u.team_id}`]) });
@@ -1555,7 +1555,8 @@ async function pageGroup(id) {
     h('dt', null, 'gid'), h('dd', null, g.gid),
     h('dt', null, tr('種類', 'Kind')), h('dd', null, isUserGroup ? tr(`${g.owner} 的 user group`, `user group of ${g.owner}`) : tr('專案群組', 'project group')),
     isUserGroup ? null : [h('dt', null, tr('可見度', 'Visibility')), h('dd', null, VISIBILITY[g.visibility] ?? g.visibility)],
-    isUserGroup ? null : [h('dt', null, tr('容量上限', 'Quota')), h('dd', null, quotaText(g.quota))],
+    [h('dt', null, tr('容量上限', 'Quota')), h('dd', null, quotaText(g.quota),
+      isUserGroup ? h('div', { class: 'muted small' }, tr('只算在設定為計入 user group 的掛載點上', 'Counted only on mount points set to count user groups')) : null)],
     isUserGroup || !g.description ? null : [h('dt', null, tr('用途說明', 'What it is for')), h('dd', { class: 'pre-wrap' }, g.description)],
     h('dt', null, 'Owner'), h('dd', null, g.owner || '—'),
     h('dt', null, 'Team'), h('dd', null, link(`/teams/${t.id}/groups`, t.name)));
@@ -1626,6 +1627,22 @@ async function pageGroup(id) {
     })));
   }
 
+  // A person's own group: its quota is an admin's to set, so nobody gives themselves room
+  // without limit.
+  if (admin && isUserGroup) {
+    out.push(panel(tr('容量上限', 'Quota'), { sub: tr('只有 team admin 能改；使用者自己不能', 'Only a team admin changes it; the user cannot') }, makeForm({
+      columns: 1,
+      fields: [quotaField(g.quota || 0, tr('預設 100；0 = 不限。這個群組 gid 的所有檔案都算，包括 home 與舊資料夾；只在設定為計入 user group 的掛載點生效',
+        'Default 100; 0 = no limit. Every file with this group\'s gid counts, home and old folders included; only on mount points set to count user groups'))],
+      onSubmit: async (f) => {
+        const q = quotaBytes(f.quota ?? 0);
+        if (q === (g.quota || 0)) return toast(tr('沒有變更', 'No changes'));
+        await api('PATCH', `/groups/${g.id}`, { quota: q });
+        await refresh();
+        toast(tr('已儲存', 'Saved'));
+      },
+    })));
+  }
   if (admin && !isUserGroup) {
     out.push(panel(tr('專案群組設定', 'Project group settings'), null,
       makeForm({
@@ -1879,6 +1896,15 @@ async function pageQuotas(mountId) {
         { name: 'user_default', label: tr('每人預設上限（GB）', 'Default per user (GB)'), value: gb(m.quota_user_default), placeholder: tr('不限', 'no limit'), hint: tr('留空 = 不限。個別的人可以在下表另外設', 'Empty = no limit. A person can be given another below') },
         { name: 'group_default', label: tr('每個專案群組預設上限（GB）', 'Default per project group (GB)'), value: gb(m.quota_group_default), placeholder: tr('不限', 'no limit'),
           hint: tr('留空 = 不限。只用在自己沒有設上限（0）的專案群組；專案群組自己的上限優先', 'Empty = no limit. Only for project groups without a quota of their own (0); a project\'s own quota goes first') },
+        // What this dataset's quotas cover: a dataset of homes counts users, one of managed
+        // storage counts groups (DESIGN §10.11).
+        { name: 'users', label: tr('計入每個人（user quota）', 'Count each person (user quota)'), type: 'checkbox', value: !!m.quota_users, wide: true,
+          hint: tr('每個 uid 擁有的檔案；放 home 的 dataset 用這個', 'The files each uid owns; for a dataset of homes') },
+        { name: 'projects', label: tr('計入專案群組（group quota）', 'Count project groups (group quota)'), type: 'checkbox', value: !!m.quota_projects, wide: true,
+          hint: tr('每個專案群組 gid 的檔案，上限照專案群組自己的設定（預設 1 TB）；放 managed storage 的 dataset 用這個', 'The files of each project group\'s gid, limited by the project\'s own quota (1 TB by default); for a dataset of managed storage') },
+        { name: 'user_groups', label: tr('計入每個人的 user group（group quota，預設 100 GB）', 'Count people\'s own groups (group quota, 100 GB by default)'), type: 'checkbox', value: !!m.quota_user_groups, wide: true,
+          hint: tr('ZFS 的群組上限算的是整個 dataset 裡帶這個 gid 的所有檔案；user group 的 gid 就是使用者的主要群組，所以 home 與舊資料夾也會算進去。只在要這樣算的掛載點打開',
+            'A ZFS group quota counts every file with that gid in the dataset; a user group\'s gid is the user\'s primary group, so home and old folders count too. Turn it on only where that is wanted') },
       ].filter(Boolean),
       onSubmit: async (f) => {
         const patch = {};
@@ -1887,8 +1913,9 @@ async function pageQuotas(mountId) {
         const [u, g] = [parseGb(f.user_default), parseGb(f.group_default)];
         if (u !== m.quota_user_default) patch.user_default = u;
         if (g !== m.quota_group_default) patch.group_default = g;
+        for (const k of ['users', 'projects', 'user_groups']) if (!!f[k] !== !!m[`quota_${k}`]) patch[k] = !!f[k];
         if (!Object.keys(patch).length) return toast(tr('沒有變更', 'No changes'));
-        const over = v.rows.filter((r) => r.used != null && ((r.kind === 'user' ? u : g) != null) && !r.own && r.used > (r.kind === 'user' ? u : g)).length;
+        const over = v.rows.filter((r) => !r.personal && r.used != null && ((r.kind === 'user' ? u : g) != null) && !r.own && r.used > (r.kind === 'user' ? u : g)).length;
         if ((patch.mode === 'enforce' || (m.quota_mode === 'enforce' && f.mode === 'enforce')) && over
           && !window.confirm(tr(`有 ${over} 個目前用量已經超過預設上限，套用後他們會立刻不能寫入。確定要套用？`, `${over} already use more than the default limit and will not be able to write once this is enforced. Enforce anyway?`))) return undefined;
         await api('PATCH', `/mounts/${m.id}/quotas`, patch);
@@ -1919,7 +1946,7 @@ async function pageQuotas(mountId) {
   });
   const section = (kind, title, empty) => {
     const rows = v.rows.filter((r) => r.kind === kind).sort((a, b) => (b.used || 0) - (a.used || 0)).map((r) => h('tr', null,
-      h('td', null, kind === 'user' ? mono(r.name) : link(`/groups/${r.id}`, r.label)),
+      h('td', null, kind === 'user' ? mono(r.name) : [link(`/groups/${r.id}`, r.label), r.personal ? h('span', { class: 'muted small' }, tr('（user group）', ' (user group)')) : null]),
       h('td', { class: 'num muted' }, r.xid),
       h('td', null, usageBar(r.used, r.limit)),
       h('td', null, limitText(r.limit), r.own ? [' ', badge(tr('個別', 'own'), 'accent')] : null,
@@ -1930,8 +1957,9 @@ async function pageQuotas(mountId) {
       table([kind === 'user' ? 'Username' : tr('專案群組', 'Project group'), kind === 'user' ? 'uid' : 'gid', tr('用量', 'Used'), tr('上限', 'Limit'), ''], rows, empty));
   };
   if (m.dataset) {
-    out.push(section('user', tr('每個人', 'Per user'), tr('沒有資料。', 'Nothing to show.')),
-      section('group', tr('每個專案群組', 'Per project group'), tr('沒有專案群組。', 'No project groups.')));
+    // Only what this mount point's quotas cover.
+    if (m.quota_users) out.push(section('user', tr('每個人', 'Per user'), tr('沒有資料。', 'Nothing to show.')));
+    if (m.quota_projects || m.quota_user_groups) out.push(section('group', tr('每個群組', 'Per group'), tr('沒有群組。', 'No groups.')));
     if (m.quota_seen_at) out.push(h('p', { class: 'muted small' }, tr(`用量是 NAS 在 ${fmtTime(m.quota_seen_at)} 回報的，約每 5 分鐘更新。`, `Usage is what the NAS reported at ${fmtTime(m.quota_seen_at)}; it is refreshed about every 5 minutes.`)));
   }
   return h('div', { class: 'page' }, ...out);

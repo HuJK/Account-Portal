@@ -118,6 +118,7 @@ pub fn mount_point(m: &MountPoint) -> Value {
     json!({ "id": m.id.0, "team_id": m.team_id.0, "nfs_host": m.nfs_host, "nfs_path": m.nfs_path,
             "dataset": m.dataset, "quota_mode": m.quota_mode.as_str(),
             "quota_user_default": m.quota_user_default, "quota_group_default": m.quota_group_default,
+            "quota_users": m.quota_users, "quota_projects": m.quota_projects, "quota_user_groups": m.quota_user_groups,
             "quota_seen_at": m.quota_seen_at, "quota_problem": m.quota_problem })
 }
 

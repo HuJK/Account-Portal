@@ -276,7 +276,7 @@ fn volume(r: &Row<'_>) -> rusqlite::Result<Volume> {
 }
 
 const MOUNT: &str = "id, team_id, nfs_host, nfs_path, dataset, quota_mode, quota_user_default, quota_group_default, \
-                     quota_seen_at, quota_problem";
+                     quota_seen_at, quota_problem, quota_users, quota_projects, quota_user_groups";
 
 fn mount_point(r: &Row<'_>) -> rusqlite::Result<MountPoint> {
     let bytes = |v: Option<i64>| v.map(|b| b.max(0) as u64);
@@ -296,6 +296,9 @@ fn mount_point(r: &Row<'_>) -> rusqlite::Result<MountPoint> {
         quota_group_default: bytes(r.get(7)?),
         quota_seen_at: r.get(8)?,
         quota_problem: r.get(9)?,
+        quota_users: r.get(10)?,
+        quota_projects: r.get(11)?,
+        quota_user_groups: r.get(12)?,
     })
 }
 
@@ -1424,7 +1427,7 @@ impl Store for SqliteStore<'_> {
     }
     fn group_set_details(&mut self, id: GroupId, description: &str, quota: Option<u64>) -> Result<()> {
         self.exec_one(
-            "UPDATE groups SET description = ?2, quota_bytes = ?3 WHERE id = ?1 AND kind = 'normal'",
+            "UPDATE groups SET description = ?2, quota_bytes = ?3 WHERE id = ?1",
             params![id.0, description, quota.map(|b| b as i64)],
             "group",
             id.0,
@@ -1467,14 +1470,17 @@ impl Store for SqliteStore<'_> {
     }
     fn mount_set_quota(&mut self, m: &MountPoint) -> Result<()> {
         self.exec_one(
-            "UPDATE mount_points SET dataset = ?2, quota_mode = ?3, quota_user_default = ?4, quota_group_default = ?5 \
-             WHERE id = ?1",
+            "UPDATE mount_points SET dataset = ?2, quota_mode = ?3, quota_user_default = ?4, quota_group_default = ?5, \
+             quota_users = ?6, quota_projects = ?7, quota_user_groups = ?8 WHERE id = ?1",
             params![
                 m.id.0,
                 m.dataset,
                 m.quota_mode.as_str(),
                 m.quota_user_default.map(|b| b as i64),
-                m.quota_group_default.map(|b| b as i64)
+                m.quota_group_default.map(|b| b as i64),
+                m.quota_users,
+                m.quota_projects,
+                m.quota_user_groups
             ],
             "mount point",
             m.id.0,

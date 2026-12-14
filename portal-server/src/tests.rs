@@ -4072,9 +4072,9 @@ async fn quotas() {
     );
     assert_eq!(
         o[0]["groups"],
-        // lab-admin: the 100 GiB a project gets; proj asked for 50 GiB, but what was set for
+        // lab-admin: the 1 TiB a project gets; proj asked for 50 GiB, but what was set for
         // it on this mount point goes first
-        json!([{ "id": 6500, "bytes": 100 * GIB }, { "id": 6501, "bytes": 1024 * GIB }])
+        json!([{ "id": 6500, "bytes": 1024 * GIB }, { "id": 6501, "bytes": 1024 * GIB }])
     );
     t.patch(&q, &team_admin, json!({ "mode": "enforce" })).await.ok();
     assert_eq!(t.get(orders, &machine).await.ok().body[0]["enforce"], true);
@@ -4150,6 +4150,51 @@ async fn quotas() {
         t.get(orders, &machine).await.ok().body[0]["users"][1]["bytes"],
         json!(200 * GIB)
     );
+
+    // what the quotas cover is the mount point's: a dataset of homes counts users, one of
+    // managed storage counts groups, people's own groups among them (100 GiB each)
+    let r = t
+        .patch(&q, &team_admin, json!({ "users": false, "user_groups": true }))
+        .await
+        .ok();
+    assert_eq!(
+        (
+            r.body["quota_users"].clone(),
+            r.body["quota_projects"].clone(),
+            r.body["quota_user_groups"].clone()
+        ),
+        (json!(false), json!(true), json!(true))
+    );
+    let o = t.get(orders, &machine).await.ok().body;
+    assert_eq!(o[0]["users"], json!([]));
+    let gids: Vec<(u64, u64)> = o[0]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| (g["id"].as_u64().unwrap(), g["bytes"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        gids,
+        [
+            (5000, 100 * GIB),
+            (5001, 100 * GIB),
+            (6500, 1024 * GIB),
+            (6501, 1024 * GIB)
+        ]
+    );
+    // a person sees their own group's row; a limit for a user here is refused
+    let own = t.get(&q, &alice_s).await.ok().body;
+    assert_eq!(names(&own["rows"], "name"), ["alice", "proj"]);
+    assert_eq!(own["rows"][0]["personal"], true);
+    t.put(&q, &team_admin, json!({ "kind": "user", "id": bob, "limit": GIB }))
+        .await
+        .is(404);
+    t.patch(&q, &alice_s, json!({ "projects": false })).await.is(403);
+    t.patch(&q, &team_admin, json!({ "projects": false, "user_groups": false }))
+        .await
+        .ok();
+    assert_eq!(t.get(orders, &machine).await.ok().body[0]["groups"], json!([]));
+
     t.patch(&q, &team_admin, json!({ "mode": "off" })).await.ok();
     assert_eq!(t.get(orders, &machine).await.ok().body, json!([]));
     let _ = (alice, tree.storage, tree.lab, tree.dataset, tree.audio, tree.code);
@@ -4335,7 +4380,7 @@ async fn group_description_and_quota() {
     let plain = t.post(&groups, &alice_s, json!({ "name": "plain" })).await.ok();
     assert_eq!(
         (&plain.body["quota"], &plain.body["description"]),
-        (&json!(100u64 << 30), &json!(""))
+        (&json!(TIB), &json!(""))
     );
     // more than everybody gets is not one's own to take
     t.post(&groups, &alice_s, json!({ "name": "big", "quota": 2 * TIB }))
@@ -4364,7 +4409,24 @@ async fn group_description_and_quota() {
     // a person's own group has none
     let all = t.get(&groups, &alice_s).await.ok().body;
     let own = all.as_array().unwrap().iter().find(|g| g["name"] == "alice").unwrap();
-    assert_eq!(own["quota"], 0);
+    assert_eq!(own["quota"], 100u64 << 30, "a person's own group: 100 GiB");
+    // which only an admin changes: nobody gives themselves room without limit
+    let mine = format!("/api/v1/groups/{}", own["id"]);
+    t.patch(&mine, &alice_s, json!({ "quota": 0 })).await.is(403);
+    t.patch(&mine, &alice_s, json!({ "description": "mine" })).await.is(422);
+    t.patch(&mine, &t.root, json!({ "name": "alice2" })).await.is(422);
+    assert_eq!(
+        t.patch(&mine, &t.root, json!({ "quota": 200u64 << 30 }))
+            .await
+            .ok()
+            .body["quota"],
+        200u64 << 30
+    );
+    // a user made later gets it too
+    t.member(team, "dora").await;
+    let all = t.get(&groups, &t.root).await.ok().body;
+    let dora = all.as_array().unwrap().iter().find(|g| g["name"] == "dora").unwrap();
+    assert_eq!(dora["quota"], 100u64 << 30);
 
     // the owner says what it is for; how much is the admin's to say
     let one = format!("/api/v1/groups/{}", small.id());

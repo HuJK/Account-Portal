@@ -22,6 +22,10 @@ pub struct QuotaSettings {
     /// `Some(None)`: no limit by default.
     pub user_default: Option<Option<u64>>,
     pub group_default: Option<Option<u64>>,
+    /// What the quotas here cover.
+    pub users: Option<bool>,
+    pub projects: Option<bool>,
+    pub user_groups: Option<bool>,
 }
 
 /// What one user or project is given.
@@ -50,6 +54,8 @@ pub struct QuotaRow {
     /// What the NAS reported last: bytes used and the quota in force there (0: none).
     pub used: Option<u64>,
     pub on_nas: Option<u64>,
+    /// A person's own group: whose.
+    pub personal: Option<UserId>,
 }
 
 pub struct QuotaView {
@@ -87,7 +93,13 @@ impl QuotaService {
             }
             mount.dataset = dataset;
         }
-        if new.mode.is_some() || new.user_default.is_some() || new.group_default.is_some() {
+        if new.mode.is_some()
+            || new.user_default.is_some()
+            || new.group_default.is_some()
+            || new.users.is_some()
+            || new.projects.is_some()
+            || new.user_groups.is_some()
+        {
             authorize(actor, Action::ManageGroups(scope))?;
         }
         if let Some(mode) = new.mode {
@@ -101,6 +113,15 @@ impl QuotaService {
             Self::check(d)?;
             mount.quota_group_default = d;
         }
+        if let Some(on) = new.users {
+            mount.quota_users = on;
+        }
+        if let Some(on) = new.projects {
+            mount.quota_projects = on;
+        }
+        if let Some(on) = new.user_groups {
+            mount.quota_user_groups = on;
+        }
         cx.store.mount_set_quota(&mount)?;
         cx.audit(
             actor,
@@ -108,7 +129,9 @@ impl QuotaService {
             "quota.configure",
             format!("mount:{}:{}", mount.nfs_host, mount.nfs_path),
             json!({ "dataset": mount.dataset, "mode": mount.quota_mode.as_str(),
-                    "user_default": mount.quota_user_default, "group_default": mount.quota_group_default }),
+                    "user_default": mount.quota_user_default, "group_default": mount.quota_group_default,
+                    "users": mount.quota_users, "projects": mount.quota_projects,
+                    "user_groups": mount.quota_user_groups }),
         )?;
         cx.store.mount_get(id)
     }
@@ -121,14 +144,20 @@ impl QuotaService {
         let name = match kind {
             QuotaKind::User => {
                 let u = cx.store.user_get(UserId(subject))?;
-                if u.team_id != mount.team_id {
+                if u.team_id != mount.team_id || !mount.quota_users {
                     return Err(DomainError::NotFound(format!("user {subject}")));
                 }
                 u.username.as_str().to_string()
             }
             QuotaKind::Group => {
                 let g = cx.store.group_get(GroupId(subject))?;
-                if g.team_id != mount.team_id || matches!(g.kind, GroupKind::User { .. }) {
+                let personal = matches!(g.kind, GroupKind::User { .. });
+                let covered = if personal {
+                    mount.quota_user_groups
+                } else {
+                    mount.quota_projects
+                };
+                if g.team_id != mount.team_id || !covered {
                     return Err(DomainError::NotFound(format!("project group {subject}")));
                 }
                 g.name.as_str().to_string()
@@ -168,7 +197,13 @@ impl QuotaService {
             .map(|u| ((QuotaKind2::of(u.kind), u.id), u))
             .collect();
         let mut rows = Vec::new();
-        let mut push = |kind: QuotaKind, subject: i64, name: String, label: String, xid: u32, default: Option<u64>| {
+        let mut push = |kind: QuotaKind,
+                        subject: i64,
+                        name: String,
+                        label: String,
+                        xid: u32,
+                        default: Option<u64>,
+                        personal: Option<UserId>| {
             let k = QuotaKind2::of(kind);
             let mine = own.get(&(k, subject));
             let usage = seen.get(&(k, xid));
@@ -182,9 +217,15 @@ impl QuotaService {
                 own: mine.is_some(),
                 used: usage.map(|u| u.used),
                 on_nas: usage.map(|u| u.quota),
+                personal,
             });
         };
-        for u in cx.store.user_list(mount.team_id)? {
+        let users = if mount.quota_users {
+            cx.store.user_list(mount.team_id)?
+        } else {
+            Vec::new()
+        };
+        for u in users {
             let name = u.username.as_str().to_string();
             push(
                 QuotaKind::User,
@@ -193,11 +234,28 @@ impl QuotaService {
                 name,
                 u.uid.0,
                 mount.quota_user_default,
+                None,
             );
         }
-        // A person's own group needs no quota of its own: their files count as theirs.
+        // A person's own group only where the mount point says so: every file with that gid
+        // counts, home folders included.
         for g in cx.store.group_list(mount.team_id)? {
-            if matches!(g.kind, GroupKind::Normal { .. }) {
+            if let GroupKind::User { user_id } = g.kind {
+                if mount.quota_user_groups {
+                    let name = g.name.as_str().to_string();
+                    push(
+                        QuotaKind::Group,
+                        g.id.0,
+                        name.clone(),
+                        name,
+                        g.gid.0,
+                        g.quota,
+                        Some(user_id),
+                    );
+                }
+                continue;
+            }
+            if mount.quota_projects {
                 let label = if g.display_name.is_empty() {
                     g.name.as_str().to_string()
                 } else {
@@ -212,6 +270,7 @@ impl QuotaService {
                     // What the project was given goes before what the mount point gives
                     // every project.
                     g.quota.or(mount.quota_group_default),
+                    None,
                 );
             }
         }
@@ -229,6 +288,7 @@ impl QuotaService {
         if !all {
             rows.retain(|r| match r.kind {
                 QuotaKind::User => Some(UserId(r.subject)) == me,
+                QuotaKind::Group if r.personal.is_some() => r.personal == me,
                 QuotaKind::Group => {
                     let g = GroupId(r.subject);
                     actor.member_of.contains(&g) || actor.owner_of.contains(&g) || actor.admin_of.contains(&g)
@@ -249,6 +309,7 @@ impl QuotaService {
                         let me = actor.user_in(*team);
                         view.rows.retain(|r| match r.kind {
                             QuotaKind::User => Some(UserId(r.subject)) == me,
+                            QuotaKind::Group if r.personal.is_some() => r.personal == me,
                             QuotaKind::Group => {
                                 let g = GroupId(r.subject);
                                 actor.member_of.contains(&g) || actor.owner_of.contains(&g)

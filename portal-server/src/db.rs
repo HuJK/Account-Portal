@@ -38,6 +38,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0015_group_description_quota.sql"),
     ),
     ("0016_volume_moves", include_str!("../migrations/0016_volume_moves.sql")),
+    (
+        "0017_user_group_quota",
+        include_str!("../migrations/0017_user_group_quota.sql"),
+    ),
 ];
 
 /// Read connections kept around; more are opened on demand and dropped afterwards.

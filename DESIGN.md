@@ -189,8 +189,8 @@ DELETE /groups/{g}                               # 申請人可以撤回自己�
 **用途說明與容量上限（v0.19）**：每個專案群組多兩個欄位，建立時填，審核的人在等待審核的清單上看得到。
 
 - `description`：這個專案做什麼、要放哪些資料。owner 之後可以改。
-- `quota`：容量上限，位元組；**0 = 不限**，沒給就是 **100 GiB**。個人的 user group 沒有這個欄位的意義（個人的檔案算在個人頭上）。
-- **超過 100 GiB 或不限要有人同意**：管理員建立的可以直接給；開了審核的 team，使用者可以申請任何數字，審核的人同意時可以改成別的（`POST /groups/{g}/approve` 帶 `{quota}`）；沒開審核的 team，使用者自己建立的最多 100 GiB，之後由 team admin 調高。建立之後只有 team admin 能改 quota。
+- `quota`：容量上限，位元組；**0 = 不限**，沒給就是 **1 TiB**。user group 預設 100 GiB，只有 team admin 能改（§10.11）。
+- **超過 1 TiB 或不限要有人同意**：管理員建立的可以直接給；開了審核的 team，使用者可以申請任何數字，審核的人同意時可以改成別的（`POST /groups/{g}/approve` 帶 `{quota}`）；沒開審核的 team，使用者自己建立的最多 100 GiB，之後由 team admin 調高。建立之後只有 team admin 能改 quota。
 - **被退回時**：`status_reason` 在群組頁、總覽的「我的專案」和群組清單都會回給申請人。
 - 這個數字怎麼落到 NAS 上見 §10.11：它是每個掛載點上這個專案的預設上限。
 
@@ -1772,11 +1772,18 @@ GET    /sync/v1/quotas                           # 機器拿應有的狀態：[{
 POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind, id, used, quota}], changed, problem}
 ```
 
-**專案群組自己的上限（v0.19）**：專案的上限依序取：這個掛載點上為它個別設定的 → 專案群組自己的 `quota`（§2.9，預設 100 GiB）→ 掛載點給所有專案的預設。
+**專案群組自己的上限（v0.19）**：專案的上限依序取：這個掛載點上為它個別設定的 → 專案群組自己的 `quota`（§2.9，預設 1 TiB）→ 掛載點給所有專案的預設。
 
 - 專案群組的 `quota` 是 0（不限）時才會用到掛載點的專案預設。
-- ZFS 的 group quota 是每個 dataset 各算各的，所以「100 GiB」是指每個掛載點上各 100 GiB。
-- 升級時既有的專案群組都設成 100 GiB；掛載點在 `observe` 時只是顯示，切到 `enforce` 之前先在 Quota 頁看有沒有已經超過的。
+- ZFS 的 group quota 是每個 dataset 各算各的，所以「1 TiB」是指每個掛載點上各 1 TiB。
+- 升級時既有的專案群組都設成 1 TiB；掛載點在 `observe` 時只是顯示，切到 `enforce` 之前先在 Quota 頁看有沒有已經超過的。
+
+**每個掛載點自己決定算什麼；user group 100 GiB（v0.21）**
+
+- 掛載點的 quota 設定多了三個開關，各自獨立：**計入每個人**（ZFS userquota，每個 uid 擁有的檔案）、**計入專案群組**（groupquota，上限照專案群組自己的設定）、**計入 user group**（groupquota，每個人自己的群組）。沒有計入的，portal 不讀也不設，NAS 上原本的設定不動。team admin 在 Quota 頁改。
+- ZFS 的 group quota 算的是整個 dataset 裡帶這個 gid 的所有檔案；user group 的 gid 就是使用者的主要群組，所以 home 與舊資料夾也會算進去。只放 home 的 dataset 通常只計入每個人；只放 managed storage 的 dataset 計入專案群組與 user group。portal 不知道哪個 dataset 放什麼，這是設定。
+- **user group 的上限預設 100 GiB**：每個使用者建立時（不論是手動、註冊或匯入）資料庫就給他的 user group 100 GiB。**只有 team admin 能改**（群組頁），使用者自己不能，避免有人設成不限撐爆 NAS。
+- 專案群組的預設維持 **1 TiB**（建立與審核時預填 1 TB）。
 
 ---
 

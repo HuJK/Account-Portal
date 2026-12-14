@@ -234,8 +234,8 @@ DELETE /groups/{g}                               # whoever asked may withdraw th
 **Description and quota (v0.19)**: every project group has two more fields, given when it is created and shown to whoever decides in the list of groups waiting for approval.
 
 - `description`: what the project does and what data it will hold. The owner can change it later.
-- `quota`: bytes it may use; **0 = no limit**, left out it is **100 GiB**. It means nothing for a person's own user group (their files count as theirs).
-- **More than 100 GiB, or no limit, takes somebody's yes**: an admin creating the group may give it; in a team that reviews, a user may ask for any number and whoever approves may give another (`POST /groups/{g}/approve` with `{quota}`); in a team that does not, what a user creates gets 100 GiB at most and a team admin raises it later. Once it exists only a team admin changes the quota.
+- `quota`: bytes it may use; **0 = no limit**, left out it is **1 TiB**. A person's own user group gets 100 GiB, which only a team admin changes (§10.11).
+- **More than 1 TiB, or no limit, takes somebody's yes**: an admin creating the group may give it; in a team that reviews, a user may ask for any number and whoever approves may give another (`POST /groups/{g}/approve` with `{quota}`); in a team that does not, what a user creates gets 100 GiB at most and a team admin raises it later. Once it exists only a team admin changes the quota.
 - **When rejected**: `status_reason` comes back to whoever asked on the group's page, under "my projects" on the overview and in the list of groups.
 - How the number reaches the NAS is in §10.11: it is the project's default limit on every mount point.
 
@@ -2049,11 +2049,18 @@ GET    /sync/v1/quotas                           # a machine fetches what should
 POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{kind, id, used, quota}], changed, problem}
 ```
 
-**A project group's own limit (v0.19)**: a project's limit is, in this order: what was set for it on this mount point → the project group's own `quota` (§2.9, 100 GiB by default) → the mount point's default for all projects.
+**A project group's own limit (v0.19)**: a project's limit is, in this order: what was set for it on this mount point → the project group's own `quota` (§2.9, 1 TiB by default) → the mount point's default for all projects.
 
 - The mount point's default for projects only applies where the project group's `quota` is 0 (no limit).
-- A ZFS group quota is counted per dataset, so "100 GiB" means 100 GiB on each mount point.
-- On upgrade the project groups there are get 100 GiB; a mount point in `observe` only shows it, so look at the Quota page for those already above it before switching to `enforce`.
+- A ZFS group quota is counted per dataset, so "1 TiB" means 1 TiB on each mount point.
+- On upgrade the project groups there are get 1 TiB; a mount point in `observe` only shows it, so look at the Quota page for those already above it before switching to `enforce`.
+
+**Each mount point says what it counts; user groups 100 GiB (v0.21)**
+
+- A mount point's quota settings have three independent switches: **count each person** (ZFS userquota, the files each uid owns), **count project groups** (groupquota, limited by the project's own quota) and **count user groups** (groupquota, each person's own group). What is not counted the portal neither reads nor sets; what is on the NAS stays as it is. A team admin changes them on the Quota page.
+- A ZFS group quota counts every file with that gid in the dataset; a user group's gid is the user's primary group, so home and old folders count too. A dataset of homes usually counts people only; one of managed storage counts project groups and user groups. The portal does not know which dataset holds what: that is configuration.
+- **A user group gets 100 GiB by default**: when a user is made (by hand, by a registration or an import) the database gives their own group 100 GiB. **Only a team admin changes it** (on the group's page), not the user, so that nobody gives themselves room without limit.
+- A project group's default stays **1 TiB** (1 TB prefilled when it is created or approved).
 
 ---
 

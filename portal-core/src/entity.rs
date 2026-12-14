@@ -419,6 +419,13 @@ pub struct MountPoint {
     /// The same for a project group.
     pub quota_group_default: Option<u64>,
     /// When a machine last reported usage, and what it could not do.
+    /// What the quotas here cover: users (userquota), project groups and people's own
+    /// groups (groupquota). A group quota counts every file with that gid on the dataset,
+    /// and a person's own group is their primary group: their home counts too. What is not
+    /// covered is left alone on the NAS.
+    pub quota_users: bool,
+    pub quota_projects: bool,
+    pub quota_user_groups: bool,
     pub quota_seen_at: Option<i64>,
     pub quota_problem: String,
 }

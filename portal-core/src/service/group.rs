@@ -32,8 +32,10 @@ pub struct NewGroup {
     pub quota: Option<u64>,
 }
 
-/// What a new project may use when nobody says: 100 GiB.
-pub const DEFAULT_GROUP_QUOTA: u64 = 100 << 30;
+/// What a new project may use when nobody says: 1 TiB.
+pub const DEFAULT_GROUP_QUOTA: u64 = 1 << 40;
+/// What a person's own group gets (set by the database when the user is made): 100 GiB.
+pub const DEFAULT_USER_GROUP_QUOTA: u64 = 100 << 30;
 /// Longest description in bytes.
 const MAX_DESCRIPTION: usize = 2000;
 
@@ -220,7 +222,7 @@ impl GroupService {
         // whoever approves it.
         if join.is_some() && !waits && limit.is_none_or(|b| b > DEFAULT_GROUP_QUOTA) {
             return invalid(
-                "more than 100 GB (or no limit) is for a team admin to give: create the project with 100 GB and ask them to raise it",
+                "more than 1 TB (or no limit) is for a team admin to give: create the project with 1 TB and ask them to raise it",
             );
         }
         cx.store.group_set_details(id, &description(&new.description)?, limit)?;
@@ -238,8 +240,16 @@ impl GroupService {
     /// Name and gid of a normal group. Users whose primary gid it is follow the new gid.
     pub fn update(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, patch: GroupPatch) -> Result<Group> {
         let (group, team, scope) = Self::load(cx, id)?;
-        if matches!(group.kind, GroupKind::User { .. }) {
-            return invalid("a user group takes its name and gid from its user");
+        // Of a person's own group only the quota can be set, and only by an admin (below):
+        // they must not give themselves room without limit.
+        if matches!(group.kind, GroupKind::User { .. })
+            && (patch.name.is_some()
+                || patch.gid.is_some()
+                || patch.display_name.is_some()
+                || patch.visibility.is_some()
+                || patch.description.is_some())
+        {
+            return invalid("a user group takes its name and gid from its user; only an admin sets its quota");
         }
         if let Some(raw) = &patch.description {
             authorize(actor, Action::EditGroupAdmins { scope, group: id })?;

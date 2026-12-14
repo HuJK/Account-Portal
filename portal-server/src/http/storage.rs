@@ -231,7 +231,7 @@ pub struct NewGroupReq {
     visibility: Visibility,
     #[serde(default)]
     description: String,
-    /// Bytes; 0: no limit; left out: 100 GiB.
+    /// Bytes; 0: no limit; left out: 1 TiB.
     quota: Option<u64>,
 }
 

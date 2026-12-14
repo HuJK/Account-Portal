@@ -396,7 +396,7 @@ pub struct GroupReq {
     /// What the project is for.
     #[serde(default)]
     description: String,
-    /// Bytes it may use; 0: no limit; left out: 100 GiB.
+    /// Bytes it may use; 0: no limit; left out: 1 TiB.
     quota: Option<u64>,
 }
 

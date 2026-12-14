@@ -24,6 +24,7 @@ fn view(v: &QuotaView) -> Value {
         "rows": v.rows.iter().map(|r| json!({
             "kind": r.kind.as_str(), "id": r.subject, "name": r.name, "label": r.label, "xid": r.xid,
             "limit": r.limit, "own": r.own, "used": r.used, "on_nas": r.on_nas,
+            "personal": r.personal.is_some(),
         })).collect::<Vec<_>>(),
     })
 }
@@ -60,6 +61,10 @@ pub struct SettingsReq {
     /// The same for a project group.
     #[serde(default, deserialize_with = "present")]
     group_default: Option<Option<u64>>,
+    /// What the quotas here cover: users, project groups, people's own groups.
+    users: Option<bool>,
+    projects: Option<bool>,
+    user_groups: Option<bool>,
 }
 
 pub async fn configure(
@@ -74,6 +79,9 @@ pub async fn configure(
             mode: req.mode,
             user_default: req.user_default,
             group_default: req.group_default,
+            users: req.users,
+            projects: req.projects,
+            user_groups: req.user_groups,
         };
         Ok(Json(views::mount_point(&QuotaService::configure(
             cx,
