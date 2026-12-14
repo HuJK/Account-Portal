@@ -30,6 +30,10 @@ PROVISION=false
 JOBS=0
 YES=0
 
+# Whether there is a terminal to ask on: /dev/tty can look readable and still not open when
+# the script runs without a controlling terminal (ssh without -t, a pipe from automation).
+have_tty() { { : </dev/tty; } 2>/dev/null; }
+
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[33m警告：%s\033[0m\n' "$*" >&2; }
 die() { printf '\033[31m錯誤：%s\033[0m\n' "$*" >&2; exit 1; }
@@ -103,7 +107,7 @@ elif [ -s /etc/account-agent/token ]; then
 	TOKEN=""
 	say "沿用既有的 token（/etc/account-agent/token）"
 else
-	[ -r /dev/tty ] || die "沒有終端機可以輸入 token；改用 --token-file"
+	have_tty || die "沒有終端機可以輸入 token；改用 --token-file"
 	printf '貼上這台機器的 token（在 portal 的「機器 token」頁簽發，輸入時不會顯示）：' >/dev/tty
 	IFS= read -rs TOKEN </dev/tty
 	printf '\n' >/dev/tty
@@ -271,11 +275,11 @@ systemctl daemon-reload
 
 say "試跑一次（--dry-run，不會改任何東西）"
 if ! /usr/local/bin/portal-agent sync --dry-run; then
-	die "試跑失敗：看上面的訊息。常見原因是 token 打錯或已撤銷、連不到 portal、或 CA 不對。修好後重跑這個腳本即可"
+	die "試跑失敗，什麼都沒改：看上面的 Error。常見原因：token 打錯或已撤銷、連不到 portal、CA 不對，或本機帳號／群組和 portal 同名（上面會一次列出全部）。修好後重跑這個腳本即可"
 fi
 
 START=$YES
-if [ "$START" = 0 ] && [ -r /dev/tty ]; then
+if [ "$START" = 0 ] && have_tty; then
 	printf '上面是這台機器第一次同步會做的變更。要開始同步嗎？[y/N] ' >/dev/tty
 	read -r answer </dev/tty || answer=""
 	case $answer in y | Y | yes | YES) START=1 ;; esac

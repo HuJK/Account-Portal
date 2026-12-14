@@ -209,6 +209,10 @@ pub fn merge(
     let new_users: BTreeSet<&[u8]> = snap.users.iter().map(|u| u.username.as_bytes()).collect();
     let new_groups: BTreeSet<&[u8]> = snap.groups.iter().map(|g| g.name.as_bytes()).collect();
 
+    // Names the portal brings that a local line outside M already has: all of them are
+    // reported at once, so that whoever sets the machine up can settle them in one go.
+    let mut clashes: Vec<String> = Vec::new();
+
     // ---- passwd: keep what is outside M, append the snapshot
     let mut passwd = Vec::with_capacity(local.passwd.len());
     let mut gone_users: BTreeSet<&[u8]> = BTreeSet::new();
@@ -219,10 +223,12 @@ pub fn merge(
             }
             _ => {
                 if new_users.contains(name_of(line)) {
-                    bail!(
-                        "the local account {} is outside the managed ranges and has the name of a portal user",
-                        String::from_utf8_lossy(name_of(line))
-                    );
+                    clashes.push(format!(
+                        "the local account {} (uid {}) is outside the managed ranges and has the name of a portal user: \
+                         remove or rename it here first",
+                        String::from_utf8_lossy(name_of(line)),
+                        id_field(line, 2).map(|u| u.to_string()).unwrap_or_default()
+                    ));
                 }
                 push_line(&mut passwd, line);
             }
@@ -271,10 +277,12 @@ pub fn merge(
             }
             _ => {
                 if new_groups.contains(name_of(line)) {
-                    bail!(
-                        "the local group {} is outside the managed ranges and has the name of a portal group",
-                        String::from_utf8_lossy(name_of(line))
-                    );
+                    clashes.push(format!(
+                        "the local group {} (gid {}) is outside the managed ranges and has the name of a portal group: \
+                         remove or rename it here first (groupdel)",
+                        String::from_utf8_lossy(name_of(line)),
+                        id_field(line, 2).map(|g| g.to_string()).unwrap_or_default()
+                    ));
                 }
                 if let Ok(name) = std::str::from_utf8(name_of(line)) {
                     local_groups.insert(name.to_string());
@@ -282,6 +290,13 @@ pub fn merge(
                 push_line(&mut group, line);
             }
         }
+    }
+    if !clashes.is_empty() {
+        bail!(
+            "{} local name(s) clash with the portal; nothing was changed:\n  {}",
+            clashes.len(),
+            clashes.join("\n  ")
+        );
     }
     let mut groups: Vec<_> = snap.groups.iter().collect();
     groups.sort_by_key(|g| g.gid);
@@ -759,7 +774,14 @@ pub mod tests {
         clash.users[1].username = "localadmin".into();
         clash.groups[2].name = "localadmin".into();
         clash.groups[0].members = vec!["bob".into()];
-        assert!(try_merge(&clash, 1).unwrap_err().to_string().contains("localadmin"));
+        // all of them at once, the account and the group
+        let e = try_merge(&clash, 1).unwrap_err().to_string();
+        assert!(
+            e.contains("2 local name(s)")
+                && e.contains("local account localadmin")
+                && e.contains("local group localadmin"),
+            "{e}"
+        );
         let mut clash = snapshot();
         clash.groups[0].name = "docker".into();
         assert!(try_merge(&clash, 1).unwrap_err().to_string().contains("docker"));
