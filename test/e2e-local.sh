@@ -297,6 +297,24 @@ api POST /volumes/$PROJ/jobs '{"kind":"import","source":"/pool/DS/old/nothing"}'
 CONFIG=$WORK/worker.toml agent jobs --once
 eq "an old folder that is not there is reported, not guessed" "$(api GET /volumes/$PROJ/jobs | jq -r '.jobs[0].status')" failed
 
+echo "== a new user gets a home"
+mkdir -p "$DS/Home" "$WORK/skel/.config"
+printf '# from the template\n' >"$WORK/skel/.bashrc"
+printf 'x=1\n' >"$WORK/skel/.config/app.conf"
+api PATCH /teams/$TEAM "{\"home_nfs\":\"10.0.0.8:/pool/DS/Home\",\"home_skel\":\"$WORK/skel\",\"home_mode\":\"0770\"}" >/dev/null
+mkdir -p "$DS/Home/alice" && echo mine >"$DS/Home/alice/notes"
+ERIN=$(api POST /teams/$TEAM/users '{"username":"erin","password":"erin-password","student_id":"5003"}' | jq .id)
+api POST /teams/$TEAM/users/$ALICE/home >/dev/null
+CONFIG=$WORK/worker.toml agent jobs --once && ok "the worker runs" || bad "jobs: $(cat "$WORK/agent.out")"
+eq "erin's home is erin's, with the team's mode" "$(st "$DS/Home/erin")" "5003:5003 770"
+eq "with the template in it" "$(cat "$DS/Home/erin/.bashrc")" "# from the template"
+eq "also below" "$(st "$DS/Home/erin/.config/app.conf" | cut -d' ' -f1)" "5003:5003"
+eq "alice's, which was there, is left alone" "$(cat "$DS/Home/alice/notes"; ls -A "$DS/Home/alice" | wc -l)" "mine
+1"
+eq "the portal knows" "$(api GET /teams/$TEAM/users/$ERIN | jq -r .home_state)/$(api GET /teams/$TEAM/users/$ALICE | jq -r .home_state)" "done/done"
+api DELETE /teams/$TEAM/users/$ERIN >/dev/null
+api PATCH /teams/$TEAM '{"home_nfs":null}' >/dev/null
+
 echo "== changes on the portal"
 api PATCH /teams/$TEAM/users/$ALICE '{"locked":true}' >/dev/null
 api PUT /teams/$TEAM/users/$ALICE/host-groups '{"host_groups":[]}' >/dev/null

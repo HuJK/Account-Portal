@@ -1459,6 +1459,11 @@ async function teamSettings(t) {
       hint: orgLevel ? tr('多段用逗號分隔', 'Separate several ranges with commas') : tr('由 org admin 設定', 'Set by an org admin') },
     { name: 'gid', label: tr('專案群組的 gid 範圍', 'gid ranges for project groups'), value: showRanges(t.gid_ranges), readonly: !orgLevel, hint: tr('不能與 uid 範圍重疊', 'May not overlap the uid ranges') },
     { name: 'home_pattern', label: tr('Home 目錄', 'Home directory'), value: t.home_pattern, hint: tr('{username} 會換成 user 名稱', '{username} is replaced with the user name'), wide: true },
+    { name: 'home_nfs', label: tr('新使用者的 home 建在 NAS 上的哪裡', 'Where new users\' homes are made on the NAS'), value: t.home_nfs ?? '', placeholder: '10.0.0.7:/pool/Home', wide: true,
+      hint: tr('格式「位址:/路徑」：上面 Home 目錄在 {username} 之前的部分（例如 /home/）在 NAS 上對應的資料夾。建立 user 時由 portal 那台機器建立他的 home、複製模板；已經存在的 home 不會動。留空 = 不建立',
+        'address:/path: the NAS directory that the home directory above names up to {username} (e.g. /home/). When a user is made, the portal\'s machine makes their home and copies the template in; a home that is there is never touched. Empty = homes are not made') },
+    { name: 'home_skel', label: tr('新 home 的模板', 'Template for new homes'), value: t.home_skel ?? '/etc/skel', hint: tr('portal 那台機器上的資料夾，預設 /etc/skel；留空 = 只建空的 home', 'A directory on the portal\'s machine, /etc/skel by default; empty = an empty home') },
+    { name: 'home_mode', label: tr('新 home 的權限', 'Mode of new homes'), value: t.home_mode ?? '0750', hint: tr('八進位，例如 0750、0770', 'Octal, e.g. 0750 or 0770') },
     { name: 'max_owned_groups', label: tr('每人可擁有的專案數', 'Projects each user may own'), type: 'number', value: t.max_owned_groups },
     { name: 'group_approval', label: tr('建立專案群組需要審核', 'New project groups need approval'), type: 'checkbox', value: t.group_approval, wide: true,
       hint: tr('開啟後，使用者自己建立的專案群組先是「等待審核」：不會同步到節點、不能建存放區，要 team admin 或審核員同意。管理員建立的不受影響', 'When on, a project group a user creates for themselves starts as "waiting for approval": it is not synced to the nodes and cannot get volumes until a team admin or a reviewer approves it. Those an admin creates are not affected') },
@@ -1473,6 +1478,9 @@ async function teamSettings(t) {
       const patch = {};
       if (v.name !== t.name) patch.name = v.name;
       if (v.default_shell !== t.default_shell) patch.default_shell = v.default_shell;
+      if ((v.home_nfs || '') !== (t.home_nfs ?? '')) patch.home_nfs = v.home_nfs || null;
+      if (v.home_skel !== t.home_skel) patch.home_skel = v.home_skel;
+      if (v.home_mode !== t.home_mode) patch.home_mode = v.home_mode;
       if (v.home_pattern !== t.home_pattern) patch.home_pattern = v.home_pattern;
       if (v.uid !== showRanges(t.uid_ranges)) patch.uid_ranges = parseRanges(v.uid);
       if (v.gid !== showRanges(t.gid_ranges)) patch.gid_ranges = parseRanges(v.gid);
@@ -1524,6 +1532,20 @@ async function teamSettings(t) {
 }
 
 // ---- user ------------------------------------------------------------------------------
+
+/** A user's home on the NAS: made when the user was made, or when an admin asks (DESIGN §6.4). */
+function homePanel(t, u, base) {
+  if (!t.home_nfs || !teamAdmin(t)) return null;
+  const state = { pending: [tr('等待建立', 'to be made'), 'warn'], done: [tr('已建立', 'made'), 'ok'], failed: [tr('建立失敗', 'failed'), 'danger'] }[u.home_state];
+  return panel('Home', { sub: tr(`新使用者的 home 由 portal 那台機器建在 ${t.home_nfs}；已經存在的不會動`, `New users' homes are made by the portal's machine in ${t.home_nfs}; one that is there is never touched`) },
+    h('div', { class: 'spread' },
+      h('p', null, state ? badge(state[0], state[1]) : h('span', { class: 'muted' }, tr('建立這個 user 時還沒有設定 home 的位置', 'Made before homes were made')),
+        u.home_message ? h('span', { class: 'muted small' }, ` ${u.home_message}`) : null),
+      h('button', { type: 'button', disabled: u.home_state === 'pending', onclick: () => act(async () => {
+        await api('POST', `${base}/home`, {});
+        await refresh();
+      }, tr('已排入；home 已經存在的話不會動它', 'Queued; a home that is there is left alone')) }, u.home_state === 'failed' ? tr('再試一次', 'Try again') : tr('建立 home', 'Make home'))));
+}
 
 async function pageUser(teamId, userId) {
   teamId = Number(teamId);
@@ -1636,6 +1658,7 @@ async function pageUser(teamId, userId) {
       h('div', { class: 'stack' }, panel(tr('密碼', 'Password'), { sub: u.password_changed_at ? tr(`上次變更 ${fmtTime(u.password_changed_at)}`, `Last changed ${fmtTime(u.password_changed_at)}`) : null }, password),
         panel(tr('portal 帳號', 'Portal account'), { sub: boundTo ? tr(`目前綁定 ${boundTo}`, `Linked to ${boundTo}`) : tr('尚未綁定', 'Not linked'), actions: unbind }, account))),
     sshKeysPanel(tr('SSH 公鑰', 'SSH public keys'), keys, `${base}/ssh-keys`),
+    homePanel(t, u, base),
     panel(tr('刪除 user', 'Delete user'), null, h('div', { class: 'spread' },
       h('p', { class: 'muted' }, tr('連同他的 user group 一起刪除。名下還有存放區時要先轉移或封存。NAS 上的檔案不動。',
         'Deletes the user together with their user group. Volumes they own must first be transferred or archived. Files on the NAS are untouched.')),

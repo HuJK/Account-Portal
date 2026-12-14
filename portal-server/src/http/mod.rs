@@ -353,6 +353,7 @@ fn management() -> Router<AppRef> {
                 .patch(people::user_update)
                 .delete(people::user_delete),
         )
+        .route("/teams/{team}/users/{user}/home", post(people::user_home))
         .route("/teams/{team}/users/{user}/password", put(people::user_password))
         .route("/teams/{team}/users/{user}/host-groups", put(people::user_host_groups))
         .route("/teams/{team}/users/{user}/account", put(people::user_account))
@@ -456,6 +457,8 @@ fn machines() -> Router<AppRef> {
         .route("/snapshot", get(sync::snapshot))
         .route("/nodes", get(sync::nodes))
         .route("/watch", get(sync::watch))
+        .route("/homes", get(sync::homes))
+        .route("/homes/{user}", post(sync::home_report))
         .route("/quotas", get(quota::orders))
         .route("/quotas/{mount}", post(quota::report))
         .route("/files/claim", post(files::claim))

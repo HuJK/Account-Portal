@@ -29,6 +29,7 @@ pub fn team(t: &Team, ranges: Option<&RangeSet>, admin: bool) -> Value {
     let mut v = json!({
         "id": t.id.0, "org_id": t.org_id.0, "name": t.name, "serial": t.serial,
         "home_pattern": t.home_pattern, "default_shell": t.default_shell,
+        "home_nfs": t.home_nfs, "home_skel": t.home_skel, "home_mode": t.home_mode,
         "registration_mode": format!("{:?}", t.registration_mode).to_lowercase(),
         "max_owned_groups": t.max_owned_groups, "max_groups_per_user": t.max_groups_per_user,
         "group_approval": t.group_approval,

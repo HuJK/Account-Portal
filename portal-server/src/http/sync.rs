@@ -12,10 +12,11 @@ use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use portal_core::entity::{JobId, MachineToken, TeamId};
+use portal_core::entity::{JobId, MachineToken, TeamId, UserId};
 use portal_core::ports::Store;
-use portal_core::service::{Cx, JobService, SyncService, TokenService};
+use portal_core::service::{Cx, HomeService, JobService, SyncService, TokenService};
 use portal_core::DomainError;
+use portal_types::homes::HomeReport;
 use portal_types::jobs::{JobAck, JobClaim, JobReport};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -187,6 +188,49 @@ pub async fn watch(State(app): State<AppRef>, headers: HeaderMap, Query(q): Quer
             return Ok(StatusCode::NOT_MODIFIED.into_response());
         }
     }
+}
+
+// ---- homes: made when a user is made (DESIGN §6.4) ------------------------------------------
+
+/// The homes the machine is to make; like the lists above, `?wait=N` holds a machine that has
+/// them all until there are others.
+pub async fn homes(State(app): State<AppRef>, headers: HeaderMap, Query(q): Query<WaitQuery>) -> Api<Response> {
+    let token = bearer(&headers).ok_or(DomainError::Unauthenticated)?;
+    let known = known_tag(&headers);
+    let until = deadline(q.wait);
+    loop {
+        let mut rx = app.db.subscribe();
+        let token2 = token.clone();
+        let order = app
+            .read(move |cx| {
+                let machine = sync_machine(&*cx.store, &token2)?;
+                HomeService::order(&*cx.store, machine.team_id)
+            })
+            .await?;
+        let (tag, body) = tagged(&order)?;
+        let etag = [(ETAG, format!("\"{tag}\""))];
+        if known.as_deref() != Some(tag.as_str()) {
+            return Ok((etag, [(CONTENT_TYPE, "application/json")], body).into_response());
+        }
+        if !changed(&mut rx, until).await {
+            return Ok((StatusCode::NOT_MODIFIED, etag).into_response());
+        }
+    }
+}
+
+pub async fn home_report(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(user): Path<i64>,
+    Body(report): Body<HomeReport>,
+) -> Api<StatusCode> {
+    let token = bearer(&headers);
+    app.write(move |cx| {
+        let machine = machine(cx, token)?;
+        HomeService::report(cx, &machine, UserId(user), &report)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 // ---- jobs: work on the NAS a machine does for the portal (DESIGN §10.8) --------------------

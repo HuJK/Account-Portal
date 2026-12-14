@@ -5,7 +5,7 @@ orgs / teams / groups / users, and a Linux client periodically pulls its team's
 snapshot and merges it into the local `passwd` / `shadow` / `group` /
 `authorized_keys` files.
 
-> English version of `DESIGN.md` (v0.22). The Chinese document is authoritative
+> English version of `DESIGN.md` (v0.23). The Chinese document is authoritative
 > when the two diverge.
 
 ---
@@ -783,6 +783,23 @@ Every user in the snapshot carries `host_groups` (§2.8). After writing passwd /
 
 Group membership takes effect at login: an addition needs a fresh login, a removal does not affect sessions already open.
 The agent does not write sudoers; the `sudo` attribute works through the distribution's default `%sudo` / `%wheel` rule, and sudo asks for the user's own password.
+
+### 6.4 Homes of new users
+
+When a user is made (by hand, by a registration or by an import) the machine that runs `portal-agent jobs` makes their home on the NAS. Where is the team's setting; the code knows no dataset by name.
+
+- **Team settings**: `home_nfs` (e.g. `10.0.0.7:/pool/Home`) is the NAS directory that the home directory pattern names up to `{username}` (e.g. `/home/`); empty: homes are not made. `home_skel` is the template, a directory on that machine, `/etc/skel` by default, empty for an empty home. `home_mode` is the mode, 0750 by default. A team admin changes them.
+- **Which directory**: what the user's own home (if set) or the team's pattern has after that leading part; a home of `/home/Jeff0102030433` makes `Jeff0102030433`. A user whose home is not in that directory gets none.
+- **How**: when the user is made the database marks their home as to be made (only when the team has `home_nfs`). The jobs machine gets the list by long poll: a directory that is there is **not touched at all** and reported as there; only a missing one is made. It starts root's and 0700, the template's files and directories are copied in (links are not), then it is given to the user (uid:gid) with the team's mode.
+- **NAS not mounted**: nothing is reported, it is tried again later; any other error is reported as failed with the reason, shown on the user's page.
+- **Users from before get none by themselves**, so as not to get in the way of moving homes (an empty home made for somebody whose home has not moved yet). A team admin can ask for one on the user's page ("Make home"); again, only a missing one is made.
+
+```
+GET  /sync/v1/homes?wait=25                       # jobs machine: {nfs_host, nfs_path, skel, mode, homes: [{user_id, username, dir, uid, gid}]}
+POST /sync/v1/homes/{user}                        # {ok, existed?, message?}
+POST /teams/{t}/users/{u}/home                    # team admin: ask again (made only if missing)
+PATCH /teams/{t}                                  # {home_nfs?, home_skel?, home_mode?}
+```
 
 ---
 

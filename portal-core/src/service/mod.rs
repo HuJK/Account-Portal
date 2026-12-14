@@ -9,6 +9,7 @@
 mod account;
 mod auth;
 mod group;
+mod home;
 mod import;
 mod job;
 mod notice;
@@ -24,6 +25,7 @@ mod volume;
 pub use account::{AccountService, NewAccount};
 pub use auth::{AuthService, Login, SESSION_TTL};
 pub use group::{GroupDetail, GroupPatch, GroupService, NewGroup, DEFAULT_GROUP_QUOTA, DEFAULT_USER_GROUP_QUOTA};
+pub use home::HomeService;
 pub use import::ImportService;
 pub use job::{JobService, NewJobRequest, STALE_AFTER};
 pub use notice::{Notice, NoticeService, TodoItem};

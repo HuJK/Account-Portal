@@ -8,6 +8,7 @@ mod config;
 mod etc;
 mod files;
 mod fsx;
+mod homes;
 mod host_groups;
 mod jobs;
 mod keys;

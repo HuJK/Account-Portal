@@ -4946,6 +4946,127 @@ async fn todo_and_notifications() {
     let _ = (tree.storage, tree.lab, tree.dataset, tree.audio);
 }
 
+/// Homes made when a user is made (§6.4): where they go is the team's; the machine gets the
+/// ones to make and says how it went; an admin may ask again.
+#[tokio::test]
+async fn homes_for_new_users() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (alice, alice_s) = t.member(team, "alice").await;
+    let machine = t.machine_token(team, "portal").await;
+    let order = || async { t.get("/sync/v1/homes", &machine).await.ok().body };
+    // no place for homes: nothing to make, and nobody waits for one
+    assert_eq!(order().await["homes"], json!([]));
+    let settings = format!("/api/v1/teams/{team}");
+    for bad in [
+        json!({ "home_nfs": "nas07" }),
+        json!({ "home_nfs": "10.0.0.7:pool" }),
+        json!({ "home_mode": "0640" }),
+        json!({ "home_skel": "skel" }),
+    ] {
+        t.patch(&settings, &t.root, bad).await.is(422);
+    }
+    t.patch(&settings, &alice_s, json!({ "home_nfs": "10.0.0.7:/pool/Home" }))
+        .await
+        .is(403);
+    let r = t
+        .patch(
+            &settings,
+            &t.root,
+            json!({ "home_nfs": "10.0.0.7:/pool/Home", "home_mode": "0770" }),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        (
+            r.body["home_nfs"].clone(),
+            r.body["home_skel"].clone(),
+            r.body["home_mode"].clone()
+        ),
+        (json!("10.0.0.7:/pool/Home"), json!("/etc/skel"), json!("0770"))
+    );
+    // users from before are left alone
+    assert_eq!(order().await["homes"], json!([]));
+
+    // a new user's home is to be made; one with a home of their own by its name; one outside not
+    let (bob, _) = t.member(team, "bob").await;
+    let users = format!("/api/v1/teams/{team}/users");
+    let carol = t
+        .post(&users, &t.root, json!({ "username": "carol", "home": "/home/Carol" }))
+        .await
+        .ok()
+        .id();
+    t.post(&users, &t.root, json!({ "username": "dave", "home": "/data/dave" }))
+        .await
+        .ok();
+    let o = order().await;
+    assert_eq!(
+        (o["nfs_host"].clone(), o["nfs_path"].clone(), o["mode"].clone()),
+        (json!("10.0.0.7"), json!("/pool/Home"), json!("0770"))
+    );
+    let dirs: Vec<_> = o["homes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["dir"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(dirs, ["bob", "Carol"]);
+    assert_eq!(o["homes"][0]["uid"], o["homes"][0]["gid"]);
+    let shown = t.get(&format!("{users}/{bob}"), &t.root).await.ok().body;
+    assert_eq!(shown["home_state"], "pending");
+
+    // the machine says how it went
+    t.post(&format!("/sync/v1/homes/{bob}"), &machine, json!({ "ok": true }))
+        .await
+        .is(204);
+    t.post(
+        &format!("/sync/v1/homes/{carol}"),
+        &machine,
+        json!({ "ok": false, "message": "permission denied" }),
+    )
+    .await
+    .is(204);
+    assert_eq!(order().await["homes"], json!([]));
+    let shown = t.get(&format!("{users}/{carol}"), &t.root).await.ok().body;
+    assert_eq!(
+        (shown["home_state"].clone(), shown["home_message"].clone()),
+        (json!("failed"), json!("permission denied"))
+    );
+    let org = t.get(&settings, &t.root).await.ok().body["org_id"].clone();
+    let other = t
+        .post(
+            &format!("/api/v1/orgs/{org}/teams"),
+            &t.root,
+            json!({ "name": "other", "uid_ranges": [[7000, 7999]], "gid_ranges": [[8500, 8599]] }),
+        )
+        .await
+        .ok()
+        .id();
+    let stranger = t.machine_token(other, "x").await;
+    t.post(&format!("/sync/v1/homes/{bob}"), &stranger, json!({ "ok": true }))
+        .await
+        .is(404);
+
+    // an admin asks again, for a failed one or one from before; not the user
+    t.post(&format!("{users}/{carol}/home"), &alice_s, json!({}))
+        .await
+        .is(403);
+    let r = t.post(&format!("{users}/{alice}/home"), &t.root, json!({})).await.ok();
+    assert_eq!(r.body["home_state"], "pending");
+    t.post(&format!("{users}/{carol}/home"), &t.root, json!({})).await.ok();
+    assert_eq!(order().await["homes"].as_array().unwrap().len(), 2);
+    t.post(
+        &format!("/sync/v1/homes/{alice}"),
+        &machine,
+        json!({ "ok": true, "existed": true }),
+    )
+    .await
+    .is(204);
+    let shown = t.get(&format!("{users}/{alice}"), &t.root).await.ok().body;
+    assert_eq!(shown["home_state"], "done");
+    assert!(shown["home_message"].as_str().unwrap().contains("left alone"));
+}
+
 /// What a node being installed fetches, without a session (DESIGN §6.1).
 #[tokio::test]
 async fn node_install_files() {

@@ -76,7 +76,7 @@ fn placeholders(n: usize) -> String {
 // ---- row mappers ------------------------------------------------------------------------
 
 const TEAM: &str = "id, org_id, name, serial, home_pattern, default_shell, registration_mode, registration_code, \
-                    max_owned_groups, max_groups_per_user, group_approval";
+                    max_owned_groups, max_groups_per_user, group_approval, home_nfs, home_skel, home_mode";
 
 fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
     let mode: String = r.get(6)?;
@@ -97,6 +97,9 @@ fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
         max_owned_groups: r.get(8)?,
         max_groups_per_user: r.get(9)?,
         group_approval: r.get(10)?,
+        home_nfs: r.get(11)?,
+        home_skel: r.get(12)?,
+        home_mode: r.get(13)?,
     })
 }
 
@@ -512,7 +515,8 @@ impl Store for SqliteStore<'_> {
         };
         self.exec_one(
             "UPDATE teams SET name = ?2, home_pattern = ?3, default_shell = ?4, registration_mode = ?5, \
-             registration_code = ?6, max_owned_groups = ?7, max_groups_per_user = ?8, group_approval = ?9 WHERE id = ?1",
+             registration_code = ?6, max_owned_groups = ?7, max_groups_per_user = ?8, group_approval = ?9, \
+             home_nfs = ?10, home_skel = ?11, home_mode = ?12 WHERE id = ?1",
             params![
                 t.id.0,
                 t.name,
@@ -522,7 +526,10 @@ impl Store for SqliteStore<'_> {
                 t.registration_code,
                 t.max_owned_groups,
                 t.max_groups_per_user,
-                t.group_approval
+                t.group_approval,
+                t.home_nfs,
+                t.home_skel,
+                t.home_mode
             ],
             "team",
             t.id.0,
@@ -1268,6 +1275,38 @@ impl Store for SqliteStore<'_> {
                     read_at: r.get(6)?,
                 })
             },
+        )
+    }
+    fn homes_pending(&self, team: TeamId) -> Result<Vec<PendingHome>> {
+        self.rows(
+            "SELECT id, username, uid, gid, home FROM users WHERE team_id = ?1 AND home_state = 'pending' ORDER BY id",
+            [team.0],
+            |r| {
+                Ok(PendingHome {
+                    user: UserId(r.get(0)?),
+                    username: r.get(1)?,
+                    uid: r.get(2)?,
+                    gid: r.get(3)?,
+                    home: r.get(4)?,
+                })
+            },
+        )
+    }
+    fn home_state(&self, user: UserId) -> Result<(Option<String>, String)> {
+        self.conn
+            .query_row(
+                "SELECT home_state, home_message FROM users WHERE id = ?1",
+                [user.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(missing("user", user.0))
+    }
+    fn home_set_state(&mut self, user: UserId, state: Option<&str>, message: &str) -> Result<()> {
+        self.exec_one(
+            "UPDATE users SET home_state = ?2, home_message = ?3 WHERE id = ?1",
+            params![user.0, state, message],
+            "user",
+            user.0,
         )
     }
     fn notifications_unread(&self, account: AccountId) -> Result<u64> {

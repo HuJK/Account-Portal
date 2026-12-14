@@ -47,6 +47,13 @@ pub struct Team {
     pub max_groups_per_user: Option<u32>,
     /// A project group somebody creates for themselves waits for approval (DESIGN §2.9).
     pub group_approval: bool,
+    /// Where homes are made on the NAS, `address:/path`: the directory that holds what
+    /// `home_pattern` names up to `{username}`. `None`: homes are not made (DESIGN §6.4).
+    pub home_nfs: Option<String>,
+    /// What a new home gets, a directory on the machine that makes it.
+    pub home_skel: String,
+    /// Octal, e.g. `0750`.
+    pub home_mode: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

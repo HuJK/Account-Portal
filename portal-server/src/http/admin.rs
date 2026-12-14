@@ -482,6 +482,11 @@ pub struct TeamPatchReq {
     max_groups_per_user: Option<Option<u32>>,
     /// New project groups made by their owners wait for approval.
     group_approval: Option<bool>,
+    /// Where homes are made on the NAS, `address:/path`; `null`: not made.
+    #[serde(default, deserialize_with = "nullable")]
+    home_nfs: Option<Option<String>>,
+    home_skel: Option<String>,
+    home_mode: Option<String>,
 }
 
 pub async fn team_update(
@@ -506,6 +511,9 @@ pub async fn team_update(
             max_owned_groups: req.max_owned_groups,
             max_groups_per_user: req.max_groups_per_user,
             group_approval: req.group_approval,
+            home_nfs: req.home_nfs,
+            home_skel: req.home_skel,
+            home_mode: req.home_mode,
         };
         let team = TeamService::update(cx, &who.actor, TeamId(id), patch)?;
         let ranges = cx.store.team_ranges(team.id)?;

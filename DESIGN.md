@@ -684,6 +684,23 @@ server 升級不必重編 agent。
 群組成員在登入時才生效：新增要重新登入，移除不影響已開啟的 session。
 agent 不寫 sudoers；`sudo` 屬性靠發行版預設的 `%sudo` / `%wheel` 規則生效，sudo 時輸入的是 user 自己的密碼。
 
+### 6.4 新使用者的 home
+
+建立 user 時（手動、註冊通過或匯入都一樣），由執行 `portal-agent jobs` 的那台機器在 NAS 上建立他的 home。位置是 team 的設定，程式不知道任何 dataset 的名稱。
+
+- **team 設定**：`home_nfs`（例如 `10.0.0.7:/pool/Home`）是 Home 目錄樣式在 `{username}` 之前的部分（例如 `/home/`）在 NAS 上對應的資料夾；留空就不建立。`home_skel` 是模板，那台機器上的資料夾，預設 `/etc/skel`，留空只建空的 home。`home_mode` 是權限，預設 0750。team admin 可以改。
+- **哪個資料夾**：user 自己的 home（有設定的話）或 team 的樣式，去掉前面那段之後剩下的名稱；例如 home 是 `/home/Jeff0102030433` 就建 `Jeff0102030433`。home 不在那個目錄底下的 user 不建。
+- **怎麼建**：資料庫在 user 建立時把他標成「等待建立」（只有 team 有設定 `home_nfs` 時）。工作程式用長輪詢拿到清單：資料夾已經存在就**完全不動**，回報「已存在」；不存在才建立。建立時先是 root 的、0700，把模板的檔案與資料夾複製進去（連結不複製），最後交給 user（uid:gid）並設成 team 的權限。
+- **NAS 沒掛上時**不回報，稍後再試；其他錯誤回報「建立失敗」與原因，顯示在 user 頁。
+- **既有的 user 不會自動補建**，避免和搬家撞在一起（例如替還沒搬過來的人先建一個空的 home）。team admin 可以在 user 頁按「建立 home」個別要求，同樣只在不存在時才建。
+
+```
+GET  /sync/v1/homes?wait=25                       # 工作程式：{nfs_host, nfs_path, skel, mode, homes: [{user_id, username, dir, uid, gid}]}
+POST /sync/v1/homes/{user}                        # {ok, existed?, message?}
+POST /teams/{t}/users/{u}/home                    # team admin：再要求一次（不存在才建）
+PATCH /teams/{t}                                  # {home_nfs?, home_skel?, home_mode?}
+```
+
 ---
 
 ## 7. 資料庫：SQLite（結論與用法）

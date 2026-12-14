@@ -118,6 +118,10 @@ pub struct TeamPatch {
     pub max_groups_per_user: Option<Option<u32>>,
     /// Whether a project group somebody creates for themselves waits for approval.
     pub group_approval: Option<bool>,
+    /// `Some(None)`: homes are not made.
+    pub home_nfs: Option<Option<String>>,
+    pub home_skel: Option<String>,
+    pub home_mode: Option<String>,
 }
 
 pub struct TeamService;
@@ -209,6 +213,35 @@ impl TeamService {
             check_label("team name", &name)?;
             detail.insert("name".into(), json!(name));
             team.name = name;
+        }
+        if let Some(nfs) = patch.home_nfs {
+            let nfs = nfs.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+            if let Some(n) = &nfs {
+                let Some((host, path)) = n.split_once(':') else {
+                    return invalid("where homes go is address:/path, e.g. 10.0.0.7:/pool/Home");
+                };
+                crate::storage::nfs_target(host, path, "")?;
+            }
+            detail.insert("home_nfs".into(), json!(nfs));
+            team.home_nfs = nfs;
+        }
+        if let Some(skel) = patch.home_skel {
+            let skel = skel.trim().to_string();
+            if !skel.is_empty() && (!skel.starts_with('/') || skel.contains("..") || skel.chars().any(char::is_control))
+            {
+                return invalid("the template for new homes is an absolute path, or empty for none");
+            }
+            detail.insert("home_skel".into(), json!(skel));
+            team.home_skel = skel;
+        }
+        if let Some(mode) = patch.home_mode {
+            let mode = mode.trim().to_string();
+            match u32::from_str_radix(&mode, 8) {
+                Ok(m) if m <= 0o777 && m & 0o700 == 0o700 => {}
+                _ => return invalid("a home's mode is octal like 0750, and its owner may do everything"),
+            }
+            detail.insert("home_mode".into(), json!(mode));
+            team.home_mode = mode;
         }
         if let Some(p) = patch.home_pattern {
             check_home_pattern(&p)?;

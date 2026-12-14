@@ -2,6 +2,7 @@
 //! Anything that crosses a process boundary as JSON lives here (DESIGN §9.1).
 
 pub mod files;
+pub mod homes;
 pub mod import;
 pub mod jobs;
 pub mod nodes;

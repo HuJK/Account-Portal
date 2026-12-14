@@ -143,7 +143,21 @@ pub async fn user_create(
 pub async fn user_get(State(app): State<AppRef>, headers: HeaderMap, Path((team, user)): Path<(i64, i64)>) -> Api {
     app.read_as(&headers, move |cx, who| {
         let user = UserService::get(cx, &who.actor, user_in(cx, team, user)?)?;
-        Ok(Json(views::user(&user, detail_for(cx, &who.actor, &user)?)))
+        let mut v = views::user(&user, detail_for(cx, &who.actor, &user)?);
+        let (state, message) = cx.store.home_state(user.id)?;
+        v["home_state"] = json!(state);
+        v["home_message"] = json!(message);
+        Ok(Json(v))
+    })
+    .await
+}
+
+/// Asks for the user's home to be made (DESIGN §6.4): if it is missing; one that is there is
+/// left alone.
+pub async fn user_home(State(app): State<AppRef>, headers: HeaderMap, Path((team, user)): Path<(i64, i64)>) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        let (state, message) = HomeService::request(cx, &who.actor, user_in(cx, team, user)?)?;
+        Ok(Json(json!({ "home_state": state, "home_message": message })))
     })
     .await
 }

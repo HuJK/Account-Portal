@@ -112,14 +112,14 @@ fn spell(parts: &[String]) -> String {
 }
 
 /// Goes down from `dir`, one real directory at a time.
-fn descend(mut dir: Dir, parts: &[String]) -> io::Result<Dir> {
+pub(crate) fn descend(mut dir: Dir, parts: &[String]) -> io::Result<Dir> {
     for part in parts {
         dir = dir.child(os(part))?;
     }
     Ok(dir)
 }
 
-fn open_mount(mount: &Mount, require_nfs: bool) -> Result<Dir> {
+pub(crate) fn open_mount(mount: &Mount, require_nfs: bool) -> Result<Dir> {
     let dir = Dir::open(&mount.point).with_context(|| format!("open {}", mount.point.display()))?;
     if require_nfs && !dir.is_nfs()? {
         bail!("{} is not an NFS mount any more", mount.point.display());
@@ -955,6 +955,9 @@ pub fn run(config: &Config, once: bool) -> Result<()> {
         if tend {
             Provisioner::new().look(config, &client, 0, &layout)?;
         }
+        if config.storage.provision {
+            crate::homes::once(config, &client)?;
+        }
     } else {
         // Looking into directories for the portal's file browser, beside the jobs.
         let c = config.clone();
@@ -962,6 +965,11 @@ pub fn run(config: &Config, once: bool) -> Result<()> {
         // And the quotas of the NAS, when this machine was told how to reach it.
         let c = config.clone();
         std::thread::spawn(move || crate::quota::serve(&c));
+        // And the homes of new users, where this machine makes directories.
+        if config.storage.provision {
+            let c = config.clone();
+            std::thread::spawn(move || crate::homes::serve(&c));
+        }
         // And the volumes' directories, as soon as the list changes.
         if tend {
             let (c, l) = (config.clone(), layout.clone());

@@ -69,6 +69,17 @@ pub struct VolumeListed {
     pub children: u64,
 }
 
+/// A user whose home is to be made (DESIGN §6.4).
+#[derive(Debug, Clone)]
+pub struct PendingHome {
+    pub user: UserId,
+    pub username: String,
+    pub uid: u32,
+    pub gid: u32,
+    /// Their own home, when they have one.
+    pub home: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewJob {
     pub team: TeamId,
@@ -292,6 +303,11 @@ pub trait Store {
     /// Newest first; `before`: only those with a smaller id.
     fn notifications(&self, account: AccountId, limit: usize, before: Option<i64>) -> Result<Vec<Notification>>;
     fn notifications_unread(&self, account: AccountId) -> Result<u64>;
+    /// Users of the team whose home is to be made.
+    fn homes_pending(&self, team: TeamId) -> Result<Vec<PendingHome>>;
+    /// `None`: nothing to do; otherwise `pending`, `done` or `failed`, and a message.
+    fn home_state(&self, user: UserId) -> Result<(Option<String>, String)>;
+    fn home_set_state(&mut self, user: UserId, state: Option<&str>, message: &str) -> Result<()>;
     /// `None`: all of them.
     fn notifications_read(&mut self, account: AccountId, ids: Option<&[i64]>, now: i64) -> Result<()>;
     /// The group an archived volume comes back to.
