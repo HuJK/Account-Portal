@@ -75,10 +75,10 @@ pub enum AuthorizedKeysMode {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
-    /// Create, correct and archive volume directories through this node's NFS mounts.
-    /// Needs the export to keep root for this node. Turn it off on nodes that should
-    /// only use the volumes.
-    #[serde(default = "yes")]
+    /// Create, correct and archive volume directories through this machine's NFS mounts.
+    /// Needs the export to keep root for it. For the machine that runs `portal-agent jobs`;
+    /// a compute node only uses the volumes and leaves this off.
+    #[serde(default)]
     pub provision: bool,
     /// Hand the volume list to the `portal_nfs` kernel module.
     #[serde(default)]
@@ -147,7 +147,7 @@ impl Default for JobsConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            provision: true,
+            provision: false,
             kmod: KmodMode::Auto,
             require_nfs: true,
             automount: true,
@@ -263,7 +263,7 @@ mod tests {
         let config: Config = toml::from_str("server = \"https://p\"\ntoken_file = \"/t\"\n").unwrap();
         assert_eq!(config.min_users_guard, 1);
         assert_eq!(config.host_groups[&HostGroup::Sudo], vec!["sudo", "wheel"]);
-        assert!(config.storage.provision);
+        assert!(!config.storage.provision);
         assert_eq!(config.storage.kmod, KmodMode::Auto);
         assert_eq!(config.paths.etc, PathBuf::from("/etc"));
         assert_eq!(config.paths.kmod_nodes, PathBuf::from("/proc/fs/portal_nfs/nodes"));
@@ -272,10 +272,10 @@ mod tests {
     #[test]
     fn storage_section_and_typos() {
         let config: Config = toml::from_str(
-            "server = \"https://p\"\ntoken_file = \"/t\"\n[storage]\nprovision = false\nkmod = \"required\"\n",
+            "server = \"https://p\"\ntoken_file = \"/t\"\n[storage]\nprovision = true\nkmod = \"required\"\n",
         )
         .unwrap();
-        assert!(!config.storage.provision);
+        assert!(config.storage.provision);
         assert_eq!(config.storage.kmod, KmodMode::Required);
         // a misspelt key is an error, not a silently ignored setting
         assert!(toml::from_str::<Config>("server = \"https://p\"\ntoken_file = \"/t\"\nmin_user_guard = 5\n").is_err());

@@ -9,7 +9,9 @@
 #   --ca FILE          trust this CA for the portal (a portal with its own CA, e.g. Caddy `tls internal`)
 #   --token-file FILE  the machine token; without it the token is asked for on the terminal
 #   --no-kmod          leave the kernel module out
-#   --no-provision     this node only uses volumes; another node creates their directories
+#   --provision        this node also creates, corrects and archives the volumes' directories
+#                      (the NAS has to keep root for it). Not needed: the machine installed
+#                      with --jobs does that.
 #   --jobs             this machine does the portal's work on the NAS instead (DESIGN §10.8):
 #                      creates the volumes' directories at once, moves old directories in and
 #                      repairs group and modes. No accounts, ssh keys or kernel module are set
@@ -24,7 +26,7 @@ SERVER=""
 CA=""
 TOKEN_FILE=""
 KMOD=1
-PROVISION=true
+PROVISION=false
 JOBS=0
 YES=0
 
@@ -38,8 +40,8 @@ while [ $# -gt 0 ]; do
 	--ca) CA=${2:?--ca needs a file}; shift ;;
 	--token-file) TOKEN_FILE=${2:?--token-file needs a file}; shift ;;
 	--no-kmod) KMOD=0 ;;
-	--no-provision) PROVISION=false ;;
-	--jobs) JOBS=1; KMOD=0 ;;
+	--provision) PROVISION=true ;;
+	--jobs) JOBS=1; KMOD=0; PROVISION=true ;;
 	--yes) YES=1 ;;
 	-h | --help) sed -n '2,21p' "$0" 2>/dev/null || true; exit 0 ;;
 	*) die "不認得的參數 $1" ;;
@@ -139,7 +141,8 @@ docker = ["docker"]
 sudo = ["sudo", "wheel"]
 
 [storage]
-# Create, correct and archive volume directories through this node's NFS mounts.
+# Create, correct and archive volume directories through this machine's NFS mounts. For the
+# machine that does the portal's work (--jobs); a compute node only uses the volumes.
 provision = $PROVISION
 # Hand the volume list to the portal_nfs kernel module when it is loaded.
 kmod = "auto"

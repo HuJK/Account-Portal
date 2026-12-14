@@ -107,6 +107,7 @@ server = "http://127.0.0.1:$PORT"
 token_file = "$NODE/etc/account-agent/token"
 
 [storage]
+provision = true
 require_nfs = false
 
 [paths]

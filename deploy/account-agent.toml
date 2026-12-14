@@ -20,9 +20,10 @@ docker = ["docker"]
 sudo = ["sudo", "wheel"]
 
 [storage]
-# Create, correct and archive volume directories through this node's NFS mounts. Needs the
-# export to keep root for this node. false on nodes that only use the volumes.
-provision = true
+# Create, correct and archive volume directories through this machine's NFS mounts. Needs the
+# export to keep root for it. true on the machine that runs `portal-agent jobs`; a compute
+# node only uses the volumes.
+provision = false
 # auto: hand the volume list to the portal_nfs kernel module when it is loaded
 # required: a run fails when it is not    off: never
 kmod = "auto"

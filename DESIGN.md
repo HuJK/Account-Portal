@@ -588,7 +588,7 @@ docker = ["docker"]
 sudo   = ["sudo", "wheel"] # Ubuntu 是 sudo，Fedora 是 wheel；這台不接受 sudo 屬性就設成 []
 
 [storage]                  # NAS 上的存放區（§10.4、§10.7）
-provision = true           # 透過這台的 NFS 掛載建立、修正、封存目錄；只使用、不負責建立的節點設 false
+provision = false          # true：透過這台的 NFS 掛載建立、修正、封存目錄（jobs 那台）；運算節點只使用，維持 false
 kmod = "auto"              # auto | required | off：把存放區清單交給 portal_nfs
 ```
 
@@ -607,7 +607,7 @@ curl -fsSk https://portal/install/files/ca.pem -o /tmp/portal-ca.pem \
 腳本（`deploy/install-node.sh`）在終端機上詢問 token（不進 shell 歷史），安裝靜態的 `portal-agent`、寫設定檔、
 讓 sshd 讀 `/etc/ssh/authorized_keys.d/%u`、以 DKMS 編譯並載入 `portal_nfs`（用核心自己的編譯器版本），
 先 `--dry-run` 給人確認，再啟用 timer。每個下載都對 `/install/SHA256SUMS` 檢查。再跑一次就是升級，設定檔與 token 保留。
-選項：`--no-kmod`、`--no-provision`、`--token-file`、`--yes`。
+選項：`--no-kmod`、`--provision`、`--token-file`、`--yes`。
 
 `--jobs`（v0.14）給 portal 自己那台，或任何一台掛著 NAS、保留 root 的機器：不同步帳號、不設定 sshd、不裝核心模組，
 只安裝並啟動 `account-agent-jobs.service`（`portal-agent jobs`），負責 NAS 上的工作（§10.8），包含自己掛載 portal 列出的掛載點（沒有 `mount.nfs` 時腳本會裝 `nfs-common`）。任何發行版都可以。裝在 portal 自己那台時，token 可以不經網頁，直接在本機簽發：`portal-server token <team id> <名稱>`（印出一次；稽核紀錄裡沒有帳號）。
@@ -1219,6 +1219,8 @@ NAS 端 daemon 保留給不能在節點裝核心模組的環境。
 
 **節點端：`portal-agent` 加 `portal_nfs`**
 
+**運算節點預設不碰目錄（v0.20）**：建立、修正、封存存放區目錄的是執行 `portal-agent jobs` 的那一台（通常就是 portal 本機，§10.8），清單一變就做。運算節點的 `portal-agent sync` 只同步帳號、ssh 公鑰，並把存放區清單交給核心模組，所以 NAS 只需要對 jobs 那台保留 root。下面「每個節點都建立目錄」的做法仍然可用（安裝時加 `--provision`，或設定 `storage.provision = true`），但不再是預設。
+
 NAS 上不裝任何東西。NAS 的匯出對所有運算節點保留 root（§10.5），每個節點的 agent 透過自己的 NFS 掛載操作：
 
 1. **建立目錄**：使用者在 portal 新增存放區後，各節點的 agent 在下一輪同步看到，
@@ -1288,7 +1290,7 @@ daemon 套用後 `POST /sync/v1/storage/status` 回報已套用的 serial 與問
 
 **節點端做法的匯出設定**
 
-- 對運算節點的網段保留 root：Linux 與 Synology 是 `no_root_squash`，TrueNAS 是 Maproot User 設為 `root`。
+- 對執行 `portal-agent jobs` 的那一台保留 root（運算節點預設不建立目錄，不需要；用 `--provision` 安裝的節點才要）：Linux 與 Synology 是 `no_root_squash`，TrueNAS 是 Maproot User 設為 `root`。
 - NAS 不要在伺服器端查群組（Linux NFS 服務的 `--manage-gids`、TrueNAS 的「Support >16 groups」），
   除非 NAS 上有同一份帳號。開著的話 NAS 會丟掉請求帶來的附加群組，改用自己查到的。
 - NFSv4 用數字 id：TrueNAS 勾「NFSv3 ownership model for NFSv4」；Linux 客戶端預設就是。
@@ -1567,7 +1569,7 @@ portal 只負責排工作與顯示進度；動手的是一台掛著 NAS、保留
 
 - 常駐的 systemd 服務（`account-agent-jobs.service`），每 5 秒問 portal 有沒有工作。安裝：安裝指令加 `--jobs`（§6.1）。
 - **不同步帳號**：不動本機的 `passwd` / `shadow` / `group`，也不放 ssh key、不裝核心模組，所以可以放在不是給使用者登入的機器上。
-- **存放區的目錄立刻建立**：存放區清單一有變動就照 §10.4 建立、修正、封存目錄，不必等運算節點的下一輪同步（`storage.provision = false` 可關掉）。
+- **存放區的目錄立刻建立**：存放區清單一有變動就照 §10.4 建立、修正、封存目錄，不必等運算節點的下一輪同步（這台的設定是 `storage.provision = true`，`--jobs` 安裝時自動寫入）。
 - 任何發行版都可以，只需要靜態的 `portal-agent`。
 
 **掛載點**

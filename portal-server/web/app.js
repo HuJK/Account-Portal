@@ -1310,7 +1310,7 @@ async function installPanel() {
       h('li', null, tr('會詢問 token（輸入時不顯示），安裝 portal-agent、設定 sshd 讀取 portal 管理的 ssh key、用 DKMS 編譯並載入核心模組 portal_nfs，試跑一次讓你確認後，每 2 分鐘同步。',
         'It asks for the token (not echoed), installs portal-agent, sets sshd to read the ssh keys the portal manages, builds and loads the portal_nfs kernel module with DKMS, does a trial run for you to confirm, then syncs every 2 minutes.')),
       h('li', null, tr('選項加在指令最後：', 'Options go at the end of the command: '), mono('--no-kmod'), tr(' 不裝核心模組；', ' skips the kernel module; '),
-        mono('--no-provision'), tr(' 這台只使用存放區、不負責建立目錄；', ' this machine only uses volumes and does not create directories; '),
+        mono('--provision'), tr(' 這台也負責建立存放區的目錄（NAS 要對它保留 root；一般不需要，--jobs 那台會做）；', ' this machine also creates the volumes\' directories (the NAS has to keep root for it; usually not needed, the --jobs machine does that); '),
         mono(tr('--token-file 檔案', '--token-file FILE')), tr(' 從檔案讀 token；', ' reads the token from a file; '), mono('--yes'), tr(' 不詢問直接啟用。', ' enables without asking.')),
       h('li', null, tr('再執行一次就是升級，設定檔與 token 會保留。', 'Running it again upgrades; the configuration and token are kept.')),
       h('li', null, mono('--jobs'), tr('：給 portal 自己這台（或任何一台掛著 NAS、保留 root 的機器）。不同步帳號、不裝核心模組，只負責 NAS 上的工作：存放區一建立就建目錄、匯入舊資料夾、修正權限。任何發行版都可以。',

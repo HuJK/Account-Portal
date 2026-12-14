@@ -5,7 +5,7 @@ orgs / teams / groups / users, and a Linux client periodically pulls its team's
 snapshot and merges it into the local `passwd` / `shadow` / `group` /
 `authorized_keys` files.
 
-> English version of `DESIGN.md` (v0.19). The Chinese document is authoritative
+> English version of `DESIGN.md` (v0.20). The Chinese document is authoritative
 > when the two diverge.
 
 ---
@@ -676,7 +676,7 @@ docker = ["docker"]
 sudo   = ["sudo", "wheel"] # sudo on Ubuntu, wheel on Fedora; set to [] to refuse the sudo attribute on this node
 
 [storage]                  # volumes on the NAS (§10.4, §10.7)
-provision = true           # create, correct and archive directories through this node's NFS mounts; false on nodes that only use them
+provision = false          # true: create, correct and archive directories through this machine's NFS mounts (the jobs machine); compute nodes only use them and stay false
 kmod = "auto"              # auto | required | off: hand the volume list to portal_nfs
 ```
 
@@ -696,7 +696,7 @@ curl -fsSk https://portal/install/files/ca.pem -o /tmp/portal-ca.pem \
 The script (`deploy/install-node.sh`) asks for the token on the terminal (so it stays out of shell history), installs the static `portal-agent`, writes the config,
 makes sshd read `/etc/ssh/authorized_keys.d/%u`, builds and loads `portal_nfs` with DKMS (using the compiler the kernel was built with),
 shows a `--dry-run` for confirmation, then enables the timer. Every download is checked against `/install/SHA256SUMS`. Running it again upgrades and keeps the config and token.
-Options: `--no-kmod`, `--no-provision`, `--token-file`, `--yes`.
+Options: `--no-kmod`, `--provision`, `--token-file`, `--yes`.
 
 `--jobs` (v0.14) is for the portal's own machine, or any machine that has the NAS mounted and keeps root: it syncs no accounts, does not configure sshd and installs no kernel module;
 it only installs and starts `account-agent-jobs.service` (`portal-agent jobs`), which does the work on the NAS (§10.8), including mounting the mount points the portal lists by itself (the script installs `nfs-common` when `mount.nfs` is missing). Any distribution will do. On the portal's own host the token need not come from the web page: `portal-server token <team id> <name>` issues one locally (printed once; the audit log shows no account for it).
@@ -1396,6 +1396,8 @@ cannot install a kernel module on their nodes.
 
 **Node side: `portal-agent` with `portal_nfs`**
 
+**Compute nodes leave the directories alone by default (v0.20)**: the machine that runs `portal-agent jobs` (usually the portal's own host, §10.8) creates, corrects and archives the volumes' directories, as soon as the list changes. A compute node's `portal-agent sync` only syncs accounts and ssh keys and hands the volume list to the kernel module, so the NAS has to keep root for the jobs machine only. Having every node create directories, as described below, still works (install with `--provision`, or set `storage.provision = true`), but is no longer the default.
+
 Nothing is installed on the NAS. Its export keeps root for every compute node (§10.5), and the
 agent on each node works through that node's own NFS mount:
 
@@ -1484,7 +1486,7 @@ After applying, the daemon reports the applied serial and any problems via
 
 **Export settings for the node-side way**
 
-- Keep root for the compute nodes' network: `no_root_squash` on Linux and Synology, Maproot User
+- Keep root for the machine that runs `portal-agent jobs` (compute nodes do not create directories by default and need none; only nodes installed with `--provision` do): `no_root_squash` on Linux and Synology, Maproot User
   set to `root` on TrueNAS.
 - Do not let the NAS resolve groups server-side (`--manage-gids` of the Linux NFS service,
   "Support >16 groups" on TrueNAS) unless it has the same accounts. With it on, the NAS drops
@@ -1825,7 +1827,7 @@ own machine.
   log in to.
 - **Volume directories are created at once**: as soon as the volume list changes it creates,
   corrects and archives directories as in §10.4, without waiting for the compute nodes' next sync
-  (`storage.provision = false` turns this off).
+  (this machine's config says `storage.provision = true`, written by an install with `--jobs`).
 - Any distribution will do; all it needs is the static `portal-agent`.
 
 **Mount points**

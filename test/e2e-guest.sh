@@ -95,7 +95,8 @@ echo 'root:*:19000:0:99999:7:::' >/etc/shadow
 chmod 600 /etc/shadow
 echo "$MACHINE" >/etc/account-agent/token
 chmod 600 /etc/account-agent/token
-printf 'server = "http://127.0.0.1:8080"\ntoken_file = "/etc/account-agent/token"\n' >/etc/account-agent/config.toml
+# This one node also creates the volumes' directories; by default only the jobs machine does.
+printf 'server = "http://127.0.0.1:8080"\ntoken_file = "/etc/account-agent/token"\n[storage]\nprovision = true\n' >/etc/account-agent/config.toml
 cp /etc/passwd /tmp/passwd.before
 yes "the agent runs" agent
 has "it says the module is missing" /tmp/agent.out 'portal_nfs is not loaded'
