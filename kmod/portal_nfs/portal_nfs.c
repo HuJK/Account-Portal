@@ -14,7 +14,11 @@
  *      everything else;
  *   2. below a node, makes new objects, chmod, chgrp and rename end up with the group and
  *      the group/other permission bits of the node. The node is the first listed directory
- *      going up from the object. Nothing is rewritten anywhere else.
+ *      going up from the object. Nothing is rewritten anywhere else;
+ *   3. refuses with EPERM, to everyone including root, to rmdir a listed directory, to
+ *      rename one, or to rename anything onto one. They are the portal's volumes, made and
+ *      removed only from its own machine, which does not load this module. What is inside
+ *      them, and the directories on the way to them, are not protected.
  *
  * Nothing is needed on the server. Anything the module does not recognise is passed through
  * untouched, so the failure mode is stock NFS behaviour.
@@ -147,11 +151,13 @@ enum {
 	PN_ST_LOOKUP, /* paths looked up in the node table */
 	PN_ST_STEP, /* table entries examined for those */
 	PN_ST_HIT, /* lookups that found a governing node */
+	PN_ST_REFUSED, /* rmdir and rename of a listed directory refused */
 	PN_ST_MAX
 };
 static const char *const pn_stat_names[PN_ST_MAX] = { "override",  "cred_new",	  "rcu_retry",
 						      "mode_rewrite", "fixup",	  "fixup_err",
-						      "node_lookup", "node_step", "node_hit" };
+						      "node_lookup", "node_step", "node_hit",
+						      "refused" };
 static DEFINE_PER_CPU(unsigned long[PN_ST_MAX], pn_stats);
 #define pn_count(which) this_cpu_inc(pn_stats[which])
 #define pn_count_n(which, n) this_cpu_add(pn_stats[which], n)
@@ -1004,11 +1010,13 @@ static bool pn_has_devname(struct dentry *dentry)
 }
 
 /*
- * The node that governs @dentry, which need not exist yet: the first listed directory going
- * up from it on the server, itself included. Where the export is mounted, and whether a
- * directory inside it was mounted instead, makes no difference. May sleep.
+ * The node of @dentry, which need not exist yet, found by walking the table next to its path
+ * on the server. Without @exact that is the node that governs it: the first listed directory
+ * going up from it, itself included. With @exact it is @dentry itself or nothing. Where the
+ * export is mounted, and whether a directory inside it was mounted instead, makes no
+ * difference. Copies the node's rule to @r. May sleep.
  */
-static bool pn_rule_of(struct dentry *dentry, struct pn_rule *r)
+static bool pn_find(struct dentry *dentry, bool exact, struct pn_rule *r)
 {
 	const struct nfs_server *server = NFS_SB(dentry->d_sb);
 	const struct pn_node *n, *hit = NULL;
@@ -1018,8 +1026,6 @@ static bool pn_rule_of(struct dentry *dentry, struct pn_rule *r)
 	u8 addr[16];
 	bool known;
 
-	if (!READ_ONCE(pn_enabled) || !READ_ONCE(pn_rewrite) || uid_eq(current_fsuid(), GLOBAL_ROOT_UID))
-		return false;
 	if (!pn_addr_of((const struct sockaddr *)&server->nfs_client->cl_addr, addr))
 		return false;
 	/* Other servers cost one probe and no path. */
@@ -1061,6 +1067,9 @@ static bool pn_rule_of(struct dentry *dentry, struct pn_rule *r)
 			hit = n;
 		p += len;
 	}
+	/* @n is still set only if the walk used up the path: then it is @dentry's own entry. */
+	if (exact && hit != n)
+		hit = NULL;
 	if (hit)
 		*r = hit->rule;
 	rcu_read_unlock();
@@ -1071,6 +1080,30 @@ static bool pn_rule_of(struct dentry *dentry, struct pn_rule *r)
 out:
 	kfree(buf);
 	return hit != NULL;
+}
+
+/* The node that governs @dentry, for the group and permission rules. May sleep. */
+static bool pn_rule_of(struct dentry *dentry, struct pn_rule *r)
+{
+	if (!READ_ONCE(pn_enabled) || !READ_ONCE(pn_rewrite) || uid_eq(current_fsuid(), GLOBAL_ROOT_UID))
+		return false;
+	return pn_find(dentry, false, r);
+}
+
+/*
+ * The listed directories themselves belong to the portal, which makes, renames and removes
+ * them from a machine that does not load this module. Here nobody, root included, may
+ * remove one, rename one, or rename something onto one. @dentry may be negative: a name that
+ * is a listed directory is refused whether or not the directory is there. May sleep.
+ */
+static bool pn_refuse(struct dentry *dentry)
+{
+	struct pn_rule r;
+
+	if (!READ_ONCE(pn_enabled) || !pn_find(dentry, true, &r))
+		return false;
+	pn_count(PN_ST_REFUSED);
+	return true;
 }
 
 /*
@@ -1468,12 +1501,14 @@ static int pn_nfs_unlink(struct inode *dir, struct dentry *dentry)
 static int pn_nfs_rmdir(struct inode *dir, struct dentry *dentry)
 {
 	struct pn_scope s;
-	int ret;
+	int ret = -EPERM;
 
 	PN_IN();
-	pn_enter(&s, dir->i_gid, true);
-	ret = orig_nfs_rmdir(dir, dentry);
-	pn_leave(&s);
+	if (!pn_refuse(dentry)) {
+		pn_enter(&s, dir->i_gid, true);
+		ret = orig_nfs_rmdir(dir, dentry);
+		pn_leave(&s);
+	}
 	PN_OUT();
 	return ret;
 }
@@ -1487,6 +1522,11 @@ static int pn_nfs_rename(PN_IDMAP_P struct inode *old_dir, struct dentry *old_de
 	int ret;
 
 	PN_IN();
+	/* Neither side may be a listed directory, so that covers RENAME_EXCHANGE too. */
+	if (pn_refuse(old_dentry) || pn_refuse(new_dentry)) {
+		PN_OUT();
+		return -EPERM;
+	}
 	/* The node of where it is going, looked up while that name is still the new dentry's. */
 	ruled = old_dir != new_dir && !(flags & RENAME_EXCHANGE) && pn_rule_of(new_dentry, &r);
 	/* The server checks write access to both directories with one credential. */

@@ -110,6 +110,7 @@ run() {
 	yes "$tag stock: group within the first 16 works" alice ls $M/Code
 	no "$tag stock: directory of the 17th+ group is refused" alice ls $A
 	no "$tag stock: cannot create there" alice touch $A/x
+	yes "$tag stock: root may rename a listed directory" sh -c "mv $M/Models $M/Models.x && mv $M/Models.x $M/Models"
 
 	echo "# with portal_nfs"
 	yes "$tag load" load
@@ -210,14 +211,41 @@ run() {
 	yes "$tag non-member reads where others may" mallory ls $V
 	no "$tag non-member cannot create there" mallory touch $V/x
 
+	echo "# a listed directory itself is not removed or renamed, by anyone"
+	# Video is empty and Dataset, above it, writable for alice: only the module is in the way.
+	refused=$(stat_of refused)
+	eq "$tag Video is empty" "$(ls -A /srv/exp/$tag/Dataset/Video)" ""
+	no "$tag root cannot rmdir a listed directory" rmdir $M/Models
+	no "$tag a member cannot rmdir one" alice rmdir $V
+	no "$tag root cannot rename one" mv $V $M/Dataset/Video.old
+	no "$tag a member cannot rename one" alice mv $V $M/Dataset/Video.old
+	yes "$tag a member makes a directory next to it" alice mkdir $M/Dataset/fresh
+	no "$tag root cannot rename a directory onto one" mv -T $M/Dataset/fresh $V
+	no "$tag a member cannot rename a directory onto one" alice mv -T $M/Dataset/fresh $V
+	with_planned() { { nodes 127.0.0.1 $tag; echo "20001 rw ro 127.0.0.1:/srv/exp/$tag/Dataset/Planned"; } | put; }
+	yes "$tag list a directory that is not there yet" with_planned
+	no "$tag nothing can be renamed to its name" alice mv $M/Dataset/fresh $M/Dataset/Planned
+	nodes 127.0.0.1 $tag | put
+	eq "$tag back to the full list" "$(cat $NODES)" "$(nodes 127.0.0.1 $tag)"
+	eq "$tag both are still there as they were" "$(srv $tag/Models) $(srv $tag/Dataset/Video)" "0:20050 2770 0:20060 2775"
+	eq "$tag every refusal is counted" "$(($(stat_of refused) - refused))" "7"
+	yes "$tag a directory that is not listed is renamed as usual" alice mv $M/Dataset/fresh $M/Dataset/fresh2
+	yes "$tag and removed" alice rmdir $M/Dataset/fresh2
+	yes "$tag a member renames a directory inside a listed one, named like another" \
+		alice sh -c "mkdir $V/Audio && mv $V/Audio $V/Text"
+	yes "$tag and removes it" alice rmdir $V/Text
+	yes "$tag root does the same" sh -c "mkdir $V/Audio && mv $V/Audio $V/Text && rmdir $V/Text"
+
 	echo "# switches"
 	param rewrite 0
 	yes "$tag rewrite=0: create" alice sh -c "umask 022; echo n >$A/norw"
 	eq "$tag rewrite=0: only the group limit is lifted" "$(srv $tag/Dataset/Audio/norw)" "30001:20050 644"
+	no "$tag rewrite=0: listed directories are still protected" rmdir $M/Models
 	param rewrite 1
 	param enabled 0
 	flush
 	no "$tag enabled=0: refused again" alice ls $A
+	yes "$tag enabled=0: root may rename a listed directory" sh -c "mv $V $M/Dataset/Video.off && mv $M/Dataset/Video.off $V"
 	param enabled 1
 	yes "$tag enabled=1: works again" alice ls $A
 
@@ -256,7 +284,7 @@ run() {
 	eq "$tag Audio governs it without the storage mounted" "$(srv $tag/Dataset/Audio/a/alone)" "30001:20050 660"
 	yes "$tag back to the storage" sh -c "umount /mnt/$tag-in && mount.nfs 127.0.0.1:/srv/exp/$tag $M -o vers=$vers,nolock"
 
-	grep -E 'override|fixup|node_' /sys/module/portal_nfs/parameters/stats | tr '\n' ' ' | sed 's/^/# stats: /'
+	grep -E 'override|fixup|node_|refused' /sys/module/portal_nfs/parameters/stats | tr '\n' ' ' | sed 's/^/# stats: /'
 	echo
 	echo "# unload and reload under load"
 	for i in 1 2 3 4 5 6; do
@@ -282,6 +310,7 @@ run() {
 	yes "$tag unload" rmmod portal_nfs
 	flush
 	no "$tag after unload: stock behaviour is back" alice ls $A
+	yes "$tag after unload: root may rmdir an empty listed directory" rmdir $M/Models
 	yes "$tag umount" umount $M
 }
 
