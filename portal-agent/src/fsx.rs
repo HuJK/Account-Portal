@@ -211,6 +211,8 @@ pub struct Entry {
     pub meta: Meta,
     pub kind: Kind,
     pub size: u64,
+    /// Bytes it takes on disk.
+    pub blocks: u64,
     /// Unix seconds.
     pub mtime: i64,
 }
@@ -313,8 +315,16 @@ impl Dir {
                 _ => Kind::Other,
             },
             size: st.st_size as u64,
+            blocks: (st.st_blocks as u64).saturating_mul(512),
             mtime: st.st_mtime,
         })
+    }
+
+    /// Removes the directory `name` of this one; only an empty one.
+    pub fn rmdir(&self, name: &OsStr) -> io::Result<()> {
+        let n = component(name)?;
+        // SAFETY: `n` is a valid C string relative to the open directory.
+        check(unsafe { libc::unlinkat(self.0.as_raw_fd(), n.as_ptr(), libc::AT_REMOVEDIR) }).map(drop)
     }
 
     /// Whether there is anything called `name` here, a dangling link included.

@@ -32,8 +32,8 @@ pub struct NewGroup {
     pub quota: Option<u64>,
 }
 
-/// What a new project may use when nobody says: 1 TiB.
-pub const DEFAULT_GROUP_QUOTA: u64 = 1 << 40;
+/// What a new project may use when nobody says: 100 GiB.
+pub const DEFAULT_GROUP_QUOTA: u64 = 100 << 30;
 /// Longest description in bytes.
 const MAX_DESCRIPTION: usize = 2000;
 
@@ -220,7 +220,7 @@ impl GroupService {
         // whoever approves it.
         if join.is_some() && !waits && limit.is_none_or(|b| b > DEFAULT_GROUP_QUOTA) {
             return invalid(
-                "more than 1 TB (or no limit) is for a team admin to give: create the project with 1 TB and ask them to raise it",
+                "more than 100 GB (or no limit) is for a team admin to give: create the project with 100 GB and ask them to raise it",
             );
         }
         cx.store.group_set_details(id, &description(&new.description)?, limit)?;

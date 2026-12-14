@@ -357,6 +357,181 @@ impl Walk<'_> {
     }
 }
 
+/// The storage's root directory, opened through this machine's mount.
+fn storage_root(storage: &StorageNodes, mounts: &[Mount], require_nfs: bool) -> Result<Dir> {
+    let host = host(storage)?;
+    let full = components(&storage.nfs_path);
+    let Some((mount, rest)) = crate::storage::locate(mounts, host, &full) else {
+        bail!("{}:{} is not mounted on this machine", storage.nfs_host, spell(&full));
+    };
+    descend(open_mount(mount, require_nfs)?, rest).with_context(|| format!("open the storage root {}", spell(&full)))
+}
+
+/// The directory that holds `rel` (relative to the storage root), and the last name.
+fn parent_of(storage: &StorageNodes, mounts: &[Mount], require_nfs: bool, rel: &str) -> Result<(Dir, OsString)> {
+    let parts = components(rel);
+    let Some((name, above)) = parts.split_last() else {
+        bail!("an empty path");
+    };
+    let root = storage_root(storage, mounts, require_nfs)?;
+    let dir = descend(root, above).with_context(|| format!("open the directory above {rel}"))?;
+    Ok((dir, OsString::from(name)))
+}
+
+fn exists(dir: &Dir, name: &OsStr) -> Result<bool> {
+    dir.has(name).context("look")
+}
+
+/// Moves a volume's directory from `from` to `to`, both relative to the storage root: one
+/// rename, nothing is copied. Run again after it was done (the machine stopped before it
+/// could tell the portal), it finds the work done.
+fn move_volume(
+    storage: &StorageNodes,
+    mounts: &[Mount],
+    require_nfs: bool,
+    from: &str,
+    to: &str,
+    missing_is_fine: bool,
+) -> Result<()> {
+    let (src, a) = parent_of(storage, mounts, require_nfs, from)?;
+    let (dst, b) = parent_of(storage, mounts, require_nfs, to)?;
+    match (exists(&src, &a)?, exists(&dst, &b)?) {
+        (true, false) => {
+            if src.entry(&a)?.kind != Kind::Dir {
+                bail!("{from} is not a directory");
+            }
+            // A rename replaces an empty directory it finds; nothing is there, as just seen.
+            src.rename_into(&a, &dst, &b)
+                .with_context(|| format!("rename {from} to {to}"))
+        }
+        (false, true) => Ok(()),
+        (true, true) => bail!("{to} is already there on the NAS: somebody made it; move it away first"),
+        (false, false) if missing_is_fine => Ok(()),
+        (false, false) => bail!("{from} is not there on the NAS"),
+    }
+}
+
+/// Archives: the directory goes, with everything in it, to the storage's trash, which only
+/// root can enter. Nothing is deleted.
+fn archive_volume(storage: &StorageNodes, mounts: &[Mount], require_nfs: bool, from: &str, to: &str) -> Result<()> {
+    let root = storage_root(storage, mounts, require_nfs)?;
+    let trash = OsStr::new(".trash");
+    root.mkdir(trash, 0o700).context("make .trash")?;
+    let t = root.child(trash).context("open .trash")?;
+    let m = t.meta()?;
+    if (m.uid, m.gid, m.mode) != (0, 0, 0o700) {
+        t.chown(0, 0)?;
+        t.chmod(0o700)?;
+    }
+    let (src, a) = parent_of(storage, mounts, require_nfs, from)?;
+    if exists(&src, &a)? && src.entry(&a)?.kind == Kind::Dir {
+        // Its group and the others lose it at once, before it moves.
+        let d = src.child(&a)?;
+        d.chown(0, 0)?;
+        d.chmod(0o700)?;
+    }
+    move_volume(storage, mounts, require_nfs, from, to, true)
+}
+
+/// Removes an empty volume's directory. One with anything in it stays: archive that.
+fn remove_volume(storage: &StorageNodes, mounts: &[Mount], require_nfs: bool, path: &str) -> Result<()> {
+    let (dir, name) = parent_of(storage, mounts, require_nfs, path)?;
+    match dir.rmdir(&name) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {
+            bail!("{path} is not empty: archive it instead")
+        }
+        Err(e) => Err(e).with_context(|| format!("remove {path}")),
+    }
+}
+
+/// Counts what is below `path`: entries, and bytes on disk.
+fn measure(
+    storage: &StorageNodes,
+    mounts: &[Mount],
+    require_nfs: bool,
+    path: &str,
+    p: &mut Progress<'_>,
+) -> Result<()> {
+    let (dir, name) = parent_of(storage, mounts, require_nfs, path)?;
+    let top = match dir.child(&name) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("open {path}")),
+    };
+    let mut stack = vec![top];
+    while let Some(dir) = stack.pop() {
+        let names = match dir.names() {
+            Ok(n) => n,
+            Err(e) => {
+                p.problem(format!("{path}: {e}"));
+                continue;
+            }
+        };
+        for n in names {
+            if !p.go_on() {
+                bail!("stopped on request");
+            }
+            let Ok(entry) = dir.entry(&n) else { continue };
+            p.report.scanned += 1;
+            p.report.bytes += entry.blocks;
+            if entry.kind == Kind::Dir {
+                match entry.into_dir() {
+                    Ok(d) => stack.push(d),
+                    Err(e) => p.problem(format!("{}: {e}", n.to_string_lossy())),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deletes `name` of `parent` with everything below it; never follows a link.
+fn remove_tree(parent: &Dir, name: &OsStr, shown: &str, p: &mut Progress<'_>) -> Result<()> {
+    let dir = match parent.child(name) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("open {shown}")),
+    };
+    for n in dir.names().with_context(|| format!("list {shown}"))? {
+        if !p.go_on() {
+            bail!("stopped on request");
+        }
+        let here = format!("{shown}/{}", n.to_string_lossy());
+        let entry = match dir.entry(&n) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                p.problem(format!("{here}: {e}"));
+                continue;
+            }
+        };
+        p.report.scanned += 1;
+        let done = if entry.kind == Kind::Dir {
+            remove_tree(&dir, &n, &here, p)
+        } else {
+            dir.unlink(&n).map_err(|e| anyhow!("{here}: {e}"))
+        };
+        match done {
+            Ok(()) => p.report.changed += 1,
+            Err(e) if e.to_string() == "stopped on request" => return Err(e),
+            Err(e) => p.problem(format!("{e:#}")),
+        }
+    }
+    drop(dir);
+    parent.rmdir(name).with_context(|| format!("remove {shown}"))
+}
+
+/// Deletes an archived volume's directory in the trash, with everything in it.
+fn purge(storage: &StorageNodes, mounts: &[Mount], require_nfs: bool, path: &str, p: &mut Progress<'_>) -> Result<()> {
+    if !path.starts_with(".trash/") {
+        bail!("only what is in the trash is purged, not {path}");
+    }
+    let (dir, name) = parent_of(storage, mounts, require_nfs, path)?;
+    remove_tree(&dir, &name, path, p)
+}
+
 /// What an import moves.
 #[derive(Debug, Clone, Copy)]
 pub struct Import<'a> {
@@ -481,7 +656,12 @@ fn storage_of(nodes: &NodesSnapshot, id: i64) -> Result<&StorageNodes> {
 }
 
 /// Does one job and tells the portal how it went.
-fn execute(config: &Config, client: &Client, order: &JobOrder, _layout: &Layout) {
+fn execute(config: &Config, client: &Client, order: &JobOrder, layout: &Layout) {
+    // Held until the portal has the result: see `Layout`.
+    let _layout = order
+        .kind
+        .moves_volume()
+        .then(|| layout.lock().unwrap_or_else(|e| e.into_inner()));
     let at = format!("/sync/v1/jobs/{}", order.id);
     log(format!(
         "job {}: {} {}{}",
@@ -515,6 +695,17 @@ fn execute(config: &Config, client: &Client, order: &JobOrder, _layout: &Layout)
         let nfs = config.storage.require_nfs;
         match order.kind {
             JobKind::Repair => repair(storage, &mounts, &order.path, nfs, config.jobs.repair_threads, &mut p),
+            JobKind::Rename | JobKind::Restore | JobKind::Archive => {
+                let to = order.target.as_deref().context("the order names no target")?;
+                match order.kind {
+                    JobKind::Archive => archive_volume(storage, &mounts, nfs, &order.path, to),
+                    JobKind::Restore => move_volume(storage, &mounts, nfs, &order.path, to, false),
+                    _ => move_volume(storage, &mounts, nfs, &order.path, to, true),
+                }
+            }
+            JobKind::Remove => remove_volume(storage, &mounts, nfs, &order.path),
+            JobKind::Measure => measure(storage, &mounts, nfs, &order.path, &mut p),
+            JobKind::Purge => purge(storage, &mounts, nfs, &order.path, &mut p),
             JobKind::Import => {
                 let source = order.source.as_deref().context("the order names no source")?;
                 {
@@ -781,14 +972,11 @@ pub fn run(config: &Config, once: bool) -> Result<()> {
     let mut running: Vec<(i64, JobKind, std::thread::JoinHandle<()>)> = Vec::new();
     loop {
         running.retain(|(_, _, thread)| !thread.is_finished());
-        let repairs = running
-            .iter()
-            .filter(|(_, kind, _)| matches!(kind, JobKind::Repair))
-            .count();
+        let long = running.iter().filter(|(_, kind, _)| !kind.quick()).count();
         let ask = JobClaim {
             running: running.iter().map(|(id, _, _)| *id).collect(),
             // An import is a rename and never waits behind the repairs.
-            imports_only: repairs >= config.jobs.parallel.max(1),
+            imports_only: long >= config.jobs.parallel.max(1),
         };
         // The portal answers as soon as there is work. A repair slot that frees up is only
         // noticed when the question comes back, so ask more often while they are all taken.
@@ -1095,6 +1283,64 @@ mod tests {
             &mut p
         )
         .is_err());
+    }
+
+    /// Renaming, archiving into the trash and back, measuring, removing and purging, the
+    /// way the portal's jobs ask for them (DESIGN §10.4).
+    #[test]
+    fn volumes_move_into_the_trash_and_back() {
+        let tmp = Tmp::new("moves");
+        let sn = storage(vec![]);
+        let m = mounts(&tmp);
+        let managed = tmp.path("ds/Managed");
+        put(&managed.join("Code/A/data/model.bin"), 0o640, 4242);
+        std::fs::write(managed.join("Code/A/data/model.bin"), vec![7u8; 100_000]).unwrap();
+
+        // rename, twice: the second time finds it done; a name somebody made is not replaced
+        move_volume(&sn, &m, false, "Code/A", "Code/B", true).unwrap();
+        assert!(managed.join("Code/B/data/model.bin").exists() && !managed.join("Code/A").exists());
+        move_volume(&sn, &m, false, "Code/A", "Code/B", true).unwrap();
+        std::fs::create_dir(managed.join("Code/Taken")).unwrap();
+        let e = move_volume(&sn, &m, false, "Code/B", "Code/Taken", true).unwrap_err();
+        assert!(e.to_string().contains("already there"), "{e}");
+
+        // archive: into the trash, which only root enters; everything still in it
+        archive_volume(&sn, &m, false, "Code/B", ".trash/5-B").unwrap();
+        assert_eq!(st(&managed.join(".trash")), (0, 0, 0o700));
+        assert_eq!(st(&managed.join(".trash/5-B")), (0, 0, 0o700));
+        assert!(managed.join(".trash/5-B/data/model.bin").exists() && !managed.join("Code/B").exists());
+
+        // measured
+        let mut p = Progress::new(|_| true);
+        measure(&sn, &m, false, ".trash/5-B", &mut p).unwrap();
+        assert_eq!(p.report.scanned, 2);
+        assert!(p.report.bytes >= 100_000, "{}", p.report.bytes);
+
+        // restored under another name; from a trash that has nothing, an error
+        move_volume(&sn, &m, false, ".trash/5-B", "Code/C", false).unwrap();
+        assert!(managed.join("Code/C/data/model.bin").exists());
+        assert!(move_volume(&sn, &m, false, ".trash/9-gone", "Code/D", false).is_err());
+
+        // removing: only an empty one
+        let e = remove_volume(&sn, &m, false, "Code/C").unwrap_err();
+        assert!(e.to_string().contains("not empty"), "{e}");
+        remove_volume(&sn, &m, false, "Code/Taken").unwrap();
+        assert!(!managed.join("Code/Taken").exists());
+        remove_volume(&sn, &m, false, "Code/Taken").unwrap();
+
+        // purging: everything below, never what a link points to, only in the trash
+        archive_volume(&sn, &m, false, "Code/C", ".trash/6-C").unwrap();
+        let outside = tmp.path("ds/precious.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, managed.join(".trash/6-C/data/link")).unwrap();
+        std::os::unix::fs::symlink(tmp.path("ds"), managed.join(".trash/6-C/dirlink")).unwrap();
+        assert!(purge(&sn, &m, false, "Code", &mut Progress::new(|_| true)).is_err());
+        let mut p = Progress::new(|_| true);
+        purge(&sn, &m, false, ".trash/6-C", &mut p).unwrap();
+        assert!(!managed.join(".trash/6-C").exists());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert_eq!(p.report.changed, 4, "{:?}", p.report);
+        purge(&sn, &m, false, ".trash/6-C", &mut Progress::new(|_| true)).unwrap();
     }
 
     /// The provisioner touches what changed in the list, and leaves the rest alone until

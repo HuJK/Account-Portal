@@ -434,10 +434,9 @@ fn management() -> Router<AppRef> {
         )
         .route("/volumes/{volume}/children", post(storage::volume_child))
         .route("/volumes/{volume}/restore", post(storage::volume_restore))
-        .route(
-            "/volumes/{volume}/record",
-            axum::routing::delete(storage::volume_forget),
-        )
+        .route("/volumes/{volume}/rename", post(storage::volume_rename))
+        .route("/volumes/{volume}/remove", post(storage::volume_remove))
+        .route("/volumes/{volume}/purge", post(storage::volume_purge))
         .route(
             "/volumes/{volume}/jobs",
             get(storage::volume_jobs).post(storage::volume_job_request),

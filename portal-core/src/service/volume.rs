@@ -1,5 +1,8 @@
 //! Storages, templates and volumes (DESIGN §10).
 
+use std::collections::BTreeSet;
+
+use portal_types::jobs::JobKind;
 use serde_json::json;
 
 use crate::authz::{authorize, Action, Actor, TeamScope};
@@ -13,6 +16,7 @@ use crate::storage::{
 use crate::vo::{check_label, check_text};
 
 use super::group::{GroupService, NewGroup};
+use super::job::JobService;
 use super::{AuditScope, Cx};
 
 pub struct StorageService;
@@ -148,10 +152,15 @@ impl StorageService {
         if volumes.iter().any(|v| !v.is_archived()) {
             return conflict("the storage still has volumes that are not archived");
         }
-        // Children before parents.
-        volumes.sort_by(|a, b| b.path.cmp(&a.path));
-        for v in &volumes {
-            cx.store.volume_delete(v.id)?;
+        // Children before parents: each round, the ones nothing left points to.
+        while !volumes.is_empty() {
+            let parents: BTreeSet<VolumeId> = volumes.iter().filter_map(|v| v.parent).collect();
+            let (leaves, rest): (Vec<Volume>, Vec<Volume>) =
+                volumes.into_iter().partition(|v| !parents.contains(&v.id));
+            for v in &leaves {
+                cx.store.volume_delete(v.id)?;
+            }
+            volumes = rest;
         }
         cx.store.storage_delete(id)?;
         cx.audit(
@@ -675,8 +684,11 @@ impl VolumeService {
             Self::check_reachable(cx, spot.other_mode, above, group)?;
         }
         let path = volume_path(&spot.path, &new.name)?;
-        if cx.store.volume_find_by_path(spot.storage.id, &path)?.is_some() {
-            return conflict(format!("{path} is already taken on storage {}", spot.storage.name));
+        if cx.store.volume_path_taken(spot.storage.id, &path)? {
+            return conflict(format!(
+                "{path} is already taken on storage {} (or a volume is about to be renamed or restored there)",
+                spot.storage.name
+            ));
         }
         let key = template.as_ref().map(|t| t.key.clone()).unwrap_or_default();
         let top = VolumeRow {
@@ -827,10 +839,90 @@ impl VolumeService {
         cx.store.volume_get(id)
     }
 
-    /// The directory is locked (`root:root`, mode 000) by whoever provisions it; data is
-    /// never deleted (DESIGN §10.4). What is below has to be archived first. The record
-    /// keeps its group, so the same people can restore it.
-    pub fn archive(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId) -> Result<()> {
+    /// Where an archived volume's directory goes: the storage's trash, `.trash/<id>-<name>`
+    /// below its root (DESIGN §10.4). Volume names never start with a dot, so the trash is
+    /// never somebody's volume.
+    pub fn trash_path(v: &Volume) -> String {
+        format!(".trash/{}-{}", v.id.0, v.name)
+    }
+
+    fn path_free(cx: &Cx<'_>, storage: &Storage, path: &str) -> Result<()> {
+        if cx.store.volume_path_taken(storage.id, path)? {
+            return conflict(format!(
+                "{path} is taken: there is a volume there, or one is about to go there"
+            ));
+        }
+        Ok(())
+    }
+
+    fn parent_path(cx: &Cx<'_>, volume: &Volume) -> Result<String> {
+        match volume.parent {
+            None => Ok(String::new()),
+            Some(p) => {
+                let parent = cx.store.volume_get(p)?;
+                if parent.is_archived() {
+                    return conflict("the volume above it is archived");
+                }
+                Ok(parent.path)
+            }
+        }
+    }
+
+    /// Another name for a volume; what is below it moves along. The machine renames the
+    /// directory, and the record follows once it has (DESIGN §10.4). A volume directly in
+    /// the storage (a partition) is renamed by a team admin only: many depend on its path.
+    pub fn rename(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId, name: &str) -> Result<Job> {
+        let (volume, storage, scope) = Self::load(cx, id)?;
+        let group = Self::live_group(&volume)?;
+        if volume.parent.is_none() {
+            authorize(actor, Action::ManageGroups(scope))?;
+        } else {
+            authorize(actor, Action::ManageVolumes { scope, group })?;
+        }
+        let name = name.trim();
+        let path = volume_path(&Self::parent_path(cx, &volume)?, name)?;
+        if path == volume.path {
+            return conflict("that is its name already");
+        }
+        Self::path_free(cx, &storage, &path)?;
+        let job = JobService::enqueue(cx, actor, &volume, JobKind::Rename, Some(path.clone()))?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "volume.rename",
+            Self::target(&storage, &volume.path),
+            json!({ "to": path }),
+        )?;
+        Ok(job)
+    }
+
+    /// Removes an empty volume: its directory and its record. The machine only removes an
+    /// empty directory, so nothing in it can be lost; one with something in it is archived
+    /// instead. The managers of its group may.
+    pub fn remove(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId) -> Result<Job> {
+        let (volume, storage, scope) = Self::load(cx, id)?;
+        let group = Self::live_group(&volume)?;
+        authorize(actor, Action::ManageVolumes { scope, group })?;
+        let below: Vec<String> = cx.store.volume_children(id)?.into_iter().map(|c| c.name).collect();
+        if !below.is_empty() {
+            return conflict(format!(
+                "there are volumes below it ({below:?}): remove them, or have the archived ones purged, first"
+            ));
+        }
+        let job = JobService::enqueue(cx, actor, &volume, JobKind::Remove, None)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "volume.remove",
+            Self::target(&storage, &volume.path),
+            json!({}),
+        )?;
+        Ok(job)
+    }
+
+    /// Archives a volume: the machine moves its directory into the storage's trash, with
+    /// everything in it, and the name is free again (DESIGN §10.4). Nothing is deleted.
+    pub fn archive(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId) -> Result<Job> {
         let (volume, storage, scope) = Self::load(cx, id)?;
         let group = Self::live_group(&volume)?;
         authorize(actor, Action::ManageVolumes { scope, group })?;
@@ -844,21 +936,28 @@ impl VolumeService {
         if !live.is_empty() {
             return conflict(format!("archive what is below it first: {live:?}"));
         }
-        cx.store.volume_archive(id, cx.now)?;
+        let job = JobService::enqueue(cx, actor, &volume, JobKind::Archive, Some(Self::trash_path(&volume)))?;
         cx.audit(
             actor,
             AuditScope::Team(scope),
             "volume.archive",
             Self::target(&storage, &volume.path),
             json!({}),
-        )
+        )?;
+        Ok(job)
     }
 
-    /// Undoes an archive: live again with its modes as they were; the agent sets the
-    /// directory back on its next round (DESIGN §10.4). The managers of its group do this.
-    /// Giving it to another group, or to any group once its own was deleted, takes a team
-    /// admin.
-    pub fn restore(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId, group: Option<GroupId>) -> Result<Volume> {
+    /// Undoes an archive: the machine moves the directory back from the trash, under its
+    /// old name or another, and its group and modes are set again (DESIGN §10.4). The
+    /// managers of its group do this. Giving it to another group, or to any group once its
+    /// own was deleted, takes a team admin.
+    pub fn restore(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        id: VolumeId,
+        group: Option<GroupId>,
+        name: Option<&str>,
+    ) -> Result<Job> {
         let (volume, storage, scope) = Self::load(cx, id)?;
         if !volume.is_archived() {
             return conflict("the volume is not archived");
@@ -876,46 +975,56 @@ impl VolumeService {
             }
         }
         Self::check_ceiling(cx, volume.other_mode, group)?;
-        if let Some(p) = volume.parent {
-            let parent = cx.store.volume_get(p)?;
-            let Some(pg) = parent.group.filter(|_| !parent.is_archived()) else {
-                return conflict(format!("restore {} first", parent.path));
-            };
-            Self::check_reachable(cx, parent.other_mode, pg, group)?;
+        let parent = match volume.parent {
+            None => String::new(),
+            Some(p) => {
+                let parent = cx.store.volume_get(p)?;
+                let Some(pg) = parent.group.filter(|_| !parent.is_archived()) else {
+                    return conflict(format!("restore {} first", parent.name));
+                };
+                Self::check_reachable(cx, parent.other_mode, pg, group)?;
+                parent.path
+            }
+        };
+        let name = name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&volume.name);
+        let path = volume_path(&parent, name)?;
+        Self::path_free(cx, &storage, &path)?;
+        if Some(group) != volume.group {
+            cx.store.volume_set_archived_group(id, group)?;
         }
-        cx.store.volume_restore(id, group)?;
+        let job = JobService::enqueue(cx, actor, &volume, JobKind::Restore, Some(path.clone()))?;
         cx.audit(
             actor,
             AuditScope::Team(scope),
             "volume.restore",
-            Self::target(&storage, &volume.path),
+            Self::target(&storage, &path),
             json!({ "group": cx.store.group_get(group)?.name.as_str() }),
         )?;
-        cx.store.volume_get(id)
+        Ok(job)
     }
 
-    /// Forgets an archived volume: the record goes and the name is free again. The directory
-    /// stays on the NAS as it is (`root:root`, 000); nobody deletes data (§10.4). A new
-    /// volume at the same path would take that directory over, contents included, so the
-    /// admin removes or renames it on the NAS first. Team admins only.
-    pub fn forget(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId) -> Result<()> {
+    /// Deletes an archived volume for good: the machine deletes its directory in the trash
+    /// with everything in it, then the record goes. Team admins only; this is the one place
+    /// where data is deleted (DESIGN §10.4).
+    pub fn purge(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId) -> Result<Job> {
         let (volume, storage, scope) = Self::load(cx, id)?;
         authorize(actor, Action::ManageGroups(scope))?;
         if !volume.is_archived() {
             return conflict("archive the volume first");
         }
-        let below: Vec<String> = cx.store.volume_children(id)?.into_iter().map(|c| c.path).collect();
+        let below: Vec<String> = cx.store.volume_children(id)?.into_iter().map(|c| c.name).collect();
         if !below.is_empty() {
-            return conflict(format!("delete the records of what is below it first: {below:?}"));
+            return conflict(format!("purge what was below it first: {below:?}"));
         }
-        cx.store.volume_delete(id)?;
+        let job = JobService::enqueue(cx, actor, &volume, JobKind::Purge, None)?;
         cx.audit(
             actor,
             AuditScope::Team(scope),
-            "volume.forget",
+            "volume.purge",
             Self::target(&storage, &volume.path),
-            json!({ "archived_at": volume.archived_at }),
-        )
+            json!({ "archived_at": volume.archived_at, "bytes": volume.trash_bytes }),
+        )?;
+        Ok(job)
     }
 
     /// One level of a storage, or a search through it, a page at a time (DESIGN §10.9).

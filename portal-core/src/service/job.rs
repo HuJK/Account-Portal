@@ -66,6 +66,37 @@ impl JobService {
     /// volume may move one in once a mount point covers the storage (the share it is in), and
     /// then only a directory in that share which is their own: the machine doing the job
     /// checks that it belongs to their uid.
+    /// Queues a job for a volume whose request was checked by the caller; one at a time.
+    pub fn enqueue(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        volume: &Volume,
+        kind: JobKind,
+        target: Option<String>,
+    ) -> Result<Job> {
+        if let Some(open) = cx.store.job_open_of_volume(volume.id)? {
+            return conflict(format!(
+                "this volume already has a job {} ({})",
+                open.status.as_str(),
+                open.kind.as_str()
+            ));
+        }
+        let storage = cx.store.storage_get(volume.storage)?;
+        let id = cx.store.job_insert(&NewJob {
+            team: storage.team_id,
+            volume: volume.id,
+            kind,
+            source: None,
+            mode: None,
+            owner_uid: None,
+            then_repair: false,
+            target,
+            created_by: actor.account_id,
+            now: cx.now,
+        })?;
+        cx.store.job_get(id)
+    }
+
     pub fn request(cx: &mut Cx<'_>, actor: &Actor, volume: VolumeId, new: NewJobRequest) -> Result<Job> {
         let (volume, storage, scope) = Self::load(cx, volume)?;
         let Some(group) = volume.group.filter(|_| !volume.is_archived()) else {
@@ -106,6 +137,7 @@ impl JobService {
                 };
                 (Some(source), Some(new.mode.unwrap_or_default()), owner_uid)
             }
+            _ => return invalid("rename, remove, archive, restore and purge have their own requests"),
         };
         if let Some(open) = cx.store.job_open_of_volume(volume.id)? {
             return conflict(format!(
@@ -122,6 +154,7 @@ impl JobService {
             mode,
             owner_uid,
             then_repair: new.kind == JobKind::Import && new.then_repair,
+            target: None,
             created_by: actor.account_id,
             now: cx.now,
         })?;
@@ -149,10 +182,11 @@ impl JobService {
         let (volume, _, scope) = Self::load(cx, job.volume)?;
         match (job.kind, volume.group) {
             // An import asked for by a manager of the volume is theirs to stop as well.
-            (JobKind::Repair, Some(group)) => authorize(actor, Action::ManageVolumes { scope, group })?,
             (JobKind::Import, Some(group)) if job.owner_uid.is_some() => {
                 authorize(actor, Action::ManageVolumes { scope, group })?
             }
+            (JobKind::Import | JobKind::Measure | JobKind::Purge, _) => authorize(actor, Action::ManageGroups(scope))?,
+            (_, Some(group)) => authorize(actor, Action::ManageVolumes { scope, group })?,
             _ => authorize(actor, Action::ManageGroups(scope))?,
         }
         match job.status {
@@ -186,9 +220,19 @@ impl JobService {
                 return Ok(None);
             };
             let volume = cx.store.volume_get(job.volume)?;
-            if volume.is_archived() {
+            let below = cx.store.volume_children(volume.id)?;
+            let gone = match (volume.is_archived(), job.kind) {
+                (true, k) if !k.for_archived() => Some("the volume was archived before the job ran"),
+                (false, k) if k.for_archived() => Some("the volume is not archived any more"),
+                (_, JobKind::Archive) if below.iter().any(|c| !c.is_archived()) => {
+                    Some("a volume was created below it before the job ran")
+                }
+                (_, JobKind::Remove) if !below.is_empty() => Some("a volume was created below it before the job ran"),
+                _ => None,
+            };
+            if let Some(why) = gone {
                 let report = JobReport {
-                    message: "the volume was archived before the job ran".into(),
+                    message: why.into(),
                     ..Default::default()
                 };
                 cx.store.job_finish(job.id, JobStatus::Cancelled, &report, cx.now)?;
@@ -204,6 +248,7 @@ impl JobService {
                 source: job.source,
                 mode: job.mode,
                 owner_uid: job.owner_uid,
+                target: job.target,
             }));
         }
     }
@@ -241,9 +286,52 @@ impl JobService {
             (false, false) => JobStatus::Failed,
         };
         cx.store.job_finish(id, status, &report, cx.now)?;
+        if status != JobStatus::Done {
+            return Ok(());
+        }
+        // The directory is where it was asked to go: the record follows (DESIGN §10.4).
+        let target = || {
+            job.target
+                .clone()
+                .ok_or_else(|| DomainError::Internal("the job has no target".into()))
+        };
+        let last = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+        match job.kind {
+            JobKind::Rename => {
+                let to = target()?;
+                cx.store.volume_move(job.volume, &last(&to), &to)?;
+            }
+            JobKind::Remove | JobKind::Purge => cx.store.volume_delete(job.volume)?,
+            JobKind::Archive => {
+                cx.store.volume_archive(job.volume, cx.now, &target()?)?;
+                // How much it holds, for whoever decides what to purge.
+                cx.store.job_insert(&NewJob {
+                    team: job.team_id,
+                    volume: job.volume,
+                    kind: JobKind::Measure,
+                    source: None,
+                    mode: None,
+                    owner_uid: None,
+                    then_repair: false,
+                    target: None,
+                    created_by: job.created_by,
+                    now: cx.now,
+                })?;
+            }
+            JobKind::Restore => {
+                let to = target()?;
+                let volume = cx.store.volume_get(job.volume)?;
+                let Some(group) = volume.group else {
+                    return conflict("its group was deleted while it was being restored: give it a group");
+                };
+                cx.store.volume_restore(job.volume, group, &last(&to), &to)?;
+            }
+            JobKind::Measure => cx.store.volume_set_trash_bytes(job.volume, report.bytes)?,
+            JobKind::Import | JobKind::Repair => {}
+        }
         // What was moved in keeps its old group and modes; whoever asked wanted them set
         // right after. Not after a failure: somebody has to look at that first.
-        if status == JobStatus::Done && job.then_repair {
+        if job.then_repair {
             cx.store.job_insert(&NewJob {
                 team: job.team_id,
                 volume: job.volume,
@@ -252,6 +340,7 @@ impl JobService {
                 mode: None,
                 owner_uid: None,
                 then_repair: false,
+                target: None,
                 created_by: job.created_by,
                 now: cx.now,
             })?;

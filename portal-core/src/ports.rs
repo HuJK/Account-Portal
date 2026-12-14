@@ -78,6 +78,8 @@ pub struct NewJob {
     pub mode: Option<portal_types::jobs::ImportMode>,
     pub owner_uid: Option<u32>,
     pub then_repair: bool,
+    /// Rename, archive, restore: where the directory goes, relative to the storage root.
+    pub target: Option<String>,
     pub created_by: Option<AccountId>,
     pub now: i64,
 }
@@ -265,12 +267,21 @@ pub trait Store {
         owner: ChildOwner,
         template: Option<&str>,
     ) -> Result<()>;
-    /// Live again, with this group.
-    fn volume_restore(&mut self, id: VolumeId, group: GroupId) -> Result<()>;
-    /// Sets `archived_at`; the group stays, so its managers can restore it.
-    fn volume_archive(&mut self, id: VolumeId, now: i64) -> Result<()>;
-    /// Removes the record of an archived volume; nothing on the NAS is touched.
+    /// Live again, with this group, under this name at this path.
+    fn volume_restore(&mut self, id: VolumeId, group: GroupId, name: &str, path: &str) -> Result<()>;
+    /// Sets `archived_at`, and the path to where it is in the trash; the group stays, so its
+    /// managers can restore it.
+    fn volume_archive(&mut self, id: VolumeId, now: i64, trash: &str) -> Result<()>;
+    /// Removes the record of a volume; nothing on the NAS is touched.
     fn volume_delete(&mut self, id: VolumeId) -> Result<()>;
+    /// A new name and path, and the live volumes below it follow.
+    fn volume_move(&mut self, id: VolumeId, name: &str, path: &str) -> Result<()>;
+    fn volume_set_trash_bytes(&mut self, id: VolumeId, bytes: u64) -> Result<()>;
+    /// The group an archived volume comes back to.
+    fn volume_set_archived_group(&mut self, id: VolumeId, group: GroupId) -> Result<()>;
+    /// Whether `path` of the storage is a live volume's, or an open job is about to put a
+    /// directory there.
+    fn volume_path_taken(&self, storage: ResourceId, path: &str) -> Result<bool>;
 
     /// One page of a storage's volumes with what a list shows of each, and how many match.
     fn volume_page(&self, q: &VolumeQuery) -> Result<(Vec<VolumeListed>, u64)>;

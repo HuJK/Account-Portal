@@ -231,7 +231,7 @@ pub struct NewGroupReq {
     visibility: Visibility,
     #[serde(default)]
     description: String,
-    /// Bytes; 0: no limit; left out: 1 TiB.
+    /// Bytes; 0: no limit; left out: 100 GiB.
     quota: Option<u64>,
 }
 
@@ -451,40 +451,92 @@ pub async fn volume_update(
 pub struct RestoreReq {
     /// Another group than the one it had: team admins only.
     group: Option<i64>,
+    /// Another name than the one it had, when that is taken now.
+    name: Option<String>,
 }
 
-/// Undoes an archive.
+/// The job that does it, answered with 202: the directories of volumes are only changed
+/// by the machine that runs `portal-agent jobs` (DESIGN §10.4).
+fn accepted(job: &portal_core::entity::Job) -> (StatusCode, Json<Value>) {
+    (StatusCode::ACCEPTED, Json(views::job(job)))
+}
+
+/// Undoes an archive: moves the directory back from the trash.
 pub async fn volume_restore(
     State(app): State<AppRef>,
     headers: HeaderMap,
     Path(id): Path<i64>,
     Body(req): Body<RestoreReq>,
-) -> Api {
+) -> Api<(StatusCode, Json<Value>)> {
     app.write_as(&headers, move |cx, who| {
-        Ok(Json(views::volume(&VolumeService::restore(
+        let job = VolumeService::restore(
             cx,
             &who.actor,
             VolumeId(id),
             req.group.map(GroupId),
-        )?)))
+            req.name.as_deref(),
+        )?;
+        Ok(accepted(&job))
     })
     .await
 }
 
-/// Forgets an archived volume's record; the directory stays on the NAS.
-pub async fn volume_forget(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i64>) -> Api<StatusCode> {
+/// Deletes an archived volume's directory in the trash, and then its record. Team admins.
+pub async fn volume_purge(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Api<(StatusCode, Json<Value>)> {
     app.write_as(&headers, move |cx, who| {
-        VolumeService::forget(cx, &who.actor, VolumeId(id))?;
-        Ok(StatusCode::NO_CONTENT)
+        Ok(accepted(&VolumeService::purge(cx, &who.actor, VolumeId(id))?))
     })
     .await
 }
 
-/// Archives; nothing on the NAS is deleted.
-pub async fn volume_archive(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i64>) -> Api<StatusCode> {
+/// Archives: the directory goes into the storage's trash; nothing is deleted.
+pub async fn volume_archive(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Api<(StatusCode, Json<Value>)> {
     app.write_as(&headers, move |cx, who| {
-        VolumeService::archive(cx, &who.actor, VolumeId(id))?;
-        Ok(StatusCode::NO_CONTENT)
+        Ok(accepted(&VolumeService::archive(cx, &who.actor, VolumeId(id))?))
+    })
+    .await
+}
+
+/// Removes an empty volume, directory and record.
+pub async fn volume_remove(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Api<(StatusCode, Json<Value>)> {
+    app.write_as(&headers, move |cx, who| {
+        Ok(accepted(&VolumeService::remove(cx, &who.actor, VolumeId(id))?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameReq {
+    name: String,
+}
+
+/// Another name; what is below it moves along.
+pub async fn volume_rename(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<RenameReq>,
+) -> Api<(StatusCode, Json<Value>)> {
+    app.write_as(&headers, move |cx, who| {
+        Ok(accepted(&VolumeService::rename(
+            cx,
+            &who.actor,
+            VolumeId(id),
+            &req.name,
+        )?))
     })
     .await
 }

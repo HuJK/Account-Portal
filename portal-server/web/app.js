@@ -263,8 +263,8 @@ function checkGroupId(id) {
 }
 
 // What a project is for and how much it may use (DESIGN §2.9). In the forms the quota is in
-// GB and 0 means no limit; a new project gets 1 TB.
-const DEFAULT_QUOTA_GB = 1024;
+// GB and 0 means no limit; a new project gets 100 GB.
+const DEFAULT_QUOTA_GB = 100;
 const quotaText = (bytes) => (bytes ? sizeText(bytes) : tr('不限', 'no limit'));
 const quotaBytes = (v) => {
   const n = v == null || v === '' ? DEFAULT_QUOTA_GB : Number(v);
@@ -275,7 +275,7 @@ const descriptionField = (value = '') => ({ name: 'description', label: tr('用�
   hint: tr('這個專案做什麼、要放哪些資料；審核的人會看到', 'What the project does and what data it will hold; whoever approves it reads this') });
 const quotaField = (bytes, hint) => ({ name: 'quota', label: tr('容量上限（GB）', 'Quota (GB)'), type: 'number',
   value: bytes == null ? DEFAULT_QUOTA_GB : Math.round((bytes / 1024 ** 3) * 100) / 100,
-  hint: hint ?? tr('預設 1024（1 TB）；0 = 不限', 'Default 1024 (1 TB); 0 = no limit') });
+  hint: hint ?? tr('預設 100（100 GB）；0 = 不限', 'Default 100 (100 GB); 0 = no limit') });
 const GROUP_NAME_FIELDS = [
   { name: 'display_name', label: tr('名稱', 'Name'), required: true, wide: true, hint: tr('可以有大寫、空白、. 與中文', 'May contain capitals, spaces, . and non-Latin text') },
   { name: 'name', label: 'id', required: true, wide: true, hint: tr('節點上的群組名稱，建立後只有 team admin 能改。打名稱時自動產生，也可以自己改',
@@ -735,8 +735,8 @@ async function pageHome() {
 
 function createProject(teamId) {
   const fields = [...GROUP_NAME_FIELDS, descriptionField(),
-    quotaField(null, tr('預設 1024（1 TB）；0 = 不限。超過 1 TB 或不限要有人同意：開啟審核的 team 由審核的人決定，其他 team 請先用 1 TB 建立，再請 team admin 調高',
-      'Default 1024 (1 TB); 0 = no limit. More than 1 TB, or no limit, takes somebody\'s yes: where projects are reviewed, whoever approves decides; elsewhere create it with 1 TB and ask a team admin to raise it'))];
+    quotaField(null, tr('預設 100（100 GB）；0 = 不限。超過 100 GB 或不限要有人同意：開啟審核的 team 由審核的人決定，其他 team 請先用 100 GB 建立，再請 team admin 調高',
+      'Default 100 (100 GB); 0 = no limit. More than 100 GB, or no limit, takes somebody\'s yes: where projects are reviewed, whoever approves decides; elsewhere create it with 100 GB and ask a team admin to raise it'))];
   if (!teamId && me.users.length > 1) {
     fields.unshift({ name: 'team', label: 'Team', type: 'select', wide: true,
       options: me.users.map((u) => [u.team_id, teamCache.get(u.team_id)?.name ?? `#${u.team_id}`]) });
@@ -2234,7 +2234,37 @@ const childPolicyOf = (f) => (f.others_create ? 'everyone' : f.members_create ? 
 // Work on the NAS for one volume (DESIGN §10.8): moving an old directory in, and repairing
 // group and modes of what is in it. A machine running `portal-agent jobs` does it; the panel
 // shows how far it is and looks again every two seconds while a job is open.
-const JOB_KIND = { repair: tr('修正權限', 'Repair permissions'), import: tr('匯入舊資料夾', 'Import old folder') };
+const JOB_KIND = { repair: tr('修正權限', 'Repair permissions'), import: tr('匯入舊資料夾', 'Import old folder'),
+  rename: tr('改名', 'Rename'), remove: tr('刪除', 'Remove'), archive: tr('搬進垃圾桶', 'Move to the trash'), restore: tr('從垃圾桶還原', 'Restore from the trash'),
+  measure: tr('計算大小', 'Measure'), purge: tr('永久刪除', 'Delete for good') };
+
+/**
+ * Waits for a job the machine at the NAS does for a volume (a rename, a move into the trash)
+ * and says how it went (DESIGN §10.4). `gone` runs when the volume no longer exists: it was
+ * removed or purged.
+ */
+async function followJob(v, job, { done, gone }) {
+  toast(tr('已送出，等 NAS 那台機器執行…', 'Sent; waiting for the machine at the NAS…'));
+  for (let i = 0; i < 90; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    let jobs;
+    try {
+      jobs = (await api('GET', `/volumes/${v.id}/jobs`)).jobs;
+    } catch (e) {
+      if (e.status === 404 && gone) return gone();
+      throw e;
+    }
+    const j = jobs.find((x) => x.id === job.id);
+    if (!j) return gone ? gone() : refresh();
+    if (j.status === 'done') return done();
+    if (j.status === 'failed' || j.status === 'cancelled') {
+      toast(`${JOB_KIND[j.kind]}：${j.message || JOB_STATUS[j.status][0]}`, 'error');
+      return refresh();
+    }
+  }
+  toast(tr('機器還沒做完；稍後到「NAS 上的資料」看進度', 'The machine has not finished yet; see "Data on the NAS" later'), 'error');
+  return refresh();
+}
 const JOB_STATUS = {
   queued: [tr('等待中', 'waiting'), 'warn'], running: [tr('進行中', 'running'), 'accent'], done: [tr('完成', 'done'), 'ok'],
   failed: [tr('有問題', 'problems'), 'danger'], cancelled: [tr('已取消', 'cancelled'), ''],
@@ -2278,8 +2308,11 @@ function jobsPanel(v, { manager, admin }) {
       await look();
     },
   });
-  const counts = (j) => (j.kind === 'import'
+  const counts = (j) => (['rename', 'remove', 'archive', 'restore'].includes(j.kind) ? ''
+    : j.kind === 'import'
     ? tr(`搬了 ${j.changed} 項（共 ${j.scanned} 項）`, `${j.changed} of ${j.scanned} entries moved`)
+    : j.kind === 'measure' ? tr(`看過 ${j.scanned.toLocaleString()} 個`, `${j.scanned.toLocaleString()} looked at`)
+    : j.kind === 'purge' ? tr(`刪了 ${j.changed.toLocaleString()} 個`, `${j.changed.toLocaleString()} deleted`)
     : tr(`看過 ${j.scanned.toLocaleString()} 個，改了 ${j.changed.toLocaleString()} 個`, `${j.scanned.toLocaleString()} looked at, ${j.changed.toLocaleString()} changed`));
   const draw = ({ jobs, now, stale_after: stale }) => {
     const open = jobs.find((j) => j.status === 'queued' || j.status === 'running');
@@ -2291,7 +2324,7 @@ function jobsPanel(v, { manager, admin }) {
           ? tr('執行的機器有一陣子沒回報了；它恢復後會從頭再跑一次，已經改好的不會重改。', 'The machine doing it has been silent for a while; once it is back it starts over, and what is right already is not changed again.')
           : null;
     const rows = jobs.map((j) => h('tr', null,
-      h('td', null, JOB_KIND[j.kind], j.source ? h('div', { class: 'muted small' }, mono(j.source)) : null),
+      h('td', null, JOB_KIND[j.kind], j.source || j.target ? h('div', { class: 'muted small' }, mono(j.source || j.target)) : null),
       h('td', null, badge(j.cancel_requested && j.status === 'running' ? tr('停止中', 'stopping') : JOB_STATUS[j.status][0], JOB_STATUS[j.status][1])),
       h('td', null, j.status === 'queued' ? '—' : counts(j),
         j.message ? h('div', { class: 'small' }, j.message) : null,
@@ -2299,7 +2332,7 @@ function jobsPanel(v, { manager, admin }) {
           h('ul', null, j.problems.map((x) => h('li', null, x)))) : null),
       h('td', { class: 'muted small' }, fmtTime(j.finished_at || j.started_at || j.created_at))));
     body.replaceChildren(...[
-      manager ? h('div', { class: 'spread' },
+      manager && !v.archived_at ? h('div', { class: 'spread' },
         h('p', { class: 'muted' }, tr('修正權限：把這個存放區裡每個檔案和資料夾的群組、權限改成上面設定的樣子，擁有者不動。底下的存放區照它們各自的設定。可以重複按，已經對的不會再改。',
           'Repair permissions: gives every file and folder in this volume the group and access set above; owners stay. Volumes below follow their own settings. It can be run again; what is right already is left alone.')),
         h('div', { class: 'row nowrap' },
@@ -2307,7 +2340,7 @@ function jobsPanel(v, { manager, admin }) {
           h('button', { class: 'primary', type: 'button', disabled: !!open,
             onclick: () => ask({ kind: 'repair' }, tr('已排入修正權限', 'Repair queued')) },
           repairing ? tr(`修正中… ${open.scanned.toLocaleString()}`, `Repairing… ${open.scanned.toLocaleString()}`) : tr('修正權限', 'Repair permissions')))) : null,
-      mayImport ? h('div', { class: 'spread' },
+      mayImport && !v.archived_at ? h('div', { class: 'spread' },
         h('p', { class: 'muted' }, admin
           ? tr('匯入舊資料夾：把 NAS 上既有的資料夾瞬間搬進這個存放區（同一個 dataset 內改名，不複製）。', 'Import old folder: moves an existing folder of the NAS into this volume at once (a rename within one dataset; nothing is copied).')
           : tr(`匯入舊資料夾：把同一個掛載點（${root}）底下你自己的舊資料夾瞬間搬進這個存放區（改名，不複製）。只能搬擁有者是你自己的資料夾。`, `Import old folder: moves an old folder of yours in the same mount point (${root}) into this volume at once (a rename; nothing is copied). Only a folder you own.`)),
@@ -2425,66 +2458,101 @@ async function pageVolume(id) {
 
   if (!v.archived_at && (manager || admin)) data.push(jobsPanel(v, { manager, admin }));
 
+  const up = () => go(v.parent_id ? `/volumes/${v.parent_id}` : `/browse/${s.id}`);
+  const trashed = v.archived_at
+    ? tr(`在垃圾桶裡（storage 的 ${mono(v.path).textContent}，只有 root 進得去）${v.trash_bytes != null ? `，${sizeText(v.trash_bytes)}` : '，大小計算中'}`,
+      `In the trash (${v.path} in the storage, only root can enter)${v.trash_bytes != null ? `, ${sizeText(v.trash_bytes)}` : ', being measured'}`)
+    : null;
   const mayRestore = v.archived_at && (admin || (v.group_id && manager));
   if (mayRestore) {
-    // Undo the archive, or forget the record so the name is free (DESIGN §10.4).
+    // Back from the trash, under its old name or another (DESIGN §10.4).
     const parent = v.parent_id ? await api('GET', `/volumes/${v.parent_id}`).catch(() => null) : null;
     const creatorGroup = groups.find((x) => x.kind === 'user' && x.owner_user_id === v.created_by);
     const suggested = v.group_id ?? creatorGroup?.id ?? parent?.group_id ?? groups.find((x) => x.kind !== 'user')?.id;
-    const blocked = parent && parent.archived_at ? tr(`上一層 ${parent.path} 也已封存，要先解除它。`, `The parent ${parent.path} is archived too; restore it first.`) : null;
-    const restored = async (body) => {
-      await api('POST', `/volumes/${v.id}/restore`, body);
-      toast(tr('已解除封存；節點下一次同步後生效', 'Restored; takes effect at the next sync of the nodes'));
-      await refresh();
-    };
-    const restoreButton = admin
-      // A team admin may give it to another group; its group may be gone by now.
-      ? h('button', { type: 'button', onclick: () => formDialog({
-        title: tr(`解除封存 ${v.path}`, `Restore ${v.path}`), columns: 1, submitText: tr('解除封存', 'Restore'), intro: blocked,
-        fields: [{ name: 'group', label: tr('歸屬', 'Belongs to'), type: 'select', value: suggested,
+    const blocked = parent && parent.archived_at ? tr(`上一層 ${parent.name} 也在垃圾桶裡，要先還原它。`, `The parent ${parent.name} is in the trash too; restore it first.`) : null;
+    const where = parent ? `${parent.path}/` : '';
+    const restoreButton = h('button', { type: 'button', onclick: () => formDialog({
+      title: tr(`還原 ${v.name}`, `Restore ${v.name}`), columns: 1, submitText: tr('還原', 'Restore'), intro: blocked,
+      fields: [
+        { name: 'name', label: tr('名稱', 'Name'), value: v.name, hint: tr(`還原到 ${where}<名稱>；原本的名稱已經有人用了就換一個`, `Goes back to ${where}<name>; take another name if the old one is in use now`) },
+        admin ? { name: 'group', label: tr('歸屬', 'Belongs to'), type: 'select', value: suggested,
           options: groups.map((x) => [x.id, x.kind === 'user' ? tr(`${x.name}（user group）`, `${x.name} (user group)`) : tr(`${groupLabel(x)}（專案群組）`, `${groupLabel(x)} (project group)`)]),
-          hint: v.group_id ? tr('預設是封存前的群組', 'Defaults to the group it had') : tr('原本的群組已經刪除，請選一個', 'Its group was deleted since; pick one') }],
-        onSubmit: (f) => restored({ group: Number(f.group) }),
-      }) }, tr('解除封存', 'Restore'))
-      : h('button', { type: 'button', onclick: () => act(() => restored({})) }, tr('解除封存', 'Restore'));
-    archive.push(panel(tr('已封存', 'Archived'), { sub: tr(`封存於 ${fmtTime(v.archived_at)}；目錄目前是 root:root 000，資料都還在`,
-      `Archived ${fmtTime(v.archived_at)}; the directory is now root:root 000 and the data is all still there`) },
+          hint: v.group_id ? tr('預設是封存前的群組', 'Defaults to the group it had') : tr('原本的群組已經刪除，請選一個', 'Its group was deleted since; pick one') } : null,
+      ].filter(Boolean),
+      onSubmit: async (f) => {
+        const body = {};
+        if (f.name && f.name !== v.name) body.name = f.name;
+        if (admin && Number(f.group) !== v.group_id) body.group = Number(f.group);
+        const job = await api('POST', `/volumes/${v.id}/restore`, body);
+        followJob(v, job, { done: async () => { toast(tr('已還原', 'Restored')); await refresh(); } });
+      },
+    }) }, tr('還原', 'Restore'));
+    archive.push(panel(tr('在垃圾桶裡', 'In the trash'), { sub: tr(`封存於 ${fmtTime(v.archived_at)}；資料都還在`, `Archived ${fmtTime(v.archived_at)}; the data is all still there`) },
+      h('p', { class: 'muted' }, trashed),
       h('div', { class: 'spread' },
-        h('p', { class: 'muted' }, tr(`解除封存：回到${g ? `「${groupLabel(g)}」` : '一個群組'}，權限照封存前的設定，節點下一次同步時把目錄改回來。${blocked ?? ''}`,
-          `Restore: back to ${g ? `"${groupLabel(g)}"` : 'a group'} with the access it had before archiving; the nodes change the directory back at their next sync. ${blocked ?? ''}`)),
+        h('p', { class: 'muted' }, tr(`還原：目錄搬回原位（或換個名稱），${g ? `回到「${groupLabel(g)}」，` : ''}權限照封存前的設定。${blocked ?? ''}`,
+          `Restore: the directory moves back (under another name if you like)${g ? `, to "${groupLabel(g)}"` : ''}, with the access it had before. ${blocked ?? ''}`)),
         restoreButton),
       admin ? h('div', { class: 'spread' },
-        h('p', { class: 'muted' }, tr('刪除紀錄：portal 忘掉這個存放區，名稱可以再用。NAS 上的目錄與資料不會刪，仍是 root:root 000；要重用同一個名稱前，請先在 NAS 上把這個目錄刪掉或改名，否則新存放區會接手裡面的舊資料。',
-          'Delete record: the portal forgets this volume and the name can be used again. The directory and data on the NAS are not deleted and stay root:root 000; before reusing the same name, delete or rename the directory on the NAS, or the new volume takes over the old data in it.')),
+        h('p', { class: 'muted' }, tr('永久刪除：在 NAS 上刪掉這個目錄和裡面所有的東西，紀錄也一起刪除。不能復原。',
+          'Delete for good: the directory and everything in it are deleted on the NAS, and the record with them. This cannot be undone.')),
         h('button', { class: 'danger', type: 'button', onclick: () => confirmAction({
-          title: tr(`刪除 ${v.path} 的紀錄？`, `Delete the record of ${v.path}?`), confirmText: tr('刪除紀錄', 'Delete record'), typed: v.name,
-          message: tr('portal 不再記得這個存放區；NAS 上的目錄與資料不動。底下還有紀錄時要先刪它們。',
-            'The portal no longer remembers this volume; the directory and data on the NAS stay. Records below it must be deleted first.'),
+          title: tr(`永久刪除 ${v.name}？`, `Delete ${v.name} for good?`), confirmText: tr('永久刪除', 'Delete for good'), typed: v.name,
+          message: tr(`${v.trash_bytes != null ? `${sizeText(v.trash_bytes)} 的資料` : '裡面的資料'}會從 NAS 上刪除，不能復原。底下還有在垃圾桶裡的存放區時要先刪它們。`,
+            `${v.trash_bytes != null ? sizeText(v.trash_bytes) : 'The data'} is deleted from the NAS; this cannot be undone. Volumes below it in the trash go first.`),
           onConfirm: async () => {
-            await api('DELETE', `/volumes/${v.id}/record`);
-            toast(tr('已刪除紀錄', 'Record deleted'));
-            go(v.parent_id ? `/volumes/${v.parent_id}` : `/storages/${s.id}`);
+            const job = await api('POST', `/volumes/${v.id}/purge`, {});
+            followJob(v, job, { done: up, gone: () => { toast(tr('已永久刪除', 'Deleted for good')); up(); } });
           },
-        }) }, tr('刪除紀錄', 'Delete record'))) : null));
+        }) }, tr('永久刪除', 'Delete for good'))) : null));
+    archive.push(jobsPanel(v, { manager, admin }));
   }
 
   if (manager && !v.archived_at) {
-    archive.push(panel(tr('封存', 'Archive'), null, h('div', { class: 'spread' },
-      h('p', { class: 'muted' }, tr('目錄改成 root:root 000，資料留在 NAS 上；名稱保留到 team admin 刪除紀錄為止。要先封存底下的每一層。',
-        'The directory becomes root:root 000 and the data stays on the NAS; the name stays reserved until a team admin deletes the record. Everything below must be archived first.')),
-      h('button', { class: 'danger', type: 'button', onclick: () => confirmAction({
-        title: tr(`封存 ${v.path}？`, `Archive ${v.path}?`),
-        message: tr('節點下一次同步後，所有人都進不了這個目錄。之後這個群組的 owner、admins 或 team admin 可以解除封存。',
-          'After the next sync of the nodes nobody can enter this directory. The owner or admins of its group, or a team admin, can restore it later.'),
-        confirmText: tr('封存', 'Archive'), typed: v.name,
-        onConfirm: () => act(() => api('DELETE', `/volumes/${v.id}`), tr('已封存', 'Archived')),
-      }) }, tr('封存', 'Archive')))));
+    // A partition is renamed by a team admin only: many depend on its path.
+    const mayRename = admin || !!v.parent_id;
+    archive.push(panel(tr('改名、刪除、封存', 'Rename, remove, archive'), { sub: tr('由掛著 NAS 的那台機器執行，通常一秒內完成', 'Carried out by the machine that mounts the NAS, usually within a second') },
+      mayRename ? h('div', { class: 'spread' },
+        h('p', { class: 'muted' }, tr('改名：目錄在 NAS 上改名，底下的存放區跟著搬。正在用舊路徑的程式和寫死路徑的腳本要跟著改。',
+          'Rename: the directory is renamed on the NAS and the volumes below move along. Programs using the old path, and scripts that spell it out, have to follow.')),
+        h('button', { type: 'button', onclick: () => formDialog({
+          title: tr(`把 ${v.name} 改名`, `Rename ${v.name}`), columns: 1, submitText: tr('改名', 'Rename'),
+          fields: [{ name: 'name', label: tr('新名稱', 'New name'), value: v.name, required: true }],
+          onSubmit: async (f) => {
+            const job = await api('POST', `/volumes/${v.id}/rename`, { name: f.name });
+            followJob(v, job, { done: async () => { toast(tr('已改名', 'Renamed')); await refresh(); } });
+          },
+        }) }, tr('改名', 'Rename'))) : null,
+      h('div', { class: 'spread' },
+        h('p', { class: 'muted' }, tr('刪除：只刪空的存放區（目錄與紀錄），裡面有任何東西就會被拒絕，請改用封存。底下有存放區時要先處理它們。',
+          'Remove: only an empty volume (directory and record); anything in it and it is refused, archive it instead. Volumes below it go first.')),
+        h('button', { type: 'button', onclick: () => confirmAction({
+          title: tr(`刪除 ${v.name}？`, `Remove ${v.name}?`), confirmText: tr('刪除', 'Remove'),
+          message: tr('只有空的目錄會被刪除；裡面有東西時什麼都不會發生。', 'Only an empty directory is removed; if anything is in it nothing happens.'),
+          onConfirm: async () => {
+            const job = await api('POST', `/volumes/${v.id}/remove`, {});
+            followJob(v, job, { done: up, gone: () => { toast(tr('已刪除', 'Removed')); up(); } });
+          },
+        }) }, tr('刪除', 'Remove'))),
+      h('div', { class: 'spread' },
+        h('p', { class: 'muted' }, tr('封存：目錄連同資料搬進 storage 的垃圾桶（只有 root 進得去），名稱立刻可以再用。之後可以還原；只有 team admin 能永久刪除。要先封存底下的每一層。',
+          'Archive: the directory goes, data and all, into the storage\'s trash (only root can enter) and the name is free at once. It can be restored later; only a team admin deletes it for good. Everything below must be archived first.')),
+        h('button', { class: 'danger', type: 'button', onclick: () => confirmAction({
+          title: tr(`封存 ${v.path}？`, `Archive ${v.path}?`),
+          message: tr('目錄會搬進垃圾桶，所有人立刻都進不去。之後這個群組的 owner、admins 或 team admin 可以還原。',
+            'The directory moves into the trash and nobody can get in any more. The owner or admins of its group, or a team admin, can restore it later.'),
+          confirmText: tr('封存', 'Archive'), typed: v.name,
+          onConfirm: async () => {
+            const job = await api('DELETE', `/volumes/${v.id}`);
+            followJob(v, job, { done: async () => { toast(tr('已封存', 'Archived')); await refresh(); } });
+          },
+        }) }, tr('封存', 'Archive')))));
   }
   out.push(tabbed(`volume:${v.id}`, [
     ['content', tr('內容', 'Contents'), content],
     ['settings', tr('權限與設定', 'Access & settings'), settings],
     ['data', tr('匯入與修正權限', 'Import & repair'), data],
-    ['archive', v.archived_at ? tr('已封存', 'Archived') : tr('封存', 'Archive'), archive],
+    ['archive', v.archived_at ? tr('垃圾桶', 'Trash') : tr('改名與封存', 'Rename & archive'), archive],
   ]));
   return h('div', { class: 'page' }, ...out);
 }
@@ -2504,6 +2572,17 @@ async function pageStorage(id) {
     panel(tr('存放區', 'Volumes'), { sub: tr(`${s.volume_count} 個使用中${s.archived_count ? `、${s.archived_count} 個已封存` : ''}`, `${s.volume_count} in use${s.archived_count ? `, ${s.archived_count} archived` : ''}`),
       actions: h('a', { class: 'button primary', href: `#/browse/${s.id}` }, tr('瀏覽與建立', 'Browse & create')) },
       h('p', { class: 'muted' }, tr('存放區在「存放區」頁一層一層瀏覽、搜尋與建立；這一頁只放 storage 本身的設定。', 'Volumes are browsed, searched and created level by level on the Volumes page; this page holds the settings of the storage itself.')))];
+  if (admin && s.archived_count) {
+    // What is in the trash, biggest first: what to purge when space runs short.
+    const found = await api('GET', `/storages/${s.id}/volumes?q=.trash/&archived=1&limit=200`).catch(() => ({ items: [] }));
+    const items = (found.items || []).filter((x) => x.archived_at).sort((a, b) => (b.trash_bytes ?? -1) - (a.trash_bytes ?? -1));
+    out.push(panel(tr('垃圾桶', 'Trash'), { flush: true, sub: tr(`已封存的存放區，資料在 ${s.nfs_path}/.trash。點進去可以還原或永久刪除`, `Archived volumes; their data is in ${s.nfs_path}/.trash. Open one to restore it or delete it for good`) },
+      table([tr('存放區', 'Volume'), tr('專案群組', 'Project group'), tr('封存於', 'Archived'), { label: tr('大小', 'Size'), class: 'num' }],
+        items.map((x) => rowLink(`/volumes/${x.id}`, h('td', null, link(`/volumes/${x.id}`, x.name), h('div', { class: 'muted small' }, mono(x.path))),
+          h('td', null, x.group_label || x.group || '—'), h('td', null, fmtTime(x.archived_at)),
+          h('td', { class: 'num' }, x.trash_bytes != null ? sizeText(x.trash_bytes) : tr('計算中', 'measuring')))),
+        tr('垃圾桶是空的。', 'The trash is empty.'))));
+  }
   if (admin) {
     out.push(panel(tr('第一層', 'The top level'), { sub: tr('誰能直接在這個 storage 底下建立存放區。預設只有 team admin：先建好 Dataset、Models 這些分區，再在分區或分類上開放',
       'Who may create volumes directly in this storage. Team admins only by default: lay out partitions such as Dataset and Models first, then open those or their categories') }, makeForm({

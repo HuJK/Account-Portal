@@ -94,13 +94,15 @@ impl SyncService {
         })
     }
 
-    /// Every storage of the team with all its volumes, archived ones included: the agent
-    /// has to lock those directories.
+    /// Every storage of the team with its live volumes. Archived ones are not on the list:
+    /// their directories are in the storage's trash, which no machine looks after but the
+    /// one that moved them there (DESIGN §10.4).
     pub fn nodes(store: &dyn Store, team: TeamId) -> Result<NodesSnapshot> {
         let serial = store.team_get(team)?.serial;
         let mut storages = Vec::new();
         for s in store.storage_list(team)? {
             let mut volumes = store.volumes_of_storage(s.id)?;
+            volumes.retain(|v| !v.is_archived());
             // Parents sort before what is inside them.
             volumes.sort_by(|a, b| a.path.cmp(&b.path));
             // Looked up once per volume: a scan of the list each time would be quadratic.

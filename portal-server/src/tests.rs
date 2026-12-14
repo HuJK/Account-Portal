@@ -293,6 +293,41 @@ impl T {
         self.login(login, &password).await
     }
 
+    /// Plays the machine that runs `portal-agent jobs`: takes every job of the team there
+    /// is and says it went well; what it does on the NAS is the agent's to test.
+    async fn work(&self, team: i64) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let machine = self
+            .machine_token(team, &format!("worker-{}", N.fetch_add(1, Ordering::Relaxed)))
+            .await;
+        loop {
+            let r = self.post("/sync/v1/jobs/claim", &machine, json!({})).await;
+            if r.status == StatusCode::NO_CONTENT {
+                return;
+            }
+            let id = r.ok().body["id"].clone();
+            self.post(
+                &format!("/sync/v1/jobs/{id}/finish"),
+                &machine,
+                json!({ "ok": true, "scanned": 3, "changed": 3, "bytes": 4096 }),
+            )
+            .await
+            .is(204);
+        }
+    }
+
+    /// The volume paths on the machines' list, one per line.
+    async fn snapshot_nodes(&self, token: &str) -> String {
+        let nodes: NodesSnapshot = serde_json::from_value(self.get("/sync/v1/nodes", token).await.ok().body).unwrap();
+        nodes
+            .storages
+            .iter()
+            .flat_map(|s| s.volumes.iter().map(|v| v.path.clone()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     async fn machine_token(&self, team: i64, name: &str) -> String {
         let r = self
             .post(
@@ -1464,10 +1499,13 @@ async fn storages_volumes_and_the_node_list() {
     t.patch(&st, &team_admin, json!({ "child_policy": "managers" }))
         .await
         .ok();
-    t.delete(&format!("/api/v1/volumes/{own}"), &alice_s).await.is(204);
-    t.delete(&format!("/api/v1/volumes/{own}/record"), &team_admin)
+    t.delete(&format!("/api/v1/volumes/{own}"), &alice_s).await.is(202);
+    t.work(team).await;
+    t.post(&format!("/api/v1/volumes/{own}/purge"), &team_admin, json!({}))
         .await
-        .is(204);
+        .is(202);
+    t.work(team).await;
+    t.get(&format!("/api/v1/volumes/{own}"), &team_admin).await.is(404);
 
     // a category below `Dataset`: made plain, it passes the default template on (§10.3)
     let r = t
@@ -1569,10 +1607,12 @@ async fn storages_volumes_and_the_node_list() {
     assert_eq!(names(&weights.body, "path"), ["Code/w", "Code/w/adapters"]);
     for v in [&plain, &weights] {
         for id in v.body.as_array().unwrap().iter().rev() {
-            t.delete(&format!("/api/v1/volumes/{}", id["id"]), &bob_s).await.is(204);
-            t.delete(&format!("/api/v1/volumes/{}/record", id["id"]), &t.root)
+            t.delete(&format!("/api/v1/volumes/{}", id["id"]), &bob_s).await.is(202);
+            t.work(team).await;
+            t.post(&format!("/api/v1/volumes/{}/purge", id["id"]), &t.root, json!({}))
                 .await
-                .is(204);
+                .is(202);
+            t.work(team).await;
         }
     }
 
@@ -1837,8 +1877,18 @@ async fn storages_volumes_and_the_node_list() {
     // taken; an archived volume does not hold up deleting its group, it just loses it
     t.delete(&vol, &alice_s).await.is(409);
     for id in [kid, pre] {
-        t.delete(&format!("/api/v1/volumes/{id}"), &t.root).await.is(204);
+        t.delete(&format!("/api/v1/volumes/{id}"), &t.root).await.is(202);
+        // until the machine has moved it, it is where it was
+        let v = t.get(&format!("/api/v1/volumes/{id}"), &t.root).await.ok();
+        assert_eq!(v.body["archived_at"], Value::Null);
+        t.work(team).await;
     }
+    // in the trash now, measured, and the name is free
+    let v = t.get(&format!("/api/v1/volumes/{pre}"), &t.root).await.ok();
+    assert_eq!(
+        (v.body["path"].clone(), v.body["trash_bytes"].clone()),
+        (json!(format!(".trash/{pre}-preprocessed")), json!(4096))
+    );
     let v = t.get(&format!("/api/v1/volumes/{kid}"), &t.root).await.ok();
     assert_eq!(v.body["group_id"], json!(carol_group));
     t.delete(&format!("{users}/{carol}"), &t.root).await.is(204);
@@ -1859,34 +1909,36 @@ async fn storages_volumes_and_the_node_list() {
     .await
     .is(409);
     let nodes: NodesSnapshot = serde_json::from_value(t.get("/sync/v1/nodes", &machine).await.ok().body).unwrap();
-    let archived: Vec<_> = nodes.storages[0]
+    // archived volumes are in the trash, not on the machines' list
+    assert!(!nodes.storages[0]
         .volumes
         .iter()
-        .filter(|v| v.state == portal_types::storage::VolumeState::Archived)
-        .map(|v| (v.path.as_str(), v.gid, v.mode.as_str()))
-        .collect();
-    assert_eq!(
-        archived,
-        [
-            ("Dataset/Audio/imagenet/preprocessed", 0, "0"),
-            ("Dataset/Audio/imagenet/preprocessed/carol-224px", 0, "0")
-        ]
-    );
+        .any(|v| v.path.contains("preprocessed")));
     assert!(!nodes.kmod_list().unwrap().contains("preprocessed"));
 
     // restoring: the managers of its group; once that group is gone, a team admin names one
     let restore = |id: i64| format!("/api/v1/volumes/{id}/restore");
     t.post(&restore(kid), &t.root, json!({ "group": llm })).await.is(409); // its parent first
     t.post(&restore(pre), &bob_s, json!({})).await.is(403);
-    let back = t.post(&restore(pre), &alice_s, json!({})).await.ok();
+    let job = t.post(&restore(pre), &alice_s, json!({})).await.is(202);
+    assert_eq!(job.body["target"], "Dataset/Audio/imagenet/preprocessed");
+    t.post(&restore(pre), &alice_s, json!({})).await.is(409); // one job at a time
+    t.work(team).await;
+    let back = t.get(&format!("/api/v1/volumes/{pre}"), &t.root).await.ok();
     assert_eq!(
-        (back.body["archived_at"].clone(), back.body["group_id"].clone()),
-        (Value::Null, json!(llm))
+        (
+            back.body["archived_at"].clone(),
+            back.body["group_id"].clone(),
+            back.body["path"].clone()
+        ),
+        (Value::Null, json!(llm), json!("Dataset/Audio/imagenet/preprocessed"))
     );
     t.post(&restore(pre), &alice_s, json!({})).await.is(409);
     t.post(&restore(kid), &alice_s, json!({ "group": llm })).await.is(403);
     t.post(&restore(kid), &t.root, json!({})).await.is(422);
-    let back = t.post(&restore(kid), &t.root, json!({ "group": llm })).await.ok();
+    t.post(&restore(kid), &t.root, json!({ "group": llm })).await.is(202);
+    t.work(team).await;
+    let back = t.get(&format!("/api/v1/volumes/{kid}"), &t.root).await.ok();
     assert_eq!(back.body["group_id"], json!(llm));
 
     // invariant 3: a storage with live volumes stays, and so does its team
@@ -3223,7 +3275,8 @@ async fn projects_on_the_spot_admins_restore_and_forget() {
         "carol's own user group, read-write"
     );
     t.delete(&format!("/api/v1/volumes/{cid}"), &alice_s).await.is(403);
-    t.delete(&format!("/api/v1/volumes/{cid}"), &carol_s).await.is(204);
+    t.delete(&format!("/api/v1/volumes/{cid}"), &carol_s).await.is(202);
+    // the name is taken until the machine has moved the directory into the trash
     t.post(
         &format!("/api/v1/volumes/{adapters}/children"),
         &carol_s,
@@ -3231,17 +3284,22 @@ async fn projects_on_the_spot_admins_restore_and_forget() {
     )
     .await
     .is(409);
+    t.work(team).await;
     let restore = format!("/api/v1/volumes/{cid}/restore");
     t.post(&restore, &alice_s, json!({})).await.is(403);
-    let back = t.post(&restore, &carol_s, json!({})).await.ok();
+    t.post(&restore, &carol_s, json!({})).await.is(202);
+    t.work(team).await;
+    let back = t.get(&format!("/api/v1/volumes/{cid}"), &carol_s).await.ok();
     assert_eq!(back.body["archived_at"], Value::Null);
     t.post(&restore, &carol_s, json!({})).await.is(409);
-    // forgetting: only an archived record, only by a team admin; the name is free again
-    let record = format!("/api/v1/volumes/{cid}/record");
-    t.delete(&record, &t.root).await.is(409);
-    t.delete(&format!("/api/v1/volumes/{cid}"), &carol_s).await.is(204);
-    t.delete(&record, &carol_s).await.is(403);
-    t.delete(&record, &t.root).await.is(204);
+    // purging: only an archived volume, only by a team admin; the record goes with it
+    let purge = format!("/api/v1/volumes/{cid}/purge");
+    t.post(&purge, &t.root, json!({})).await.is(409);
+    t.delete(&format!("/api/v1/volumes/{cid}"), &carol_s).await.is(202);
+    t.work(team).await;
+    t.post(&purge, &carol_s, json!({})).await.is(403);
+    t.post(&purge, &t.root, json!({})).await.is(202);
+    t.work(team).await;
     t.get(&format!("/api/v1/volumes/{cid}"), &t.root).await.is(404);
     t.post(
         &format!("/api/v1/volumes/{adapters}/children"),
@@ -3294,18 +3352,22 @@ async fn projects_on_the_spot_admins_restore_and_forget() {
     )
     .await
     .is(201);
-    t.delete(&tools, &bob_s).await.is(204);
+    t.delete(&tools, &bob_s).await.is(202);
+    t.work(team).await;
     t.post(&format!("{tools}/restore"), &carol_s, json!({})).await.is(403);
-    t.post(&format!("{tools}/restore"), &bob_s, json!({})).await.ok();
+    t.post(&format!("{tools}/restore"), &bob_s, json!({})).await.is(202);
+    t.work(team).await;
     // giving an archived volume to another group is a team admin's
-    t.delete(&tools, &bob_s).await.is(204);
+    t.delete(&tools, &bob_s).await.is(202);
+    t.work(team).await;
     t.post(&format!("{tools}/restore"), &alice_s, json!({ "group": bobs }))
         .await
         .is(403);
-    let moved = t
-        .post(&format!("{tools}/restore"), &t.root, json!({ "group": bobs }))
+    t.post(&format!("{tools}/restore"), &t.root, json!({ "group": bobs }))
         .await
-        .ok();
+        .is(202);
+    t.work(team).await;
+    let moved = t.get(&tools, &t.root).await.ok();
     assert_eq!(moved.body["group_id"], bobs);
     let _ = (tree.storage, tree.lab, tree.dataset, tree.audio);
 }
@@ -3676,11 +3738,26 @@ async fn volume_jobs() {
     t.delete(&format!("/api/v1/mounts/{}", m.id()), &t.root).await.is(204);
     t.post(&jobs, &alice_s, old.clone()).await.is(403);
 
-    // an archived volume takes no jobs, and one waiting for it is dropped
-    t.post(&jobs, &alice_s, json!({ "kind": "repair" })).await.is(201);
-    t.delete(&format!("/api/v1/volumes/{vol}"), &alice_s).await.is(204);
-    t.post(claim, &machine, json!({})).await.is(204);
-    assert_eq!(t.get(&jobs, &alice_s).await.ok().body["jobs"][0]["status"], "cancelled");
+    // one job at a time: no archiving while a repair waits; an archived volume takes none
+    let waiting = t.post(&jobs, &alice_s, json!({ "kind": "repair" })).await.is(201).id();
+    t.delete(&format!("/api/v1/volumes/{vol}"), &alice_s).await.is(409);
+    t.delete(&format!("/api/v1/jobs/{waiting}"), &alice_s).await.ok();
+    t.delete(&format!("/api/v1/volumes/{vol}"), &alice_s).await.is(202);
+    let order = t.post(claim, &machine, json!({})).await.ok();
+    assert_eq!(
+        (order.body["kind"].clone(), order.body["target"].clone()),
+        (json!("archive"), json!(format!(".trash/{vol}-Trainer")))
+    );
+    t.post(
+        &format!("/sync/v1/jobs/{}/finish", order.body["id"]),
+        &machine,
+        json!({ "ok": true, "scanned": 1, "changed": 1 }),
+    )
+    .await
+    .is(204);
+    // then it is measured
+    let order = t.post(claim, &machine, json!({ "running": [] })).await.ok();
+    assert_eq!(order.body["kind"], "measure");
     t.post(&jobs, &alice_s, json!({ "kind": "repair" })).await.is(409);
     let _ = (tree.storage, tree.lab, tree.dataset, tree.audio);
 }
@@ -3995,9 +4072,9 @@ async fn quotas() {
     );
     assert_eq!(
         o[0]["groups"],
-        // lab-admin: the 1 TiB a project gets; proj asked for 50 GiB, but what was set for
+        // lab-admin: the 100 GiB a project gets; proj asked for 50 GiB, but what was set for
         // it on this mount point goes first
-        json!([{ "id": 6500, "bytes": 1024 * GIB }, { "id": 6501, "bytes": 1024 * GIB }])
+        json!([{ "id": 6500, "bytes": 100 * GIB }, { "id": 6501, "bytes": 1024 * GIB }])
     );
     t.patch(&q, &team_admin, json!({ "mode": "enforce" })).await.ok();
     assert_eq!(t.get(orders, &machine).await.ok().body[0]["enforce"], true);
@@ -4258,7 +4335,7 @@ async fn group_description_and_quota() {
     let plain = t.post(&groups, &alice_s, json!({ "name": "plain" })).await.ok();
     assert_eq!(
         (&plain.body["quota"], &plain.body["description"]),
-        (&json!(TIB), &json!(""))
+        (&json!(100u64 << 30), &json!(""))
     );
     // more than everybody gets is not one's own to take
     t.post(&groups, &alice_s, json!({ "name": "big", "quota": 2 * TIB }))
@@ -4271,13 +4348,13 @@ async fn group_description_and_quota() {
         .post(
             &groups,
             &alice_s,
-            json!({ "name": "small", "quota": 100u64 << 30, "description": "  speech models\n" }),
+            json!({ "name": "small", "quota": 50u64 << 30, "description": "  speech models\n" }),
         )
         .await
         .ok();
     assert_eq!(
         (&small.body["quota"], &small.body["description"]),
-        (&json!(100u64 << 30), &json!("speech models"))
+        (&json!(50u64 << 30), &json!("speech models"))
     );
     let free = t
         .post(&groups, &t.root, json!({ "name": "free", "quota": 0 }))
@@ -4297,7 +4374,7 @@ async fn group_description_and_quota() {
         .ok();
     assert_eq!(
         (&r.body["description"], &r.body["quota"]),
-        (&json!("new words"), &json!(100u64 << 30))
+        (&json!("new words"), &json!(50u64 << 30))
     );
     t.patch(&one, &alice_s, json!({ "quota": 0 })).await.is(403);
     t.patch(&one, &bob_s, json!({ "description": "x" })).await.is(403);
@@ -4539,6 +4616,102 @@ async fn long_polls() {
     t.post("/sync/v1/jobs/claim?wait=1", &worker, json!({ "running": [job] }))
         .await
         .is(204);
+}
+
+/// Renaming and removing a volume (§10.4): the machine moves or removes the directory and
+/// the record follows; what is below a renamed volume moves along, a name is reserved while
+/// a volume is on its way to it, and only an empty volume is removed.
+#[tokio::test]
+async fn renaming_and_removing() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let (_, bob_s) = t.member(team, "bob").await;
+    let tree = t.tree(team).await;
+    let proj = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &alice_s,
+            json!({ "name": "proj" }),
+        )
+        .await
+        .ok()
+        .id();
+    let made = t
+        .post(
+            &tree.audio,
+            &alice_s,
+            json!({ "name": "corpus", "group": proj, "template": "dataset" }),
+        )
+        .await
+        .is(201);
+    let vol = made.body[0]["id"].as_i64().unwrap();
+    let raw = made.body[1]["id"].as_i64().unwrap();
+    let rename = format!("/api/v1/volumes/{vol}/rename");
+
+    // the managers of its group; a partition only a team admin
+    t.post(&rename, &bob_s, json!({ "name": "speech" })).await.is(403);
+    t.post(
+        &format!("/api/v1/volumes/{}/rename", tree.dataset),
+        &alice_s,
+        json!({ "name": "Data" }),
+    )
+    .await
+    .is(403);
+    for bad in ["", ".trash", "a/b", "corpus"] {
+        let r = t.post(&rename, &alice_s, json!({ "name": bad })).await;
+        assert!(r.status == 422 || r.status == 409, "{bad}: {}", r.status);
+    }
+    let job = t.post(&rename, &alice_s, json!({ "name": "speech" })).await.is(202);
+    assert_eq!(job.body["target"], "Dataset/Audio/speech");
+    // the new name is taken from now on, the old one until the machine is done
+    let below = tree.audio.clone();
+    t.post(&below, &alice_s, json!({ "name": "speech", "group": proj }))
+        .await
+        .is(409);
+    t.post(&below, &alice_s, json!({ "name": "corpus", "group": proj }))
+        .await
+        .is(409);
+    t.work(team).await;
+    let v = t.get(&format!("/api/v1/volumes/{raw}"), &alice_s).await.ok();
+    assert_eq!(v.body["path"], "Dataset/Audio/speech/raw");
+    let v = t.get(&format!("/api/v1/volumes/{vol}"), &alice_s).await.ok();
+    assert_eq!(
+        (v.body["name"].clone(), v.body["path"].clone()),
+        (json!("speech"), json!("Dataset/Audio/speech"))
+    );
+    let machine = t.machine_token(team, "node").await;
+    let nodes = t.snapshot_nodes(&machine).await;
+    assert!(nodes.contains("Dataset/Audio/speech/raw") && !nodes.contains("corpus"));
+
+    // removing: only with nothing below it, by its managers
+    t.post(&format!("/api/v1/volumes/{vol}/remove"), &alice_s, json!({}))
+        .await
+        .is(409);
+    t.post(&format!("/api/v1/volumes/{raw}/remove"), &bob_s, json!({}))
+        .await
+        .is(403);
+    t.post(&format!("/api/v1/volumes/{raw}/remove"), &alice_s, json!({}))
+        .await
+        .is(202);
+    t.work(team).await;
+    t.get(&format!("/api/v1/volumes/{raw}"), &alice_s).await.is(404);
+    // a volume made below it while the removal waits: the machine is not asked to remove
+    let pre = made.body[2]["id"].as_i64().unwrap();
+    t.post(&format!("/api/v1/volumes/{pre}/remove"), &alice_s, json!({}))
+        .await
+        .is(202);
+    t.post(
+        &format!("/api/v1/volumes/{pre}/children"),
+        &alice_s,
+        json!({ "name": "late", "group": proj }),
+    )
+    .await
+    .is(201);
+    let worker = t.machine_token(team, "w").await;
+    t.post("/sync/v1/jobs/claim", &worker, json!({})).await.is(204);
+    let jobs = t.get(&format!("/api/v1/volumes/{pre}/jobs"), &alice_s).await.ok();
+    assert_eq!(jobs.body["jobs"][0]["status"], "cancelled");
 }
 
 /// What a node being installed fetches, without a session (DESIGN §6.1).

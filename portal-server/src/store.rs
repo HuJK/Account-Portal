@@ -223,7 +223,7 @@ fn storage_meta(s: &Storage) -> String {
 }
 
 const VOLUME: &str = "id, resource_id, group_id, parent_id, template, name, path, group_mode, other_mode, \
-                      child_policy, child_owner, child_template, created_by, archived_at";
+                      child_policy, child_owner, child_template, created_by, archived_at, trash_bytes";
 
 fn rw(s: &str) -> rusqlite::Result<Rw> {
     match s {
@@ -271,6 +271,7 @@ fn volume(r: &Row<'_>) -> rusqlite::Result<Volume> {
         child_template: r.get(11)?,
         created_by: r.get::<_, Option<i64>>(12)?.map(UserId),
         archived_at: r.get(13)?,
+        trash_bytes: r.get::<_, Option<i64>>(14)?.map(|b| b.max(0) as u64),
     })
 }
 
@@ -306,9 +307,12 @@ fn quota_kind(s: &str) -> rusqlite::Result<portal_types::quota::QuotaKind> {
     }
 }
 
+/// The kinds of job that take a moment ([`JobKind::quick`]), as SQL.
+const QUICK: &str = "'import','rename','remove','archive','restore'";
+
 const JOB: &str = "id, team_id, volume_id, kind, source, mode, status, cancel_requested, scanned, changed, problems, \
                    message, created_by, worker_token_id, created_at, started_at, heartbeat_at, finished_at, owner_uid, \
-                   then_repair";
+                   then_repair, target";
 
 fn job(r: &Row<'_>) -> rusqlite::Result<Job> {
     use portal_types::jobs::{ImportMode, JobKind};
@@ -317,11 +321,7 @@ fn job(r: &Row<'_>) -> rusqlite::Result<Job> {
         id: JobId(r.get(0)?),
         team_id: TeamId(r.get(1)?),
         volume: VolumeId(r.get(2)?),
-        kind: match r.get::<_, String>(3)?.as_str() {
-            "import" => JobKind::Import,
-            "repair" => JobKind::Repair,
-            _ => return Err(corrupt("job kind")),
-        },
+        kind: JobKind::parse(&r.get::<_, String>(3)?).ok_or_else(|| corrupt("job kind"))?,
         source: r.get(4)?,
         mode: match r.get::<_, Option<String>>(5)?.as_deref() {
             None => None,
@@ -350,6 +350,7 @@ fn job(r: &Row<'_>) -> rusqlite::Result<Job> {
         finished_at: r.get(17)?,
         owner_uid: r.get(18)?,
         then_repair: r.get(19)?,
+        target: r.get(20)?,
     })
 }
 
@@ -1183,29 +1184,67 @@ impl Store for SqliteStore<'_> {
             id.0,
         )
     }
-    fn volume_restore(&mut self, id: VolumeId, group: GroupId) -> Result<()> {
+    fn volume_restore(&mut self, id: VolumeId, group: GroupId, name: &str, path: &str) -> Result<()> {
         self.exec_one(
-            "UPDATE volumes SET archived_at = NULL, group_id = ?2 WHERE id = ?1 AND archived_at IS NOT NULL",
-            [id.0, group.0],
+            "UPDATE volumes SET archived_at = NULL, group_id = ?2, name = ?3, path = ?4, trash_bytes = NULL \
+             WHERE id = ?1 AND archived_at IS NOT NULL",
+            params![id.0, group.0, name, path],
             "volume",
             id.0,
         )
     }
-    fn volume_archive(&mut self, id: VolumeId, now: i64) -> Result<()> {
+    fn volume_archive(&mut self, id: VolumeId, now: i64, trash: &str) -> Result<()> {
         self.exec_one(
-            "UPDATE volumes SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL",
-            [id.0, now],
+            "UPDATE volumes SET archived_at = ?2, path = ?3, trash_bytes = NULL WHERE id = ?1 AND archived_at IS NULL",
+            params![id.0, now, trash],
             "volume",
             id.0,
         )
     }
     fn volume_delete(&mut self, id: VolumeId) -> Result<()> {
+        self.exec_one("DELETE FROM volumes WHERE id = ?1", [id.0], "volume", id.0)
+    }
+    fn volume_move(&mut self, id: VolumeId, name: &str, path: &str) -> Result<()> {
+        let v = self.volume_get(id)?;
+        // Below it: by prefix, compared as text (a LIKE pattern would take % and _ in names).
+        self.exec(
+            "UPDATE volumes SET path = ?3 || substr(path, length(?2) + 1) \
+             WHERE resource_id = ?1 AND archived_at IS NULL AND substr(path, 1, length(?2) + 1) = ?2 || '/'",
+            params![v.storage.0, v.path, path],
+        )?;
         self.exec_one(
-            "DELETE FROM volumes WHERE id = ?1 AND archived_at IS NOT NULL",
-            [id.0],
+            "UPDATE volumes SET name = ?2, path = ?3 WHERE id = ?1",
+            params![id.0, name, path],
+            "volume",
+            id.0,
+        )
+    }
+    fn volume_set_archived_group(&mut self, id: VolumeId, group: GroupId) -> Result<()> {
+        self.exec_one(
+            "UPDATE volumes SET group_id = ?2 WHERE id = ?1 AND archived_at IS NOT NULL",
+            params![id.0, group.0],
             "archived volume",
             id.0,
         )
+    }
+    fn volume_set_trash_bytes(&mut self, id: VolumeId, bytes: u64) -> Result<()> {
+        self.exec_one(
+            "UPDATE volumes SET trash_bytes = ?2 WHERE id = ?1",
+            params![id.0, bytes as i64],
+            "volume",
+            id.0,
+        )
+    }
+    fn volume_path_taken(&self, storage: ResourceId, path: &str) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM volumes WHERE resource_id = ?1 AND path = ?2) \
+                 OR EXISTS (SELECT 1 FROM volume_jobs j JOIN volumes v ON v.id = j.volume_id \
+                 WHERE v.resource_id = ?1 AND j.target = ?2 AND j.status IN ('queued','running'))",
+                params![storage.0, path],
+                |r| r.get(0),
+            )
+            .map_err(db)
     }
 
     fn volume_page(&self, q: &VolumeQuery) -> Result<(Vec<VolumeListed>, u64)> {
@@ -1274,7 +1313,7 @@ impl Store for SqliteStore<'_> {
                  {from} ORDER BY {order} LIMIT ? OFFSET ?"
             ),
             rusqlite::params_from_iter(args.iter()),
-            |r| Ok((volume(r)?, r.get::<_, i64>(14)?)),
+            |r| Ok((volume(r)?, r.get::<_, i64>(15)?)),
         )?;
         let mut out = Vec::with_capacity(rows.len());
         for (v, children) in rows {
@@ -1513,7 +1552,7 @@ impl Store for SqliteStore<'_> {
     fn job_insert(&mut self, j: &NewJob) -> Result<JobId> {
         self.insert(
             "INSERT INTO volume_jobs (team_id, volume_id, kind, source, mode, created_by, created_at, owner_uid, \
-             then_repair) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             then_repair, target) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 j.team.0,
                 j.volume.0,
@@ -1523,7 +1562,8 @@ impl Store for SqliteStore<'_> {
                 j.created_by.map(|a| a.0),
                 j.now,
                 j.owner_uid,
-                j.then_repair
+                j.then_repair,
+                j.target
             ],
         )
         .map(JobId)
@@ -1562,8 +1602,8 @@ impl Store for SqliteStore<'_> {
             &format!(
                 "SELECT {JOB} FROM volume_jobs WHERE team_id = ?1 AND (status = 'queued' OR (status = 'running' \
                  AND (worker_token_id = ?2 OR worker_token_id IS NULL OR coalesce(heartbeat_at, 0) < ?3))) \
-                 AND id NOT IN ({skip}) AND (?4 = 0 OR kind = 'import') \
-                 ORDER BY status = 'queued', kind = 'repair', id LIMIT 1"
+                 AND id NOT IN ({skip}) AND (?4 = 0 OR kind IN ({QUICK})) \
+                 ORDER BY status = 'queued', kind NOT IN ({QUICK}), id LIMIT 1"
             ),
             params![team.0, worker.0, stale_before, imports_only],
             job,

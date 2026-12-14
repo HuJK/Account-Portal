@@ -231,6 +231,8 @@ pub struct Volume {
     pub child_template: Option<String>,
     pub created_by: Option<UserId>,
     pub archived_at: Option<i64>,
+    /// Archived: bytes its directory holds in the trash, once measured.
+    pub trash_bytes: Option<u64>,
 }
 
 impl Volume {
@@ -379,6 +381,8 @@ pub struct Job {
     /// Import: the uid the old directory has to belong to; `None` when a team admin asked.
     pub owner_uid: Option<u32>,
     /// Import: once it is done, queue a repair of the volume.
+    /// Rename, archive, restore: where the directory goes, relative to the storage root.
+    pub target: Option<String>,
     pub then_repair: bool,
     pub status: JobStatus,
     pub cancel_requested: bool,

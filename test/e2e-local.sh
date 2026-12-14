@@ -167,6 +167,8 @@ sleep 1
 CAROL=$(api POST /teams/$TEAM/users '{"username":"carol","password":"carol-password","student_id":"5002"}' | jq .id)
 for _ in $(seq 50); do grep -q '^carol:' "$NODE/etc/passwd" && break; sleep 0.1; done
 has "carol is there within seconds" "$NODE/etc/passwd" 'carol:x:5002:5002'
+# The log line comes once the files are written.
+for _ in $(seq 30); do grep -q "accounts: serial" "$WORK/follow.out" && break; sleep 0.1; done
 kill $FOLLOW 2>/dev/null || true; wait $FOLLOW 2>/dev/null || true
 grep -q "accounts: serial" "$WORK/follow.out" && ok "follow ran a sync" || bad "follow: $(head -c 300 "$WORK/follow.out")"
 # The rest of the script counts on alice and bob alone.
@@ -299,8 +301,14 @@ echo "== changes on the portal"
 api PATCH /teams/$TEAM/users/$ALICE '{"locked":true}' >/dev/null
 api PUT /teams/$TEAM/users/$ALICE/host-groups '{"host_groups":[]}' >/dev/null
 api PUT /groups/$GROUP/members '{"users":["alice"]}' >/dev/null
-api DELETE /volumes/$KID >/dev/null
 echo data >"$NODE/nas/Dataset/imagenet/preprocessed/bob-224px/model.bin"
+api DELETE /volumes/$KID >/dev/null
+# The worker reaches the node's storage too, the way the portal's own machine does.
+grep -q 'nas07:' "$WORK/worker.mountinfo" || cat "$NODE/mountinfo" >>"$WORK/worker.mountinfo"
+# Archiving is the portal's machine's: into the storage's trash.
+CONFIG=$WORK/worker.toml agent jobs --once && ok "the worker archives" || bad "jobs: $(cat "$WORK/agent.out")"
+has "the archive went well" "$WORK/agent.out" 'archive Dataset/imagenet/preprocessed/bob-224px'
+hasnt "nothing failed" "$WORK/agent.out" 'not done'
 chown 5001:5001 "$NODE/nas/Dataset/imagenet/raw" && chmod 777 "$NODE/nas/Dataset/imagenet/raw"
 : >"$NODE/kmod-nodes" # as after a reboot: the module starts empty
 agent sync && ok "the run succeeds" || bad "run: $(cat "$WORK/agent.out")"
@@ -311,11 +319,30 @@ has "docker lost alice" "$NODE/etc/group" 'docker:x:998:'
 hasnt "docker lost alice (2)" "$NODE/etc/group" 'docker:x:998:alice'
 has "sudo kept the local admin" "$NODE/etc/group" 'sudo:x:27:localadmin'
 has "bob left the project" "$NODE/etc/group" 'llm-proj:x:6500:alice'
-eq "the archived sub-volume is locked" "$(st "$NODE/nas/Dataset/imagenet/preprocessed/bob-224px")" "0:0 0"
-eq "with its data still there" "$(cat "$NODE/nas/Dataset/imagenet/preprocessed/bob-224px/model.bin")" data
+[ ! -e "$NODE/nas/Dataset/imagenet/preprocessed/bob-224px" ] && ok "the archived sub-volume left its place" || bad "bob-224px is still there"
+eq "it is in the trash, for root only" "$(st "$NODE/nas/.trash/$KID-bob-224px")" "0:0 700"
+eq "the trash is root's" "$(st "$NODE/nas/.trash")" "0:0 700"
+eq "with its data still there" "$(cat "$NODE/nas/.trash/$KID-bob-224px/model.bin")" data
+[ "$(api GET /volumes/$KID | jq .trash_bytes)" -gt 0 ] && ok "and it was measured" || bad "not measured: $(api GET /volumes/$KID | jq .trash_bytes)"
 eq "a directory somebody chowned is corrected" "$(st "$NODE/nas/Dataset/imagenet/raw")" "0:6500 2775"
 has "the module's list is back" "$NODE/kmod-nodes" '6500 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/imagenet'
 hasnt "without the archived sub-volume" "$NODE/kmod-nodes" 'bob-224px'
+
+echo "== renaming, restoring"
+api POST /volumes/$KID/restore '{"name":"bob-v2"}' >/dev/null
+api POST /volumes/$PRE/rename '{"name":"processed"}' >/dev/null
+CONFIG=$WORK/worker.toml agent jobs --once && ok "the worker restores" || bad "jobs: $(cat "$WORK/agent.out")"
+CONFIG=$WORK/worker.toml agent jobs --once && ok "and renames" || bad "jobs: $(cat "$WORK/agent.out")"
+agent sync && ok "the node follows" || bad "run: $(cat "$WORK/agent.out")"
+eq "the volume is back under its new name, in the renamed one" "$(cat "$NODE/nas/Dataset/imagenet/processed/bob-v2/model.bin")" data
+eq "with its group and modes again" "$(st "$NODE/nas/Dataset/imagenet/processed/bob-v2")" "0:5001 2775"
+has "the module's list follows" "$NODE/kmod-nodes" '10.0.0.7:/mnt/MainPool/Storage/Dataset/imagenet/processed/bob-v2'
+hasnt "nothing of the old names" "$NODE/kmod-nodes" 'preprocessed'
+# bob is deleted below: back into the trash with it.
+api DELETE /volumes/$KID >/dev/null
+CONFIG=$WORK/worker.toml agent jobs --once && ok "archived again" || bad "jobs: $(cat "$WORK/agent.out")"
+# The module replaces its whole list; this stand-in file would keep the tail of a longer one.
+: >"$NODE/kmod-nodes"
 
 echo "== a user is deleted"
 api DELETE /teams/$TEAM/users/$BOB >/dev/null

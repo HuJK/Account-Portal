@@ -12,14 +12,70 @@ pub enum JobKind {
     Import,
     /// Walk the volume and set group and modes of everything in it.
     Repair,
+    /// Give the volume's directory another name (`target`), with everything below it.
+    Rename,
+    /// Remove the volume's directory; only an empty one.
+    Remove,
+    /// Move the volume's directory into the storage's trash (`target`, `.trash/<id>-<name>`).
+    Archive,
+    /// Move it from the trash back to `target`.
+    Restore,
+    /// Count what an archived volume holds in the trash.
+    Measure,
+    /// Delete an archived volume's directory in the trash, with everything in it.
+    Purge,
 }
 
 impl JobKind {
+    pub const ALL: [JobKind; 8] = [
+        JobKind::Import,
+        JobKind::Repair,
+        JobKind::Rename,
+        JobKind::Remove,
+        JobKind::Archive,
+        JobKind::Restore,
+        JobKind::Measure,
+        JobKind::Purge,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             JobKind::Import => "import",
             JobKind::Repair => "repair",
+            JobKind::Rename => "rename",
+            JobKind::Remove => "remove",
+            JobKind::Archive => "archive",
+            JobKind::Restore => "restore",
+            JobKind::Measure => "measure",
+            JobKind::Purge => "purge",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// Done in a moment: a rename or a single directory. These never wait behind the long
+    /// ones (repair, measure, purge), which take turns for a limited number of places.
+    pub fn quick(self) -> bool {
+        matches!(
+            self,
+            JobKind::Import | JobKind::Rename | JobKind::Remove | JobKind::Archive | JobKind::Restore
+        )
+    }
+
+    /// Moves or removes a volume's directory itself: the machine holds back making
+    /// directories until the portal has the result.
+    pub fn moves_volume(self) -> bool {
+        matches!(
+            self,
+            JobKind::Rename | JobKind::Remove | JobKind::Archive | JobKind::Restore
+        )
+    }
+
+    /// For a volume in the trash; every other kind is for a live one.
+    pub fn for_archived(self) -> bool {
+        matches!(self, JobKind::Restore | JobKind::Measure | JobKind::Purge)
     }
 }
 
@@ -51,7 +107,8 @@ pub struct JobClaim {
     /// listed was lost when the machine restarted, and is handed out again.
     #[serde(default)]
     pub running: Vec<i64>,
-    /// Its hands are full of repairs: only an import, which takes a moment, is welcome.
+    /// Its hands are full of long jobs: only one that takes a moment (an import, a rename,
+    /// see [`JobKind::quick`]) is welcome.
     #[serde(default)]
     pub imports_only: bool,
 }
@@ -73,6 +130,9 @@ pub struct JobOrder {
     /// Import: only if the old directory belongs to this uid. Absent when a team admin asked.
     #[serde(default)]
     pub owner_uid: Option<u32>,
+    /// Rename, archive, restore: where the directory goes, relative to the storage root.
+    #[serde(default)]
+    pub target: Option<String>,
 }
 
 /// `POST /sync/v1/jobs/{id}/progress` and, with `ok`, `…/finish`.
@@ -90,6 +150,9 @@ pub struct JobReport {
     /// Only read by `finish`: whether the job did all it was asked to.
     #[serde(default)]
     pub ok: bool,
+    /// Measure: bytes on disk below the directory.
+    #[serde(default)]
+    pub bytes: u64,
 }
 
 /// The answer to a progress report.

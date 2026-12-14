@@ -5,7 +5,7 @@ orgs / teams / groups / users, and a Linux client periodically pulls its team's
 snapshot and merges it into the local `passwd` / `shadow` / `group` /
 `authorized_keys` files.
 
-> English version of `DESIGN.md` (v0.20). The Chinese document is authoritative
+> English version of `DESIGN.md` (v0.21). The Chinese document is authoritative
 > when the two diverge.
 
 ---
@@ -234,8 +234,8 @@ DELETE /groups/{g}                               # whoever asked may withdraw th
 **Description and quota (v0.19)**: every project group has two more fields, given when it is created and shown to whoever decides in the list of groups waiting for approval.
 
 - `description`: what the project does and what data it will hold. The owner can change it later.
-- `quota`: bytes it may use; **0 = no limit**, left out it is **1 TiB**. It means nothing for a person's own user group (their files count as theirs).
-- **More than 1 TiB, or no limit, takes somebody's yes**: an admin creating the group may give it; in a team that reviews, a user may ask for any number and whoever approves may give another (`POST /groups/{g}/approve` with `{quota}`); in a team that does not, what a user creates gets 1 TiB at most and a team admin raises it later. Once it exists only a team admin changes the quota.
+- `quota`: bytes it may use; **0 = no limit**, left out it is **100 GiB**. It means nothing for a person's own user group (their files count as theirs).
+- **More than 100 GiB, or no limit, takes somebody's yes**: an admin creating the group may give it; in a team that reviews, a user may ask for any number and whoever approves may give another (`POST /groups/{g}/approve` with `{quota}`); in a team that does not, what a user creates gets 100 GiB at most and a team admin raises it later. Once it exists only a team admin changes the quota.
 - **When rejected**: `status_reason` comes back to whoever asked on the group's page, under "my projects" on the overview and in the list of groups.
 - How the number reaches the NAS is in §10.11: it is the project's default limit on every mount point.
 
@@ -742,6 +742,14 @@ so upgrading the server needs no agent rebuild.
 
 Deletion semantics fall out automatically: a user deleted on the server is
 absent from the snapshot but has uid ∈ M → vanishes in the merge.
+
+**Changes reach the nodes within a second (v0.21)**: the nodes no longer rely on the timer alone.
+
+- The sync endpoints' ETag is a hash of the content (without the serial) instead of the team serial: when something else in the team changes (somebody's password), the volume list's ETag stays and the nodes do not fetch it for nothing. Accounts and the volume list each have their own.
+- **Long poll**: `GET /sync/v1/snapshot?wait=N` and `/sync/v1/nodes?wait=N` with `If-None-Match` are answered only once the content changed, or with 304 after N seconds (30 at most). The server wakes the waiting requests after every write transaction that changed something; a request that finds nothing writes nothing and wakes nobody.
+- `GET /sync/v1/watch?accounts=<tag>&nodes=<tag>&wait=25`: one connection for both; it answers with the two new tags as soon as either differs, 304 otherwise.
+- `portal-agent follow` (`account-agent-follow.service`) keeps that watch and runs a sync as soon as something changed; `account-agent.timer` becomes a 15-minute safety net (it also puts the kernel module's list back after the module was reloaded). A file lock in the state directory keeps the two from running at once; the later one waits for the first.
+- The jobs machine asks for work the same way (`POST /sync/v1/jobs/claim?wait=25`): a job starts as soon as it is queued.
 
 ### 6.3 Host groups: docker and sudo
 
@@ -1482,6 +1490,15 @@ If-None-Match: "57"
 After applying, the daemon reports the applied serial and any problems via
 `POST /sync/v1/storage/status`; the portal shows them on the storage page.
 
+**Rename, remove, trash (v0.21)**: volume directories are created, renamed, moved and removed only by the machine that runs `portal-agent jobs` (usually the portal's own host), as jobs (§10.8); the record follows once the NAS side is done.
+
+- **Rename** (`POST /volumes/{v}/rename {name}`): the directory is renamed on the NAS, the volumes below move along and their paths in the records follow. The group's owner and admins may rename; a partition directly in the storage is renamed by a team admin only. The new name is reserved from the request on, and the old one stays taken until it is done.
+- **Remove** (`POST /volumes/{v}/remove`): only an empty volume, directory and record; the machine uses `rmdir`, which fails if anything is in it, so no data can be lost this way. Refused while there are volumes below it (in the trash included). The group's owner and admins may.
+- **Archive** (`DELETE /volumes/{v}`): the directory is set to `root:root 0700` and moved to `.trash/<id>-<name>` below the storage root; `.trash` itself is `root:root 0700`. The record's path becomes the place in the trash and the old name is free at once. Volume names never start with a `.`, so `.trash` never clashes with a volume. A "measure" job follows by itself and records the bytes used in `trash_bytes`.
+- **Restore** (`POST /volumes/{v}/restore {name?, group?}`): moved back from the trash below its parent, under another name if the old one is taken now; the jobs machine then sets owner and modes from the volume's settings.
+- **Delete for good** (`POST /volumes/{v}/purge`): team admins only, for volumes in the trash. The jobs machine deletes the directory with everything in it (following no link), then the record goes. This is the one place where the system deletes data; it replaces "delete record". The storage page lists what is in the trash with its size, biggest first.
+- Archived volumes are no longer on the nodes' list: their directories are in the trash, which no node has to look after.
+
 ### 10.5 NAS and compute-node settings
 
 **Export settings for the node-side way**
@@ -1557,9 +1574,11 @@ POST   /volumes/{v}/children                     # create below v
 GET    /groups/{g}/volumes                       # this group's volumes, archived ones included
 GET    /volumes/{v}                              # includes children, the volumes directly below
 PATCH  /volumes/{v}                              # {group?, group_mode?, other_mode?, child_policy?, child_owner?, child_template?}
-DELETE /volumes/{v}                              # archive (data is kept); what is below must be archived first
-POST   /volumes/{v}/restore                      # {group?}: restore. Without group: back to its original group, whose managers may do it
-DELETE /volumes/{v}/record                       # delete an archived volume's record, freeing its name; data on the NAS is untouched; team admin
+DELETE /volumes/{v}                              # archive: into the trash (data is kept); what is below goes first. 202 with the job
+POST   /volumes/{v}/restore                      # {group?, name?}: back from the trash. Without group: its original group, whose managers may do it
+POST   /volumes/{v}/rename                       # {name}: rename; what is below moves along; partitions: team admin
+POST   /volumes/{v}/remove                       # remove an empty volume (directory and record)
+POST   /volumes/{v}/purge                        # delete a volume in the trash for good; team admin
 GET    /me/volumes                               # my effective access to every volume
 
 GET    /sync/v1/storage                          # portal-nasd pulls its snapshot (no hashes, no ssh keys)
@@ -1567,7 +1586,7 @@ POST   /sync/v1/storage/status                   # portal-nasd reports the appli
 GET    /sync/v1/nodes                            # portal-agent pulls the volume list: address:/path, gid, modes, state (team token)
 ```
 
-**Archive and restore**: archiving locks the directory to `root:root 000`; the record stays and
+**Archive and restore** (since v0.21 archiving moves into the trash, see "Rename, remove, trash" above; locking in place to 000 and "delete record" below describe v0.20 and earlier): archiving locks the directory to `root:root 000`; the record stays and
 **keeps its original group**, so that group's owner and admins can restore it themselves, with
 the access it had before archiving. If the level above is archived too, that one has to be
 restored first. The name stays taken until the record is deleted. A team admin may **delete the
@@ -1810,6 +1829,13 @@ The last four live in `/sys/module/portal_nfs/parameters/` and can be changed at
 
 **Verification status**: on kernels 6.8 and 7.0, against Linux `nfsd` over NFSv3, v4.1 and v4.2, the automated suite in `kmod/portal_nfs/test/` (378 checks) passes completely, including on Ubuntu 22.04, 24.04 and 26.04 images. The whole line, from creating a volume in the portal through the agent creating directories and writing the list to a user reading and writing on the node, has its own test in QEMU (`test/e2e-vm.sh`, 67 checks), which passes on kernels 6.8 and 7.0 as well. Synology and TrueNAS hardware, kernels before 6.3 and architectures other than x86_64 have not been tested.
 
+**The listed directories themselves (v0.21)**
+
+- On compute nodes, portal_nfs protects the listed directories (the portal's volumes) themselves. Removing a listed directory with `rmdir`, renaming or moving one, or renaming anything onto a listed directory's path (which would replace it, even if it does not exist at the moment) fails with `EPERM`, and the request never reaches the NAS.
+- This applies to every caller, root included, and does not depend on the `rewrite` switch; only turning the master switch `enabled` off or unloading the module restores stock NFS behaviour. Refusals are counted as `refused` in the module's `stats`.
+- A directory is matched the same way as the governing node is found: by its path on the NAS, which must be exactly one of the listed lines. Only the listed directory itself is protected: files and unlisted subdirectories inside it are created, renamed and removed as before, directories on the way to a volume that are not listed themselves (the storage root, template directories) are not protected, and `mkdir` is not affected.
+- Volumes are created, renamed, archived and removed only from the portal's own machine, which does not load the module; the NAS itself and clients without the module are not restricted by this (there the directories being root's, and the sticky bit above them, do the work).
+
 ### 10.8 Work on the NAS: importing an old directory and repairing permissions
 
 Moving a directory that already exists on the NAS into a volume, and changing the group and
@@ -1950,6 +1976,13 @@ CREATE TABLE mount_points (                -- mount points; no foreign key to a 
 - **One repair walks with several threads** (`[jobs] repair_threads`, 8 by default): the time goes into waiting for the NAS, not into this machine's processors, so more threads than cores is right. The directories still to walk are one shared stack (deep first), kept as "parent + name" and not opened ahead, so a directory with a hundred thousand directories in it does not hold as many file descriptors. The rules are exactly those of the single thread, and symbolic links are still not followed.
 - A volume still has one job at a time, so two jobs never change the same volume.
 
+**Only what changed, several kinds of job (v0.21)**
+
+- The jobs machine waits for the volume list on a thread of its own with a long poll. When it changes, only the volumes whose entry changed are looked at (new ones, ones with another group or modes, ones with another path): changes only come from the portal, so the others need no look. Everything is looked at when the program starts and once a day; what could not be done (a mount point not mounted, an error) is tried again a minute later.
+- New kinds of job: `rename`, `remove`, `archive`, `restore` (done in a moment; like `import` they go first and take no place), `measure` and `purge` (they walk the whole directory and, like `repair`, count against `[jobs] parallel`).
+- **Layout lock**: a job that moves or removes a volume's directory holds a lock from its start until the portal has the result; making directories takes the same lock, and fetches the newest list once it has it. Otherwise, still holding the old list, it would make the directory again that a job had just moved away.
+- Interrupted halfway it is safe: run again, it finds the source gone and the target there, and counts that as done.
+
 ### 10.9 Browsing and scale
 
 There may be thousands of projects, so no page and no API hands out the whole tree at once. Ordinary users start at Volumes in the sidebar and look at one level at a time, as in a file browser.
@@ -2016,11 +2049,11 @@ GET    /sync/v1/quotas                           # a machine fetches what should
 POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{kind, id, used, quota}], changed, problem}
 ```
 
-**A project group's own limit (v0.19)**: a project's limit is, in this order: what was set for it on this mount point → the project group's own `quota` (§2.9, 1 TiB by default) → the mount point's default for all projects.
+**A project group's own limit (v0.19)**: a project's limit is, in this order: what was set for it on this mount point → the project group's own `quota` (§2.9, 100 GiB by default) → the mount point's default for all projects.
 
 - The mount point's default for projects only applies where the project group's `quota` is 0 (no limit).
-- A ZFS group quota is counted per dataset, so "1 TiB" means 1 TiB on each mount point.
-- On upgrade the project groups there are get 1 TiB; a mount point in `observe` only shows it, so look at the Quota page for those already above it before switching to `enforce`.
+- A ZFS group quota is counted per dataset, so "100 GiB" means 100 GiB on each mount point.
+- On upgrade the project groups there are get 100 GiB; a mount point in `observe` only shows it, so look at the Quota page for those already above it before switching to `enforce`.
 
 ---
 

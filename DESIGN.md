@@ -189,8 +189,8 @@ DELETE /groups/{g}                               # 申請人可以撤回自己�
 **用途說明與容量上限（v0.19）**：每個專案群組多兩個欄位，建立時填，審核的人在等待審核的清單上看得到。
 
 - `description`：這個專案做什麼、要放哪些資料。owner 之後可以改。
-- `quota`：容量上限，位元組；**0 = 不限**，沒給就是 **1 TiB**。個人的 user group 沒有這個欄位的意義（個人的檔案算在個人頭上）。
-- **超過 1 TiB 或不限要有人同意**：管理員建立的可以直接給；開了審核的 team，使用者可以申請任何數字，審核的人同意時可以改成別的（`POST /groups/{g}/approve` 帶 `{quota}`）；沒開審核的 team，使用者自己建立的最多 1 TiB，之後由 team admin 調高。建立之後只有 team admin 能改 quota。
+- `quota`：容量上限，位元組；**0 = 不限**，沒給就是 **100 GiB**。個人的 user group 沒有這個欄位的意義（個人的檔案算在個人頭上）。
+- **超過 100 GiB 或不限要有人同意**：管理員建立的可以直接給；開了審核的 team，使用者可以申請任何數字，審核的人同意時可以改成別的（`POST /groups/{g}/approve` 帶 `{quota}`）；沒開審核的 team，使用者自己建立的最多 100 GiB，之後由 team admin 調高。建立之後只有 team admin 能改 quota。
 - **被退回時**：`status_reason` 在群組頁、總覽的「我的專案」和群組清單都會回給申請人。
 - 這個數字怎麼落到 NAS 上見 §10.11：它是每個掛載點上這個專案的預設上限。
 
@@ -642,6 +642,14 @@ server 升級不必重編 agent。
 ```
 
 刪除語意自動成立：user 在 server 端被刪 → 不在快照裡但 uid ∈ M → 合併時自然消失。
+
+**變動一秒內到節點（v0.21）**：節點不再只靠 timer 輪詢。
+
+- 同步端點的 ETag 改成內容的雜湊（不含 serial），不是 team serial：team 裡別的東西變了（例如有人改密碼），存放區清單的 ETag 不變，節點不會白抓一次。帳號和存放區清單各有各的 ETag。
+- **長輪詢**：`GET /sync/v1/snapshot?wait=N`、`/sync/v1/nodes?wait=N` 帶 `If-None-Match`，內容沒變就先不回，等到有變動或 N 秒（最多 30）後才回 304。伺服器在每個真的改了東西的寫入交易之後喚醒等待者；找不到東西的請求不寫入，不會互相吵醒。
+- `GET /sync/v1/watch?accounts=<tag>&nodes=<tag>&wait=25`：一條連線同時等兩份，任一份不同就回兩個新的 tag，否則 304。
+- `portal-agent follow`（`account-agent-follow.service`）掛著 watch，一有變動就跑一次 sync；`account-agent.timer` 改成每 15 分鐘一次當保險（例如核心模組重載後把清單放回去）。兩者用 state 目錄裡的檔案鎖排隊，不會同時跑；後到的等前一個跑完。
+- 工作程式領工作（`POST /sync/v1/jobs/claim?wait=25`）也一樣：一排進去就開始。
 
 ### 6.3 主機群組：docker 與 sudo
 
@@ -1286,6 +1294,15 @@ If-None-Match: "57"
 
 daemon 套用後 `POST /sync/v1/storage/status` 回報已套用的 serial 與問題列表，portal 顯示在 storage 頁。
 
+**改名、刪除、垃圾桶（v0.21）**：存放區的目錄只由執行 `portal-agent jobs` 的那台（通常是 portal 本機）建立、改名、搬移與刪除，都是工作（§10.8）；紀錄在 NAS 上做完之後才跟著改。
+
+- **改名**（`POST /volumes/{v}/rename {name}`）：目錄在 NAS 上改名，底下的存放區跟著搬，紀錄裡的路徑一起更新。群組的 owner、admins 可以改；直接在 storage 底下的分區只有 team admin 能改。新名稱從申請起就被保留，舊名稱到做完為止都還佔著。
+- **刪除**（`POST /volumes/{v}/remove`）：只刪空的存放區，目錄和紀錄一起刪；機器用 `rmdir`，裡面有任何東西就會失敗，不可能誤刪資料。底下有存放區（包括在垃圾桶裡的）時拒絕。群組的 owner、admins 可以刪。
+- **封存**（`DELETE /volumes/{v}`）：目錄先改成 `root:root 0700`，再搬進 storage 根目錄下的 `.trash/<id>-<名稱>`；`.trash` 本身是 `root:root 0700`。紀錄的路徑改成垃圾桶裡的位置，原本的名稱立刻可以再用。存放區名稱不能以 `.` 開頭，所以 `.trash` 不會和存放區撞名。封存後自動排一個「計算大小」的工作，把佔用的位元組記在 `trash_bytes`。
+- **還原**（`POST /volumes/{v}/restore {name?, group?}`）：從垃圾桶搬回上層底下，可以換一個名稱（原名稱已被用掉時）；之後工作程式依存放區設定把擁有者與權限改回來。
+- **永久刪除**（`POST /volumes/{v}/purge`）：只有 team admin，只對垃圾桶裡的存放區。工作程式刪掉目錄和裡面所有東西（不跟隨任何連結），然後紀錄消失。這是系統裡唯一會刪資料的地方；取代原本的「刪除紀錄」。storage 頁列出垃圾桶內容與大小，由大到小。
+- 封存的存放區不再出現在節點的清單上：它的目錄在垃圾桶裡，沒有節點需要管它。
+
 ### 10.5 NAS 與運算節點設定
 
 **節點端做法的匯出設定**
@@ -1351,9 +1368,11 @@ POST   /volumes/{v}/children                     # 建在 v 底下
 GET    /groups/{g}/volumes                       # 這個 group 的存放區，含封存的
 GET    /volumes/{v}                              # 含直接的下層 children
 PATCH  /volumes/{v}                              # {group?, group_mode?, other_mode?, child_policy?, child_owner?, child_template?}
-DELETE /volumes/{v}                              # 封存（不刪資料）；底下的要先封存
-POST   /volumes/{v}/restore                      # {group?}：解除封存。不給 group：回原本的 group，它的管理者可以做
-DELETE /volumes/{v}/record                       # 刪除已封存存放區的紀錄、釋出名稱，NAS 上的資料不動，team admin
+DELETE /volumes/{v}                              # 封存：搬進垃圾桶（不刪資料）；底下的要先封存。回 202 與工作
+POST   /volumes/{v}/restore                      # {group?, name?}：從垃圾桶還原。不給 group：回原本的 group，它的管理者可以做
+POST   /volumes/{v}/rename                       # {name}：改名，底下跟著搬；分區只有 team admin
+POST   /volumes/{v}/remove                       # 刪除空的存放區（目錄與紀錄）
+POST   /volumes/{v}/purge                        # 永久刪除垃圾桶裡的存放區，team admin
 GET    /me/volumes                               # 我對每個存放區的有效權限
 
 GET    /sync/v1/storage                          # portal-nasd 拉快照（無 hash、無 ssh key）
@@ -1361,7 +1380,7 @@ POST   /sync/v1/storage/status                   # portal-nasd 回報已套用 s
 GET    /sync/v1/nodes                            # portal-agent 拉存放區清單：位址:/路徑、gid、權限、狀態（team token）
 ```
 
-**封存與解除**：封存把目錄鎖成 `root:root 000`，紀錄留著並**保留原本的 group**，所以那個 group 的 owner 與 admins 可以自己解除封存，
+**封存與解除**（v0.21 起封存是搬進垃圾桶，見上方「改名、刪除、垃圾桶」；以下「鎖成 000」與「刪除紀錄」是 v0.20 以前的做法）：封存把目錄鎖成 `root:root 000`，紀錄留著並**保留原本的 group**，所以那個 group 的 owner 與 admins 可以自己解除封存，
 權限照封存前。上層也封存了的話要先解除上層。名稱在紀錄刪除前一直被佔用。team admin 可以**刪除紀錄**釋出名稱：
 portal 忘掉它，NAS 上的目錄與資料不動；要重用同一個名稱前，先在 NAS 上把舊目錄刪掉或改名，否則新存放區會接手裡面的舊資料。
 group 被刪掉時，它封存的存放區失去 group，之後只有 team admin 能解除封存，並且要指定新的 group。
@@ -1560,6 +1579,13 @@ root 不受這些規則限制：agent 就是用 root 建立節點目錄並設定
 
 **驗證狀態**：在核心 6.8 與 7.0 上，對 Linux `nfsd` 以 NFSv3、v4.1、v4.2 各跑過一輪自動測試（`kmod/portal_nfs/test/`，378 項），全部通過，包含 Ubuntu 22.04、24.04、26.04 的映像。從 portal 建存放區、agent 建目錄並寫入清單、到使用者在節點上讀寫的整條線，另有一份在 QEMU 裡跑的測試（`test/e2e-vm.sh`，67 項），同樣在核心 6.8 與 7.0 上通過。Synology 與 TrueNAS 實機、6.3 以前的核心、x86_64 以外的架構都還沒測。
 
+**清單裡的目錄本身（v0.21）**
+
+- 運算節點上的 portal_nfs 模組會保護清單裡的目錄（portal 的 volume）本身。對清單目錄 `rmdir`、把清單目錄改名或搬走、或把別的目錄改名到清單目錄的路徑上（會取代它；即使該目錄目前不存在也一樣），一律回傳 `EPERM`，請求不會送到 NAS。
+- 這對所有人都有效，包括 root，也不受 `rewrite` 開關影響；只有關掉總開關 `enabled` 或卸載模組，才恢復原本的 NFS 行為。拒絕次數記在 `stats` 的 `refused`。
+- 判斷方式和找「誰管一個檔案」相同：用目錄在 NAS 上的路徑查清單，必須正好是清單裡的一行。只保護清單目錄本身：目錄裡的檔案與沒有列在清單裡的子目錄照常建立、改名、刪除；通往 volume 途中、本身不在清單裡的目錄（例如存放區根目錄、樣板目錄）不受保護；`mkdir` 也不受影響。
+- volume 的建立、改名、封存與刪除只由 portal 自己的機器進行，那台機器不載入這個模組；NAS 本身與沒有載入模組的客戶端不受這項限制（它們靠目錄是 root 擁有、上層有 sticky bit）。
+
 ### 10.8 NAS 上的工作：匯入舊資料夾與修正權限
 
 把 NAS 上既有的資料夾搬進存放區，以及把存放區裡現有內容的群組與權限改成存放區的設定，都要有人以 root 在 NAS 上動手。
@@ -1673,6 +1699,13 @@ CREATE TABLE mount_points (                -- 掛載點；和 storage 沒有外�
 - **一個修正權限用多條執行緒掃**（`[jobs] repair_threads`，預設 8）：時間都花在等 NAS 回應，不是花在這台機器的 CPU，所以執行緒數可以多於核心數。待掃的資料夾放在一個共用的堆疊裡（先深後廣），只記「父資料夾 + 名稱」而不是先開好，所以一個資料夾底下有十萬個子資料夾也不會佔十萬個 file descriptor。規則和單執行緒時完全一樣，仍然不跟隨 symlink。
 - 每個存放區同時仍然只有一個工作，所以兩個工作不會改同一個存放區。
 
+**只處理有變動的目錄、同時做多種工作（v0.21）**
+
+- 工作程式在自己的執行緒上用長輪詢等存放區清單。清單一變，只處理條目有變的存放區（新的、改了權限或群組的、改了路徑的）：變動只會從 portal 來，其他存放區不必再看。全部檢查只在程式啟動時和每天一次做；沒做成的（掛載點沒掛上、出錯）一分鐘後重試。
+- 新的工作種類：`rename`、`remove`、`archive`、`restore`（瞬間完成，和 `import` 一樣優先、不佔名額）、`measure`、`purge`（要掃整個目錄，和 `repair` 一樣算在 `[jobs] parallel` 的名額裡）。
+- **佈局鎖**：搬動或刪除存放區目錄的工作，從開始到 portal 收到結果為止都握著一把鎖；工作程式建立目錄時也要拿這把鎖，並在拿到之後重抓一次最新清單。否則它手上還是舊清單時，會把剛被搬走的目錄又建回來。
+- 做完一半斷掉也安全：重跑時來源不在、目的地已經在，就當作已經做完。
+
 ### 10.9 瀏覽與規模
 
 專案可能成千上萬，所以沒有任何畫面或 API 一次交出整棵樹。一般使用者的入口是側邊欄的「存放區」，像檔案總管一樣一次看一層。
@@ -1739,11 +1772,11 @@ GET    /sync/v1/quotas                           # 機器拿應有的狀態：[{
 POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind, id, used, quota}], changed, problem}
 ```
 
-**專案群組自己的上限（v0.19）**：專案的上限依序取：這個掛載點上為它個別設定的 → 專案群組自己的 `quota`（§2.9，預設 1 TiB）→ 掛載點給所有專案的預設。
+**專案群組自己的上限（v0.19）**：專案的上限依序取：這個掛載點上為它個別設定的 → 專案群組自己的 `quota`（§2.9，預設 100 GiB）→ 掛載點給所有專案的預設。
 
 - 專案群組的 `quota` 是 0（不限）時才會用到掛載點的專案預設。
-- ZFS 的 group quota 是每個 dataset 各算各的，所以「1 TiB」是指每個掛載點上各 1 TiB。
-- 升級時既有的專案群組都設成 1 TiB；掛載點在 `observe` 時只是顯示，切到 `enforce` 之前先在 Quota 頁看有沒有已經超過的。
+- ZFS 的 group quota 是每個 dataset 各算各的，所以「100 GiB」是指每個掛載點上各 100 GiB。
+- 升級時既有的專案群組都設成 100 GiB；掛載點在 `observe` 時只是顯示，切到 `enforce` 之前先在 Quota 頁看有沒有已經超過的。
 
 ---
 

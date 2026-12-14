@@ -128,7 +128,7 @@ pub fn volume(v: &Volume) -> Value {
         "group_mode": v.group_mode.as_str(), "other_mode": v.other_mode.as_str(),
         "child_policy": v.child_policy.as_str(), "child_owner": v.child_owner.as_str(),
         "child_template": v.child_template,
-        "archived_at": v.archived_at, "created_by": v.created_by.map(|u| u.0),
+        "archived_at": v.archived_at, "created_by": v.created_by.map(|u| u.0), "trash_bytes": v.trash_bytes,
     })
 }
 
@@ -139,6 +139,7 @@ pub fn job(j: &Job) -> Value {
         "cancel_requested": j.cancel_requested, "scanned": j.scanned, "changed": j.changed,
         "problems": j.problems, "message": j.message, "created_at": j.created_at,
         "started_at": j.started_at, "heartbeat_at": j.heartbeat_at, "finished_at": j.finished_at,
+        "target": j.target,
     })
 }
 
