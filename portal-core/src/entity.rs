@@ -24,7 +24,8 @@ id!(
     TokenId,
     RegistrationId,
     JobId,
-    MountId
+    MountId,
+    DraftId
 );
 
 #[derive(Debug, Clone)]
@@ -54,6 +55,8 @@ pub struct Team {
     pub home_skel: String,
     /// Octal, e.g. `0750`.
     pub home_mode: String,
+    /// What the team tells its people about projects, Markdown per language (`zh`, `en`).
+    pub project_notes: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +129,67 @@ pub struct Group {
     /// Bytes the project may use on a dataset unless a mount point says otherwise
     /// (DESIGN §10.11); `None`: no limit.
     pub quota: Option<u64>,
+}
+
+/// A project as it is being drafted (DESIGN §2.9): what the project group is to be and the
+/// volumes it is to get. It holds nothing on the machines or the NAS, not even its name or a
+/// gid, until it is created or approved; everything is checked again then.
+#[derive(Debug, Clone)]
+pub struct Draft {
+    pub id: DraftId,
+    pub team_id: TeamId,
+    /// Whose project it becomes: the owner and first member.
+    pub owner: UserId,
+    /// Who drafted it: where its volumes may go is decided with their permissions.
+    pub account: Option<AccountId>,
+    /// The group name it is to get. Not reserved: another may take it first.
+    pub name: String,
+    pub display_name: String,
+    pub visibility: portal_types::storage::Visibility,
+    pub description: String,
+    /// `None`: no limit.
+    pub quota: Option<u64>,
+    /// Besides the owner.
+    pub members: Vec<UserId>,
+    pub status: DraftStatus,
+    /// Why it was sent back.
+    pub reason: String,
+    pub created_at: i64,
+    pub submitted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftStatus {
+    /// Its owner is still writing it.
+    Draft,
+    /// Waits for somebody who approves project groups.
+    Submitted,
+    /// Sent back with a reason; its owner may change it and submit it again.
+    Rejected,
+}
+
+impl DraftStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DraftStatus::Draft => "draft",
+            DraftStatus::Submitted => "submitted",
+            DraftStatus::Rejected => "rejected",
+        }
+    }
+}
+
+/// A volume a draft is to get. The place is kept by id; one that is gone by the time the
+/// draft is applied is reported.
+#[derive(Debug, Clone)]
+pub struct DraftVolume {
+    pub id: i64,
+    pub draft: DraftId,
+    pub storage: ResourceId,
+    /// `None`: the storage's top level.
+    pub parent: Option<VolumeId>,
+    pub name: String,
+    /// `None`: the place's default template; `Some("")`: none.
+    pub template: Option<String>,
 }
 
 /// Only an active group exists on the machines and can be given volumes. A pending one

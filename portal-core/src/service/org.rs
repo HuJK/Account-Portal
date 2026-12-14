@@ -169,6 +169,42 @@ impl TeamService {
 
     /// Ranges are a resource the org hands to the team, so every part of this belongs to
     /// the org admin (DESIGN §3).
+    /// What the team tells its people about projects (DESIGN §2.9): Markdown per language,
+    /// shown beside "Create project". Team admins write it; an empty text takes it away.
+    pub fn set_notes(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        id: TeamId,
+        notes: std::collections::BTreeMap<String, String>,
+    ) -> Result<Team> {
+        let mut team = cx.store.team_get(id)?;
+        let scope = cx.scope(id)?;
+        authorize(actor, Action::ManageGroups(scope))?;
+        let mut kept = std::collections::BTreeMap::new();
+        for (lang, text) in notes {
+            if !["zh", "en"].contains(&lang.as_str()) {
+                return invalid(format!("notes are in zh or en, not {lang}"));
+            }
+            let text = text.trim().replace("\r\n", "\n");
+            if text.chars().count() > 20_000 {
+                return invalid("notes are at most 20000 characters per language");
+            }
+            if !text.is_empty() {
+                kept.insert(lang, text);
+            }
+        }
+        team.project_notes = kept;
+        cx.store.team_update(&team)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "team.notes",
+            format!("team:{}", team.name),
+            json!({ "languages": team.project_notes.keys().collect::<Vec<_>>() }),
+        )?;
+        cx.store.team_get(id)
+    }
+
     pub fn update(cx: &mut Cx<'_>, actor: &Actor, id: TeamId, patch: TeamPatch) -> Result<Team> {
         let mut team = cx.store.team_get(id)?;
         let scope = TeamScope {

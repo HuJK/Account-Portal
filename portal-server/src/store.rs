@@ -76,7 +76,8 @@ fn placeholders(n: usize) -> String {
 // ---- row mappers ------------------------------------------------------------------------
 
 const TEAM: &str = "id, org_id, name, serial, home_pattern, default_shell, registration_mode, registration_code, \
-                    max_owned_groups, max_groups_per_user, group_approval, home_nfs, home_skel, home_mode";
+                    max_owned_groups, max_groups_per_user, group_approval, home_nfs, home_skel, home_mode, \
+                    project_notes";
 
 fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
     let mode: String = r.get(6)?;
@@ -99,6 +100,7 @@ fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
         group_approval: r.get(10)?,
         home_nfs: r.get(11)?,
         home_skel: r.get(12)?,
+        project_notes: serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or_default(),
         home_mode: r.get(13)?,
     })
 }
@@ -314,6 +316,45 @@ fn mount_point(r: &Row<'_>) -> rusqlite::Result<MountPoint> {
     })
 }
 
+const DRAFT: &str = "id, team_id, owner_user_id, account_id, name, display_name, visibility, description, \
+                     quota_bytes, members, status, reason, created_at, submitted_at";
+
+fn draft(r: &Row<'_>) -> rusqlite::Result<Draft> {
+    let members: Vec<i64> = serde_json::from_str(&r.get::<_, String>(9)?).map_err(|_| corrupt("draft members"))?;
+    Ok(Draft {
+        id: DraftId(r.get(0)?),
+        team_id: TeamId(r.get(1)?),
+        owner: UserId(r.get(2)?),
+        account: r.get::<_, Option<i64>>(3)?.map(AccountId),
+        name: r.get(4)?,
+        display_name: r.get(5)?,
+        visibility: Visibility::parse(&r.get::<_, String>(6)?).ok_or_else(|| corrupt("draft visibility"))?,
+        description: r.get(7)?,
+        quota: r.get::<_, Option<i64>>(8)?.map(|b| b.max(0) as u64),
+        members: members.into_iter().map(UserId).collect(),
+        status: match r.get::<_, String>(10)?.as_str() {
+            "draft" => DraftStatus::Draft,
+            "submitted" => DraftStatus::Submitted,
+            "rejected" => DraftStatus::Rejected,
+            _ => return Err(corrupt("draft status")),
+        },
+        reason: r.get(11)?,
+        created_at: r.get(12)?,
+        submitted_at: r.get(13)?,
+    })
+}
+
+fn draft_volume(r: &Row<'_>) -> rusqlite::Result<DraftVolume> {
+    Ok(DraftVolume {
+        id: r.get(0)?,
+        draft: DraftId(r.get(1)?),
+        storage: ResourceId(r.get(2)?),
+        parent: r.get::<_, Option<i64>>(3)?.map(VolumeId),
+        name: r.get(4)?,
+        template: r.get(5)?,
+    })
+}
+
 fn quota_kind(s: &str) -> rusqlite::Result<portal_types::quota::QuotaKind> {
     match s {
         "user" => Ok(portal_types::quota::QuotaKind::User),
@@ -525,7 +566,7 @@ impl Store for SqliteStore<'_> {
         self.exec_one(
             "UPDATE teams SET name = ?2, home_pattern = ?3, default_shell = ?4, registration_mode = ?5, \
              registration_code = ?6, max_owned_groups = ?7, max_groups_per_user = ?8, group_approval = ?9, \
-             home_nfs = ?10, home_skel = ?11, home_mode = ?12 WHERE id = ?1",
+             home_nfs = ?10, home_skel = ?11, home_mode = ?12, project_notes = ?13 WHERE id = ?1",
             params![
                 t.id.0,
                 t.name,
@@ -538,7 +579,8 @@ impl Store for SqliteStore<'_> {
                 t.group_approval,
                 t.home_nfs,
                 t.home_skel,
-                t.home_mode
+                t.home_mode,
+                serde_json::to_string(&t.project_notes).unwrap_or_else(|_| "{}".into())
             ],
             "team",
             t.id.0,
@@ -1284,6 +1326,110 @@ impl Store for SqliteStore<'_> {
                     read_at: r.get(6)?,
                 })
             },
+        )
+    }
+    fn draft_insert(&mut self, d: &Draft) -> Result<DraftId> {
+        let members = serde_json::to_string(&d.members.iter().map(|u| u.0).collect::<Vec<_>>())
+            .map_err(|e| DomainError::Internal(e.to_string()))?;
+        self.insert(
+            "INSERT INTO project_drafts (team_id, owner_user_id, account_id, name, display_name, visibility, \
+             description, quota_bytes, members, status, reason, created_at, submitted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                d.team_id.0,
+                d.owner.0,
+                d.account.map(|a| a.0),
+                d.name,
+                d.display_name,
+                d.visibility.as_str(),
+                d.description,
+                d.quota.map(|b| b as i64),
+                members,
+                d.status.as_str(),
+                d.reason,
+                d.created_at,
+                d.submitted_at
+            ],
+        )
+        .map(DraftId)
+    }
+    fn draft_get(&self, id: DraftId) -> Result<Draft> {
+        self.one(
+            &format!("SELECT {DRAFT} FROM project_drafts WHERE id = ?1"),
+            [id.0],
+            draft,
+        )
+        .map_err(missing("draft", id.0))
+    }
+    fn draft_update(&mut self, d: &Draft) -> Result<()> {
+        let members = serde_json::to_string(&d.members.iter().map(|u| u.0).collect::<Vec<_>>())
+            .map_err(|e| DomainError::Internal(e.to_string()))?;
+        self.exec_one(
+            "UPDATE project_drafts SET owner_user_id = ?2, account_id = ?3, name = ?4, display_name = ?5, \
+             visibility = ?6, description = ?7, quota_bytes = ?8, members = ?9, status = ?10, reason = ?11, \
+             submitted_at = ?12 WHERE id = ?1",
+            params![
+                d.id.0,
+                d.owner.0,
+                d.account.map(|a| a.0),
+                d.name,
+                d.display_name,
+                d.visibility.as_str(),
+                d.description,
+                d.quota.map(|b| b as i64),
+                members,
+                d.status.as_str(),
+                d.reason,
+                d.submitted_at
+            ],
+            "draft",
+            d.id.0,
+        )
+    }
+    fn draft_delete(&mut self, id: DraftId) -> Result<()> {
+        self.exec_one("DELETE FROM project_drafts WHERE id = ?1", [id.0], "draft", id.0)
+    }
+    fn drafts_of_team(&self, team: TeamId) -> Result<Vec<Draft>> {
+        self.rows(
+            &format!("SELECT {DRAFT} FROM project_drafts WHERE team_id = ?1 ORDER BY id"),
+            [team.0],
+            draft,
+        )
+    }
+    fn drafts_of_owner(&self, owner: UserId) -> Result<Vec<Draft>> {
+        self.rows(
+            &format!("SELECT {DRAFT} FROM project_drafts WHERE owner_user_id = ?1 ORDER BY id"),
+            [owner.0],
+            draft,
+        )
+    }
+    fn draft_volumes(&self, d: DraftId) -> Result<Vec<DraftVolume>> {
+        self.rows(
+            "SELECT id, draft_id, storage_id, parent_id, name, template FROM draft_volumes WHERE draft_id = ?1 ORDER BY id",
+            [d.0],
+            draft_volume,
+        )
+    }
+    fn draft_volume_insert(&mut self, v: &DraftVolume) -> Result<i64> {
+        self.insert(
+            "INSERT INTO draft_volumes (draft_id, storage_id, parent_id, name, template) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![v.draft.0, v.storage.0, v.parent.map(|p| p.0), v.name, v.template],
+        )
+    }
+    fn draft_volume_rename(&mut self, d: DraftId, id: i64, name: &str) -> Result<()> {
+        self.exec_one(
+            "UPDATE draft_volumes SET name = ?3 WHERE id = ?2 AND draft_id = ?1",
+            params![d.0, id, name],
+            "draft volume",
+            id,
+        )
+    }
+    fn draft_volume_delete(&mut self, d: DraftId, id: i64) -> Result<()> {
+        self.exec_one(
+            "DELETE FROM draft_volumes WHERE id = ?2 AND draft_id = ?1",
+            params![d.0, id],
+            "draft volume",
+            id,
         )
     }
     fn homes_pending(&self, team: TeamId) -> Result<Vec<PendingHome>> {

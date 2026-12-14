@@ -262,25 +262,39 @@ function checkGroupId(id) {
     'The id may only use lower-case letters, digits, - and _, must start with a letter or _, at most 32 characters; fill in the id yourself if the name has no Latin letters'));
 }
 
-// What a project is for and how much it may use (DESIGN §2.9). In the forms the quota is in
-// GB and 0 means no limit; a new project gets 1 TB, a person's own group 100 GB.
+// What a project is for and how much it may use (DESIGN §2.9). Sizes are typed as "500GB",
+// "1TB", "10 TB" or a plain number of GB, a TB being 1024 GB; 0 means no limit. A new project
+// gets 1 TB, a person's own group 100 GB.
+const GIB = 1024 ** 3;
 const DEFAULT_QUOTA_GB = 1024;
+const SIZE_UNIT = { '': GIB, b: 1, k: 1024, m: 1024 ** 2, g: GIB, t: 1024 ** 4, p: 1024 ** 5 };
+/** "1TB", "500 GB", "1.5t", "2048" (GB) → bytes; "" → null. */
+function parseSize(text) {
+  const s = String(text ?? '').trim().toLowerCase().replace(/[,\s]/g, '');
+  if (s === '') return null;
+  const m = /^(\d+(?:\.\d+)?)(b|[kmgtp](?:i?b)?)?$/.exec(s);
+  if (!m) throw new Error(tr(`看不懂「${text}」：請填像 500GB、1TB、10TB 這樣的大小`, `Cannot read "${text}": give a size like 500GB, 1TB or 10TB`));
+  return Math.round(Number(m[1]) * SIZE_UNIT[(m[2] || '')[0] || '']);
+}
+/** How a size goes back into a form: in GB, the way the default reads. */
+const sizeInput = (bytes) => `${Math.round((bytes / GIB) * 100) / 100} GB`;
+const NO_LIMIT = /^(0|不限|無上限|unlimited|none|no ?limit)$/i;
 const quotaText = (bytes) => (bytes ? sizeText(bytes) : tr('不限', 'no limit'));
+/** A quota field's text → bytes, 0 for no limit; empty is the default. */
 const quotaBytes = (v) => {
-  const n = v == null || v === '' ? DEFAULT_QUOTA_GB : Number(v);
-  if (!Number.isFinite(n) || n < 0) throw new Error(tr('容量上限請填 GB 數，0 表示不限', 'Give the quota in GB; 0 means no limit'));
-  return Math.round(n * 1024 ** 3);
+  const text = String(v ?? '').trim();
+  if (text === '') return DEFAULT_QUOTA_GB * GIB;
+  if (NO_LIMIT.test(text.replace(/\s+/g, ' '))) return 0;
+  return parseSize(text);
 };
 const descriptionField = (value = '') => ({ name: 'description', label: tr('用途說明', 'What it is for'), type: 'textarea', rows: 3, value, wide: true,
-  hint: tr('這個專案做什麼、要放哪些資料；審核的人會看到', 'What the project does and what data it will hold; whoever approves it reads this') });
-const quotaField = (bytes, hint) => ({ name: 'quota', label: tr('容量上限（GB）', 'Quota (GB)'), type: 'number',
-  value: bytes == null ? DEFAULT_QUOTA_GB : Math.round((bytes / 1024 ** 3) * 100) / 100,
-  hint: hint ?? tr('預設 1024（1 TB）；0 = 不限', 'Default 1024 (1 TB); 0 = no limit') });
+  placeholder: tr('例：Taiwanese ASR 的訓練資料與模型', 'e.g. training data and models for Taiwanese ASR') });
+const quotaField = (bytes, hint) => ({ name: 'quota', label: tr('容量上限（0 = 不限）', 'Quota (0 = no limit)'),
+  value: bytes == null ? `${DEFAULT_QUOTA_GB} GB` : bytes === 0 ? '0' : sizeInput(bytes), placeholder: '1024 GB', hint });
 const GROUP_NAME_FIELDS = [
-  { name: 'display_name', label: tr('名稱', 'Name'), required: true, wide: true, hint: tr('可以有大寫、空白、. 與中文', 'May contain capitals, spaces, . and non-Latin text') },
-  { name: 'name', label: 'id', required: true, wide: true, hint: tr('節點上的群組名稱，建立後只有 team admin 能改。打名稱時自動產生，也可以自己改',
-    'The group name on the nodes; after creation only a team admin can change it. Filled in from the name as you type; you can edit it') },
-  { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: 'public_read', options: VIS_OPTIONS, wide: true, hint: VIS_HINT },
+  { name: 'display_name', label: tr('名稱', 'Name'), required: true, wide: true },
+  { name: 'name', label: 'id', required: true, wide: true },
+  { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: 'public_read', options: VIS_OPTIONS, wide: true },
 ];
 
 function readForm(form, fields) {
@@ -477,6 +491,7 @@ const routes = [
   [/^\/teams\/(\d+)\/users\/(\d+)$/, pageUser],
   [/^\/teams\/(\d+)(?:\/(users|groups|usage|storages|tokens|import|registrations|settings|audit))?$/, pageTeam],
   [/^\/groups\/(\d+)$/, pageGroup],
+  [/^\/drafts\/(\d+)$/, pageDraft],
   [/^\/quotas\/(\d+)$/, pageQuotas],
   [/^\/files$/, pageFilesHome],
   [/^\/files\/(\d+)(?:\/(.*))?$/, pageFiles],
@@ -663,7 +678,7 @@ async function pageNotifications() {
     refreshBadges();
   }, tr('全部標為已讀', 'All marked read')) }, tr('全部標為已讀', 'Mark all read'));
   return h('div', { class: 'page' },
-    pageHead(tr('通知', 'Notifications'), { sub: tr('你申請的事情的結果、和你有關的變動、你要求的 NAS 工作；保留最近 200 則', 'Results of what you asked for, changes that concern you, NAS work you asked for; the last 200 are kept'), actions: [readAll] }),
+    pageHead(tr('通知', 'Notifications'), { actions: [readAll] }),
     box);
 }
 
@@ -672,25 +687,23 @@ async function pageTodo() {
   refreshBadges();
   const regs = items.filter((x) => x.kind === 'registration');
   const groups = items.filter((x) => x.kind === 'group');
-  const asGroup = (x) => ({ id: x.id, name: x.name, display_name: x.name, description: x.detail.description, quota: x.detail.quota });
+  const asDraft = (x) => ({ id: x.id, name: x.detail.name, display_name: x.name, description: x.detail.description, quota: x.detail.quota });
   return h('div', { class: 'page' },
-    pageHead(tr('待辦', 'To do'), { sub: tr('等你決定的事；任何一位審核的人處理之後就會從這裡消失', 'What waits for your decision; it goes from here once any reviewer has decided') }),
+    pageHead(tr('待辦', 'To do')),
     items.length ? null : h('p', { class: 'muted' }, tr('沒有等你決定的事。', 'Nothing waits for you.')),
     groups.length ? panel(tr('等待審核的專案群組', 'Project groups waiting for approval'), { flush: true },
       table(['Team', tr('專案群組', 'Project group'), tr('申請人', 'Asked by'), tr('用途說明', 'What it is for'), { label: tr('容量上限', 'Quota'), class: 'num' }, ''],
         groups.map((x) => h('tr', null,
           h('td', null, x.team),
-          h('td', null, link(`/groups/${x.id}`, x.name), h('div', { class: 'muted small' }, `gid ${x.detail.gid}`)),
+          h('td', null, link(`/drafts/${x.id}`, x.name), h('div', { class: 'muted small' }, mono(x.detail.name),
+            x.detail.volumes ? tr(` · ${x.detail.volumes} 個存放區`, ` · ${x.detail.volumes} volumes`) : null)),
           h('td', null, x.by || '—'),
           h('td', { class: 'pre-wrap' }, x.detail.description || h('span', { class: 'faint' }, tr('（沒有填）', '(none given)'))),
           h('td', { class: 'num' }, quotaText(x.detail.quota)),
           h('td', { class: 'actions' },
-            h('button', { class: 'small primary', type: 'button', onclick: () => approveDialog(asGroup(x)) }, tr('同意', 'Approve')),
-            h('button', { class: 'small danger', type: 'button', onclick: () => formDialog({
-              title: tr(`退回 ${x.name}？`, `Reject ${x.name}?`), columns: 1, submitText: tr('退回', 'Reject'), danger: true,
-              fields: [{ name: 'reason', label: tr('原因（申請人看得到）', 'Reason (shown to whoever asked)'), wide: true }],
-              onSubmit: async (f) => { await api('POST', `/groups/${x.id}/reject`, { reason: f.reason }); toast(tr('已退回', 'Rejected')); await refresh(); },
-            }) }, tr('退回', 'Reject'))))))) : null,
+            link(`/drafts/${x.id}`, tr('查看', 'Open')),
+            h('button', { class: 'small primary', type: 'button', onclick: () => approveDialog(asDraft(x)) }, tr('同意', 'Approve')),
+            h('button', { class: 'small danger', type: 'button', onclick: () => rejectDialog(asDraft(x)) }, tr('退回', 'Send back'))))))) : null,
     regs.length ? panel(tr('註冊申請', 'Registrations'), { flush: true, sub: tr('在 team 的「註冊審核」分頁決定：那裡可以改帳號名稱與 uid', 'Decide on the team\'s Registrations tab, where the username and uid can be changed') },
       table(['Team', 'Username', tr('姓名', 'Name'), tr('送出時間', 'Submitted'), ''],
         regs.map((x) => rowLink(x.link,
@@ -801,6 +814,8 @@ async function pageHome() {
     api('GET', '/me/quotas').catch(() => []),
     Promise.all(me.users.map((u) => api('GET', `/teams/${u.team_id}/groups?mine=1`).then((gs) => [u.team_id, gs]).catch(() => [u.team_id, []]))),
   ]);
+  const drafts = (await Promise.all(me.users.map((u) => api('GET', `/teams/${u.team_id}/drafts`)
+    .then((ds) => ds.filter((d) => d.owner_user_id === u.id)).catch(() => [])))).flat();
   const teams = new Map(await Promise.all(me.users.map(async (u) => [u.team_id, await team(u.team_id).catch(() => null)])));
 
   const users = me.users.length
@@ -826,12 +841,19 @@ async function pageHome() {
         h('td', null, link(`/groups/${g.id}`, groupLabel(g)), g.display_name ? h('div', { class: 'muted small' }, mono(g.name)) : null),
         h('td', { class: 'num' }, g.gid),
         h('td', null, teams.get(teamId)?.name ?? ''),
-        h('td', null, role(g), ' ', statusBadge(g),
-          g.status === 'rejected' && g.status_reason ? h('div', { class: 'muted small' }, tr(`原因：${g.status_reason}`, `Reason: ${g.status_reason}`)) : null)));
+        h('td', null, role(g))));
     }
   }
 
-  const newProject = me.users.length ? h('button', { class: 'primary', type: 'button', onclick: () => createProject() }, tr('建立專案', 'Create project')) : null;
+  for (const d of drafts) {
+    groupRows.unshift(rowLink(`/drafts/${d.id}`,
+      h('td', null, link(`/drafts/${d.id}`, groupLabel(d)), h('div', { class: 'muted small' }, mono(d.name))),
+      h('td', { class: 'num faint' }, '—'),
+      h('td', null, teams.get(d.team_id)?.name ?? ''),
+      h('td', null, draftBadge(d), d.status === 'rejected' && d.reason ? h('div', { class: 'muted small' }, tr(`原因：${d.reason}`, `Reason: ${d.reason}`)) : null)));
+  }
+  const newProject = me.users.length ? [notesButton([...teams.values()]),
+    h('button', { class: 'primary', type: 'button', onclick: () => createProject() }, tr('建立專案', 'Create project'))] : null;
 
   // What a template made below a project is reached through the project: one row each.
   const listedIds = new Set(volumes.map((v) => v.id));
@@ -853,10 +875,10 @@ async function pageHome() {
       h('td', null, r.status === 'rejected' ? h('span', null, badge(REG_STATUS.rejected, 'danger'), r.reason ? ` ${r.reason}` : '') : badge(REG_STATUS[r.status], 'warn')))))) : null;
   return h('div', { class: 'page' },
     pageHead(tr(`你好，${me.account.display_name || me.account.login}`, `Hello, ${me.account.display_name || me.account.login}`),
-      { sub: me.users.length ? tr('你的節點帳號、專案群組與存放區。', 'Your node accounts, project groups and volumes.') : null }),
+      {}),
     regPanel,
     managedPanel,
-    me.users.length || (!managed.length && !regs.length) ? panel(tr('節點上的 user', 'Users on the nodes'), { flush: true, sub: tr('同步到運算節點的 /etc/passwd', 'Synced to /etc/passwd on the compute nodes') }, users) : null,
+    me.users.length || (!managed.length && !regs.length) ? panel(tr('節點上的 user', 'Users on the nodes'), { flush: true }, users) : null,
     me.users.length ? panel(tr('我的專案群組', 'My project groups'), { flush: true, actions: newProject },
       table([tr('專案群組', 'Project group'), 'gid', 'Team', tr('身分', 'Role')], groupRows, tr('還沒有加入任何專案群組。', 'You are not in any project group yet.'))) : null,
     ...quotas.filter((q) => q.rows.length).map((q) => panel(tr('我的用量', 'My usage'), { flush: true,
@@ -865,51 +887,33 @@ async function pageHome() {
         h('td', null, r.kind === 'user' ? tr(`我（${r.name}）`, `me (${r.name})`) : r.personal ? tr(`我的 user group（${r.name}）`, `my user group (${r.name})`) : tr(`專案 ${r.label}`, `project ${r.label}`)),
         h('td', null, usageBar(r.used, r.limit)),
         h('td', null, limitText(r.limit))))))),
-    me.users.length ? panel(tr('我的存放區', 'My volumes'), { flush: true, sub: tr('我的專案群組的存放區，加上我釘選的', 'The volumes of my project groups, and the ones I pinned'),
+    me.users.length ? panel(tr('我的存放區', 'My volumes'), { flush: true,
       actions: h('a', { class: 'button', href: '#/browse' }, tr('瀏覽全部存放區', 'Browse all volumes')) },
       table([tr('路徑', 'Path'), tr('專案群組', 'Project group'), tr('我的權限', 'My access'), tr('NAS 位置', 'NAS location')], volRows,
         tr('還沒有。到「存放區」找一個開放的分類建立，或把常用的釘選到這裡。', 'None yet. Find an open category under Volumes and create one, or pin the ones you use here.'))) : null);
 }
 
+/**
+ * Starting a project (DESIGN §2.9): a draft of the project group, where its volumes are
+ * planned next; then it is created, or submitted where the team reviews new projects.
+ */
 async function createProject(teamId) {
-  // Where new projects are reviewed, the button says that it only asks (DESIGN §2.9).
-  const teams = new Map((await Promise.all(me.users.map((u) => team(u.team_id).catch(() => null)))).filter(Boolean).map((x) => [x.id, x]));
-  const reviewed = (id) => { const x = teams.get(Number(id)); return !!x && x.group_approval && !can(x, 'groups.manage'); };
-  const fields = [...GROUP_NAME_FIELDS, descriptionField(),
-    quotaField(null, tr('預設 1024（1 TB）；0 = 不限。超過 1 TB 或不限要有人同意：開啟審核的 team 由審核的人決定，其他 team 請先用 1 TB 建立，再請 team admin 調高',
-      'Default 1024 (1 TB); 0 = no limit. More than 1 TB, or no limit, takes somebody\'s yes: where projects are reviewed, whoever approves decides; elsewhere create it with 1 TB and ask a team admin to raise it'))];
+  const fields = [...GROUP_NAME_FIELDS, quotaField(null), descriptionField()];
   if (!teamId && me.users.length > 1) {
     fields.unshift({ name: 'team', label: 'Team', type: 'select', wide: true,
       options: me.users.map((u) => [u.team_id, teamCache.get(u.team_id)?.name ?? `#${u.team_id}`]) });
   }
-  const first = teamId || me.users[0]?.team_id;
-  const intro = (id) => (reviewed(id)
-    ? tr('送出後要等審核的人同意，才會同步到節點、才能建立存放區。你會成為這個專案的 owner 與第一個成員。',
-      'Once sent, it waits for a reviewer\'s yes before it is synced to the nodes and can get volumes. You become the owner and first member of the project.')
-    : tr('你會成為這個專案的 owner 與第一個成員，之後可以加入其他成員、建立存放區。',
-      'You become the owner and first member of the project; afterwards you can add members and create volumes.'));
-  const submitText = (id) => (reviewed(id) ? tr('提交審核', 'Submit for review') : tr('建立', 'Create'));
   const dlg = formDialog({
-    title: tr('建立專案', 'Create project'), intro: intro(first),
-    fields, submitText: submitText(first), columns: 1,
+    title: tr('建立專案', 'Create project'), fields, submitText: tr('下一步：規劃存放區', 'Next: plan its volumes'), columns: 1,
     onSubmit: async (v) => {
       checkGroupId(v.name);
       const t = Number(v.team || teamId || me.users[0].team_id);
-      const g = await api('POST', `/teams/${t}/groups`, { name: v.name, display_name: v.display_name, visibility: v.visibility,
+      const d = await api('POST', `/teams/${t}/drafts`, { name: v.name, display_name: v.display_name, visibility: v.visibility,
         description: v.description || '', quota: quotaBytes(v.quota) });
-      await loadMe();
-      toast(g.status === 'pending' ? tr(`已送出 ${groupLabel(g)}，等待審核`, `${groupLabel(g)} was sent for approval`) : tr(`已建立專案 ${groupLabel(g)}`, `Created project ${groupLabel(g)}`));
-      go(`/groups/${g.id}`);
+      go(`/drafts/${d.id}`);
     },
   });
-  const form = dlg.querySelector('form');
-  autoId(form);
-  // A different team may review differently.
-  form.elements.team?.addEventListener('change', (e) => {
-    form.querySelector('button[type=submit]').textContent = submitText(e.target.value);
-    const p = dlg.querySelector('.dlg-body > p');
-    if (p) p.textContent = intro(e.target.value);
-  });
+  autoId(dlg.querySelector('form'));
 }
 
 // ---- 個人設定 ----------------------------------------------------------------------------
@@ -1090,6 +1094,131 @@ function loginChips(logins, editable, save) {
   return wrap;
 }
 
+// ---- Markdown (team notes) ---------------------------------------------------------------
+// A small, safe subset: headings, paragraphs, lists (nested by indenting), numbered lists,
+// quotes, code blocks and rules; inline code, bold, italics and links. Text only ever becomes
+// text nodes, and links lead to http(s), mailto or a page of the portal.
+
+function mdInline(text) {
+  const out = [];
+  const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*\s][^*]*\*)|(\[[^\]]+\]\([^)\s]+\))/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    const t = m[0];
+    if (m[1]) out.push(h('code', null, t.slice(1, -1)));
+    else if (m[2]) out.push(h('strong', null, mdInline(t.slice(2, -2))));
+    else if (m[3]) out.push(h('em', null, mdInline(t.slice(1, -1))));
+    else {
+      const [, label, href] = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(t);
+      const inside = href.startsWith('#/');
+      out.push(/^(https?:\/\/|mailto:|#\/)/i.test(href)
+        ? h('a', { href, target: inside ? null : '_blank', rel: inside ? null : 'noopener' }, mdInline(label)) : label);
+    }
+    last = m.index + t.length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+const MD_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+const mdIndent = (line) => line.match(/^\s*/)[0].replace(/\t/g, '    ').length;
+
+/** A list starting at `lines[start]`, with the lists indented below its items; [node, next line]. */
+function mdList(lines, start) {
+  const base = mdIndent(lines[start]);
+  const list = h(/^\s*\d/.test(lines[start]) ? 'ol' : 'ul');
+  let item = null;
+  let i = start;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      let j = i + 1;
+      while (j < lines.length && !lines[j].trim()) j += 1;
+      if (j < lines.length && MD_ITEM.test(lines[j]) && mdIndent(lines[j]) >= base) { i = j; continue; }
+      break;
+    }
+    const m = MD_ITEM.exec(line);
+    const at = mdIndent(line);
+    if (m && at === base) {
+      item = h('li', null, mdInline(m[3]));
+      list.append(item);
+      i += 1;
+    } else if (m && at > base && item) {
+      const [sub, next] = mdList(lines, i);
+      item.append(sub);
+      i = next;
+    } else if (!m && at > base && item) {
+      item.append(h('br'), ...mdInline(line.trim()));
+      i += 1;
+    } else break;
+  }
+  return [list, i];
+}
+
+function renderMarkdown(src) {
+  const lines = String(src || '').replace(/\r\n?/g, '\n').split('\n');
+  const root = h('div', { class: 'md' });
+  const opens = (l) => /^```|^#{1,6}\s|^>|^\s*(---|\*\*\*|___)\s*$/.test(l) || MD_ITEM.test(l);
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    let m;
+    if (!line.trim()) {
+      i += 1;
+    } else if (/^```/.test(line)) {
+      const code = [];
+      i += 1;
+      while (i < lines.length && !/^```/.test(lines[i])) { code.push(lines[i]); i += 1; }
+      i += 1;
+      root.append(h('pre', null, h('code', null, code.join('\n'))));
+    } else if ((m = /^(#{1,6})\s+(.*)$/.exec(line))) {
+      root.append(h(`h${Math.min(6, m[1].length + 2)}`, null, mdInline(m[2])));
+      i += 1;
+    } else if (/^\s*(---|\*\*\*|___)\s*$/.test(line)) {
+      root.append(h('hr'));
+      i += 1;
+    } else if (/^>/.test(line)) {
+      const quoted = [];
+      while (i < lines.length && /^>/.test(lines[i])) { quoted.push(lines[i].replace(/^>\s?/, '')); i += 1; }
+      root.append(h('blockquote', null, ...renderMarkdown(quoted.join('\n')).childNodes));
+    } else if (MD_ITEM.test(line)) {
+      const [list, next] = mdList(lines, i);
+      root.append(list);
+      i = next;
+    } else {
+      const para = [];
+      while (i < lines.length && lines[i].trim() && (!para.length || !opens(lines[i]))) { para.push(lines[i].trim()); i += 1; }
+      root.append(h('p', null, para.flatMap((l, k) => (k ? [h('br'), ...mdInline(l)] : mdInline(l)))));
+    }
+  }
+  return root;
+}
+
+// What a team tells its people about projects (DESIGN §2.9), in the reader's language when
+// it is written in it, otherwise in the other one.
+const notesOf = (t) => {
+  const n = (t && t.project_notes) || {};
+  return n[LANG] || n[LANG === 'en' ? 'zh' : 'en'] || '';
+};
+function notesDialog(teams) {
+  const parts = teams.map((t) => h('div', { class: 'stack' },
+    teams.length > 1 ? h('h3', null, t.name) : null,
+    notesOf(t) ? renderMarkdown(notesOf(t)) : h('p', { class: 'muted' }, tr('這個 team 還沒有寫專案須知。', 'This team has no project notes yet.')),
+    teamAdmin(t) ? h('div', null, link(`/teams/${t.id}/settings`, tr('編輯專案須知', 'Edit the project notes'))) : null));
+  const dlg = openDialog(tr('專案須知', 'Project notes'), ...parts);
+  dlg.classList.add('wide');
+  for (const a of dlg.querySelectorAll('a[href^="#/"]')) a.addEventListener('click', () => dlg.close());
+}
+/** The "?" beside "Create project": there when a team has notes, or for whoever writes them. */
+function notesButton(teams) {
+  const shown = teams.filter((t) => t && (notesOf(t) || teamAdmin(t)));
+  if (!shown.length) return null;
+  return h('button', { class: 'help', type: 'button', title: tr('專案須知', 'Project notes'), 'aria-label': tr('專案須知', 'Project notes'),
+    onclick: () => notesDialog(shown) }, '?');
+}
+
 // ---- team ------------------------------------------------------------------------------
 
 async function pageTeam(id, tab = 'users') {
@@ -1261,20 +1390,31 @@ function createUser(t) {
 }
 
 /** Approving a project: what was asked for is shown, and the quota can be another. */
-function approveDialog(g) {
+/** Approving a submitted draft: it becomes the project group with its volumes. */
+function approveDialog(d) {
   formDialog({
-    title: tr(`同意 ${groupLabel(g)}？`, `Approve ${groupLabel(g)}?`), columns: 1, submitText: tr('同意', 'Approve'),
-    intro: g.description ? tr(`用途說明：${g.description}`, `What it is for: ${g.description}`) : tr('申請人沒有填用途說明。', 'No description was given.'),
-    fields: [quotaField(g.quota, tr(`申請的是 ${quotaText(g.quota)}；可以改成別的數字，0 = 不限`, `${quotaText(g.quota)} was asked for; give another number if you like, 0 = no limit`))],
+    title: tr(`同意 ${groupLabel(d)}？`, `Approve ${groupLabel(d)}?`), columns: 1, submitText: tr('同意', 'Approve'),
+    intro: d.description ? tr(`用途說明：${d.description}`, `What it is for: ${d.description}`) : tr('申請人沒有填用途說明。', 'No description was given.'),
+    fields: [quotaField(d.quota, tr(`申請的是 ${quotaText(d.quota)}`, `${quotaText(d.quota)} was asked for`))],
     onSubmit: async (f) => {
-      await api('POST', `/groups/${g.id}/approve`, { quota: quotaBytes(f.quota) });
+      const g = await api('POST', `/drafts/${d.id}/approve`, { quota: quotaBytes(f.quota) });
       toast(tr(`已同意 ${groupLabel(g)}`, `Approved ${groupLabel(g)}`));
-      await refresh();
+      go(`/groups/${g.id}`);
     },
   });
 }
+function rejectDialog(d) {
+  formDialog({
+    title: tr(`退回 ${groupLabel(d)}？`, `Send back ${groupLabel(d)}?`), columns: 1, submitText: tr('退回', 'Send back'), danger: true,
+    fields: [{ name: 'reason', label: tr('原因（申請人看得到）', 'Reason (shown to whoever asked)'), wide: true }],
+    onSubmit: async (f) => { await api('POST', `/drafts/${d.id}/reject`, { reason: f.reason }); toast(tr('已退回', 'Sent back')); await refresh(); },
+  });
+}
+const DRAFT_STATUS = { draft: [tr('草稿', 'draft'), ''], submitted: [tr('審核中', 'waiting for review'), 'warn'], rejected: [tr('已退回', 'sent back'), 'danger'] };
+const draftBadge = (d) => badge(DRAFT_STATUS[d.status][0], DRAFT_STATUS[d.status][1]);
 async function teamGroups(t, admin) {
-  const [groups, users] = await Promise.all([api('GET', `/teams/${t.id}/groups`), api('GET', `/teams/${t.id}/users`)]);
+  const [groups, users, drafts] = await Promise.all([api('GET', `/teams/${t.id}/groups`), api('GET', `/teams/${t.id}/users`),
+    api('GET', `/teams/${t.id}/drafts`).catch(() => [])]);
   const names = new Map(users.map((u) => [u.id, u.username]));
   const showUserGroups = h('input', { type: 'checkbox' });
   const rows = groups.map((g) => {
@@ -1313,25 +1453,22 @@ async function teamGroups(t, admin) {
         go(`/groups/${g.id}`);
       },
     }).querySelector('form')) }, tr('建立專案群組', 'Create project group'));
-  } else if (myUserIn(t.id)) {
-    create = h('button', { class: 'primary', type: 'button', onclick: () => createProject(t.id) }, tr('建立專案', 'Create project'));
   }
-  // Projects that wait for somebody to decide, for whoever may (DESIGN §2.9).
-  const waiting = groups.filter((g) => g.status === 'pending');
-  const decide = can(t, 'groups.approve') && waiting.length ? panel(tr('等待審核的專案群組', 'Project groups waiting for approval'), { flush: true,
-    sub: tr('同意之後才會同步到節點，也才能建立存放區', 'Only once approved are they synced to the nodes and able to get volumes') },
-    table([tr('專案群組', 'Project group'), tr('申請人', 'Asked by'), tr('用途說明', 'What it is for'), { label: tr('容量上限', 'Quota'), class: 'num' }, ''], waiting.map((g) => h('tr', null,
-      h('td', null, link(`/groups/${g.id}`, groupLabel(g)), h('div', { class: 'muted small' }, g.display_name ? [mono(g.name), ' · '] : null, `gid ${g.gid}`)),
-      h('td', null, names.get(g.owner_user_id) ?? '—'),
-      h('td', { class: 'pre-wrap' }, g.description || h('span', { class: 'faint' }, tr('（沒有填）', '(none given)'))),
-      h('td', { class: 'num' }, quotaText(g.quota)),
-      h('td', { class: 'actions' },
-        h('button', { class: 'small primary', type: 'button', onclick: () => approveDialog(g) }, tr('同意', 'Approve')),
-        h('button', { class: 'small danger', type: 'button', onclick: () => formDialog({
-          title: tr(`退回 ${groupLabel(g)}？`, `Reject ${groupLabel(g)}?`), columns: 1, submitText: tr('退回', 'Reject'), danger: true,
-          fields: [{ name: 'reason', label: tr('原因（申請人看得到）', 'Reason (shown to whoever asked)'), wide: true }],
-          onSubmit: async (f) => { await api('POST', `/groups/${g.id}/reject`, { reason: f.reason }); toast(tr('已退回', 'Rejected')); await refresh(); },
-        }) }, tr('退回', 'Reject'))))))) : null;
+  const mine = myUserIn(t.id);
+  if (mine) {
+    create = [notesButton([t]), h('button', { class: admin ? '' : 'primary', type: 'button', onclick: () => createProject(t.id) }, tr('建立專案', 'Create project')), create];
+  }
+  // Drafts: one's own, and those waiting for whoever decides (DESIGN §2.9).
+  const draftRows = drafts.map((d) => rowLink(`/drafts/${d.id}`,
+    h('td', null, link(`/drafts/${d.id}`, groupLabel(d)), d.display_name ? h('div', { class: 'muted small' }, mono(d.name)) : null),
+    h('td', null, names.get(d.owner_user_id) ?? '—'),
+    h('td', null, draftBadge(d), d.status === 'rejected' && d.reason ? h('div', { class: 'muted small' }, d.reason) : null),
+    h('td', { class: 'num' }, quotaText(d.quota)),
+    h('td', { class: 'actions' }, d.status === 'submitted' && can(t, 'groups.approve') ? [
+      h('button', { class: 'small primary', type: 'button', onclick: () => approveDialog(d) }, tr('同意', 'Approve')),
+      h('button', { class: 'small danger', type: 'button', onclick: () => rejectDialog(d) }, tr('退回', 'Send back'))] : null)));
+  const decide = draftRows.length ? panel(tr('專案草稿與申請', 'Drafts and requests'), { flush: true },
+    table([tr('專案', 'Project'), tr('申請人', 'Asked by'), tr('狀態', 'Status'), { label: tr('容量上限', 'Quota'), class: 'num' }, ''], draftRows)) : null;
   return h('div', { class: 'stack' },
     h('datalist', { id: 'dl-users-' + t.id }, users.map((u) => h('option', { value: u.username }))),
     decide,
@@ -1366,9 +1503,10 @@ async function teamUsage(t) {
   const parts = views.map((v) => {
     const m = v.mount;
     const measured = m.dataset && m.quota_mode !== 'off';
-    const title = h('span', { class: 'mount-title' }, mono(`${m.nfs_host}:${m.nfs_path}`), measured ? whole(m) : null);
-    const sub = measured ? h('span', null, 'dataset ', mono(m.dataset), ` · ${QUOTA_MODE[m.quota_mode]}`) : null;
-    const actions = v.all || isSys() ? link(`/quotas/${m.id}`, measured ? tr('設定與調整上限', 'Settings & limits') : tr('設定…', 'Set up…')) : null;
+    const title = mono(`${m.nfs_host}:${m.nfs_path}`);
+    const sub = null;
+    const actions = [measured ? whole(m) : null,
+      v.all || isSys() ? link(`/quotas/${m.id}`, measured ? tr('設定', 'Settings') : tr('設定…', 'Set up…')) : null];
     if (!measured) {
       return panel(title, { actions }, h('p', { class: 'muted' }, m.dataset
         ? tr('這個掛載點的 quota 關閉了，不讀用量。', 'Quotas are off here, so usage is not read.')
@@ -1417,9 +1555,7 @@ async function teamUsage(t) {
   });
   showUserGroups.addEventListener('change', () => { for (const r of personalRows) r.hidden = !showUserGroups.checked; });
   return h('div', { class: 'stack' },
-    h('div', { class: 'row' },
-      h('span', { class: 'muted' }, tr('依掛載點分開。群組看得到哪些，和「專案群組」頁相同：私密的只有成員看得到。', 'By mount point. Which groups show is the same as on the Project groups tab: a private one only to its members.')),
-      personalRows.length ? h('label', { class: 'check' }, showUserGroups, h('span', null, tr(`也顯示其他人的 user group（${personalRows.length} 個）`, `Also show other people's user groups (${personalRows.length})`))) : null),
+    personalRows.length ? h('label', { class: 'check' }, showUserGroups, h('span', null, tr(`也顯示其他人的 user group（${personalRows.length} 個）`, `Also show other people's user groups (${personalRows.length})`))) : null,
     ...parts);
 }
 
@@ -1485,7 +1621,7 @@ async function teamStorages(t) {
     },
   }) }, tr('登記 storage', 'Register storage')) : null;
   return h('div', { class: 'stack' }, panel(null, { flush: true },
-    h('div', { class: 'panel-head' }, h('span', { class: 'muted' }, tr('點進 storage 看整棵存放區樹，在開放的位置建立存放區；也可以從專案群組頁建立。', 'Open a storage for its whole tree of volumes and create where that is allowed; a project group\'s page creates them too.')), register),
+    register ? h('div', { class: 'panel-head' }, h('span'), register) : null,
     table([tr('名稱', 'Name'), tr('NAS 位址', 'NAS address'), tr('路徑', 'Path')], rows, tr('這個 team 還沒有 storage。', 'This team has no storage yet.'))),
     mountsPanel(t, mounts, list));
 }
@@ -1612,7 +1748,22 @@ async function teamSettings(t) {
     : tr('把這個連結給要申請的人', 'Give this link to the people who should apply') },
     h('div', { class: 'secret' }, regUrl),
     t.registration_code ? h('p', { class: 'muted small' }, tr(`申請時要填邀請碼：${t.registration_code}`, `Applicants must enter the invitation code: ${t.registration_code}`)) : null);
-  const out = [panel(tr('Team 設定', 'Team settings'), { sub: tr(`serial ${t.serial}：每次異動加一，節點用它判斷要不要重新同步`,
+  const notesForm = makeForm({
+    columns: 1,
+    fields: [
+      { name: 'zh', label: '中文', type: 'textarea', rows: 14, value: t.project_notes?.zh || '', wide: true },
+      { name: 'en', label: 'English', type: 'textarea', rows: 14, value: t.project_notes?.en || '', wide: true },
+    ],
+    extra: h('div', null, h('button', { type: 'button', onclick: () => notesDialog([{ ...t, project_notes: { zh: notesForm.elements.zh.value, en: notesForm.elements.en.value } }]) },
+      tr('預覽', 'Preview'))),
+    onSubmit: async (v) => {
+      await api('PUT', `/teams/${t.id}/notes`, { zh: v.zh, en: v.en });
+      teamCache.delete(t.id);
+      toast(tr('已儲存', 'Saved'));
+    },
+  });
+  const notesPanel = panel(tr('專案須知', 'Project notes'), { sub: tr('Markdown，依介面語言顯示；在「建立專案」旁的 ? 打開', 'Markdown, shown in the interface\'s language; opened by the ? beside "Create project"') }, notesForm);
+  const out = [notesPanel, panel(tr('Team 設定', 'Team settings'), { sub: tr(`serial ${t.serial}：每次異動加一，節點用它判斷要不要重新同步`,
     `serial ${t.serial}: incremented on every change; the nodes use it to decide whether to sync again`) }, form), regPanel,
     panel('team admin', { sub: tr('可以管理 user、專案群組、token，並審核註冊。', 'Can manage users, project groups and tokens, and review registrations.') },
       loginChips(admins.map((a) => a.login), orgLevel, (logins) => api('PUT', `/teams/${t.id}/admins`, { accounts: logins }))),
@@ -1825,28 +1976,6 @@ async function pageGroup(id) {
       sub: g.display_name ? [mono(g.name), ` · gid ${g.gid}`] : `gid ${g.gid}`, actions: [isUserGroup ? badge('user group') : badge(tr('專案', 'project'), 'accent'),
         statusBadge(g), owner ? badge(tr('你可以管理', 'you manage it'), 'accent') : manager ? badge(tr('你是 admin', 'you are admin'), 'accent') : null] }),
   ];
-  // Not approved (yet): nothing of it is on the nodes, and it cannot get volumes (DESIGN §2.9).
-  if (g.status !== 'active') {
-    const mine = me.owner_of.includes(g.id);
-    const withdraw = mine || admin ? h('button', { class: 'danger small', type: 'button', onclick: () => confirmAction({
-      title: tr(`撤回 ${groupLabel(g)}？`, `Withdraw ${groupLabel(g)}?`), confirmText: tr('撤回並刪除', 'Withdraw and delete'),
-      message: tr('這個專案群組的申請會被刪除，名稱可以再用。', 'The request for this project group is deleted; its name can be used again.'),
-      onConfirm: async () => { await api('DELETE', `/groups/${g.id}`); await loadMe(); toast(tr('已撤回', 'Withdrawn')); go('/'); },
-    }) }, tr('撤回', 'Withdraw')) : null;
-    const decide = can(t, 'groups.approve') ? [
-      h('button', { class: 'primary small', type: 'button', onclick: () => approveDialog(g) }, tr('同意', 'Approve')),
-      g.status === 'pending' ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
-        title: tr(`退回 ${groupLabel(g)}？`, `Reject ${groupLabel(g)}?`), columns: 1, submitText: tr('退回', 'Reject'), danger: true,
-        fields: [{ name: 'reason', label: tr('原因（申請人看得到）', 'Reason (shown to whoever asked)'), wide: true }],
-        onSubmit: async (f) => { await api('POST', `/groups/${g.id}/reject`, { reason: f.reason }); toast(tr('已退回', 'Rejected')); await refresh(); },
-      }) }, tr('退回', 'Reject')) : null] : [];
-    out.push(h('div', { class: 'notice warn spread' },
-      h('span', null, g.status === 'pending'
-        ? tr('這個專案群組正在等待審核。同意之前不會同步到節點，也不能建立存放區；成員可以先設定好。', 'This project group is waiting for approval. Until then it is not synced to the nodes and cannot get volumes; its members can be set up meanwhile.')
-        : tr(`這個專案群組的申請沒有通過${g.status_reason ? `：${g.status_reason}` : '。'}`, `This project group was not approved${g.status_reason ? `: ${g.status_reason}` : '.'}`)),
-      h('span', { class: 'row nowrap' }, ...decide, withdraw)));
-  }
-
   out.push(h('div', { class: 'grid2' },
     panel(tr('概要', 'Summary'), null, facts),
     memberEditor(tr('成員', 'Members'), g.members, manager, `/groups/${g.id}/members`,
@@ -1870,10 +1999,10 @@ async function pageGroup(id) {
   out.push(volumesPanel({ g, t, volumes, storages, templates, manager }));
 
   if (owner && !admin && !isUserGroup) {
-    out.push(panel(tr('名稱與可見度', 'Name and visibility'), { sub: tr(`id ${g.name} 是節點上的群組名稱，只有 team admin 能改`, `id ${g.name} is the group name on the nodes; only a team admin can change it`) }, makeForm({
+    out.push(panel(tr('名稱與可見度', 'Name and visibility'), null, makeForm({
       columns: 1,
       fields: [
-        { name: 'display_name', label: tr('名稱', 'Name'), value: g.display_name, hint: tr('可以有大寫、空白、. 與中文；留空就顯示 id', 'May contain capitals, spaces, . and non-Latin text; leave empty to show the id') },
+        { name: 'display_name', label: tr('名稱', 'Name'), value: g.display_name },
         { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: g.visibility, options: VIS_OPTIONS, hint: VIS_HINT },
         descriptionField(g.description),
       ],
@@ -1893,7 +2022,7 @@ async function pageGroup(id) {
       fields: [quotaField(g.quota || 0, tr('預設 100；0 = 不限。這個群組 gid 的所有檔案都算，包括 home 與舊資料夾；只在設定為計入 user group 的掛載點生效',
         'Default 100; 0 = no limit. Every file with this group\'s gid counts, home and old folders included; only on mount points set to count user groups'))],
       onSubmit: async (f) => {
-        const q = quotaBytes(f.quota ?? 0);
+        const q = quotaBytes(f.quota || '0');
         if (q === (g.quota || 0)) return toast(tr('沒有變更', 'No changes'));
         await api('PATCH', `/groups/${g.id}`, { quota: q });
         await refresh();
@@ -1905,7 +2034,7 @@ async function pageGroup(id) {
     out.push(panel(tr('專案群組設定', 'Project group settings'), null,
       makeForm({
         fields: [
-          { name: 'display_name', label: tr('名稱', 'Name'), value: g.display_name, wide: true, hint: tr('可以有大寫、空白、. 與中文；留空就顯示 id', 'May contain capitals, spaces, . and non-Latin text; leave empty to show the id') },
+          { name: 'display_name', label: tr('名稱', 'Name'), value: g.display_name, wide: true },
           { name: 'name', label: 'id', value: g.name, hint: tr('節點上的群組名稱；改了節點上的群組也會改名', 'The group name on the nodes; changing it renames the group on the nodes') },
           { name: 'gid', label: 'gid', type: 'number', value: g.gid },
           { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: g.visibility, options: VIS_OPTIONS, wide: true, hint: VIS_HINT },
@@ -1916,7 +2045,7 @@ async function pageGroup(id) {
         onSubmit: async (v) => {
           const patch = {};
           if ((v.description || '') !== (g.description || '')) patch.description = v.description || '';
-          if (quotaBytes(v.quota ?? 0) !== (g.quota || 0)) patch.quota = quotaBytes(v.quota ?? 0);
+          if (quotaBytes(v.quota || '0') !== (g.quota || 0)) patch.quota = quotaBytes(v.quota || '0');
           if (v.display_name !== (g.display_name || '')) patch.display_name = v.display_name;
           if (v.visibility !== g.visibility) patch.visibility = v.visibility;
           if (v.name !== g.name) { checkGroupId(v.name); patch.name = v.name; }
@@ -2107,16 +2236,14 @@ async function pageBrowseStorage(id) {
 // What each user and each project may use on the ZFS dataset behind a mount point, and
 // what the NAS says they use. Sizes are typed and shown in GB of 1024³ bytes.
 
-const GIB = 1024 ** 3;
 const QUOTA_MODE = { off: tr('關閉', 'off'), observe: tr('只讀用量', 'usage only'), enforce: tr('套用到 NAS', 'enforced on the NAS') };
-const gb = (bytes) => (bytes == null ? '' : String(Math.round((bytes / GIB) * 100) / 100));
+const gb = (bytes) => (bytes == null ? '' : sizeInput(bytes));
 const limitText = (bytes) => (bytes == null ? tr('不限', 'no limit') : sizeText(bytes));
-/** "" → no limit; otherwise a number of GB. */
+/** "" → no limit; otherwise a size such as 200GB or 1TB. */
 function parseGb(text) {
-  if (text.trim() === '') return null;
-  const n = Number(text);
-  if (!Number.isFinite(n) || n <= 0) throw new Error(tr('請填大於 0 的數字（GB），或留空表示不限', 'Give a number above 0 (GB), or leave it empty for no limit'));
-  return Math.round(n * GIB);
+  const n = parseSize(text);
+  if (n === 0) throw new Error(tr('請填大於 0 的大小，或留空表示不限', 'Give a size above 0, or leave it empty for no limit'));
+  return n;
 }
 function usageBar(used, limit) {
   if (used == null) return h('span', { class: 'muted' }, tr('還沒有回報', 'not reported yet'));
@@ -2151,8 +2278,8 @@ async function pageQuotas(mountId) {
           ['observe', tr('只讀用量：不改 NAS 上的 quota（先看清楚大家用多少）', 'Usage only: change nothing on the NAS (see what everybody uses first)')],
           ['enforce', tr('套用：把下面的上限設到 NAS，超過的人會立刻不能寫入', 'Enforce: set the limits below on the NAS; whoever is over cannot write from then on')],
           ['off', tr('關閉：不讀也不設', 'Off: neither read nor set')]] },
-        { name: 'user_default', label: tr('每人預設上限（GB）', 'Default per user (GB)'), value: gb(m.quota_user_default), placeholder: tr('不限', 'no limit'), hint: tr('留空 = 不限。個別的人可以在下表另外設', 'Empty = no limit. A person can be given another below') },
-        { name: 'group_default', label: tr('每個專案群組預設上限（GB）', 'Default per project group (GB)'), value: gb(m.quota_group_default), placeholder: tr('不限', 'no limit'),
+        { name: 'user_default', label: tr('每人預設上限', 'Default per user'), value: gb(m.quota_user_default), placeholder: tr('不限', 'no limit'), hint: tr('留空 = 不限。個別的人可以在下表另外設', 'Empty = no limit. A person can be given another below') },
+        { name: 'group_default', label: tr('每個專案群組預設上限', 'Default per project group'), value: gb(m.quota_group_default), placeholder: tr('不限', 'no limit'),
           hint: tr('留空 = 不限。只用在自己沒有設上限（0）的專案群組；專案群組自己的上限優先', 'Empty = no limit. Only for project groups without a quota of their own (0); a project\'s own quota goes first') },
         // What this dataset's quotas cover: a dataset of homes counts users, one of managed
         // storage counts groups (DESIGN §10.11).
@@ -2188,14 +2315,14 @@ async function pageQuotas(mountId) {
     fields: [
       { name: 'how', label: tr('上限', 'Limit'), type: 'select', value: r.own ? (r.limit == null ? 'none' : 'own') : 'default', wide: true,
         options: [['default', tr('照這個掛載點的預設', 'The mount point\'s default')], ['own', tr('個別設定（填下面的數字）', 'Its own (the number below)')], ['none', tr('不限', 'No limit')]] },
-      { name: 'gb', label: 'GB', value: r.own && r.limit != null ? gb(r.limit) : '', wide: true },
+      { name: 'gb', label: tr('大小（例：200GB、1TB）', 'Size (e.g. 200GB, 1TB)'), value: r.own && r.limit != null ? gb(r.limit) : '', wide: true },
     ],
     onSubmit: async (f) => {
       const body = { kind: r.kind, id: r.id };
       if (f.how === 'none') body.limit = null;
       if (f.how === 'own') {
         body.limit = parseGb(f.gb);
-        if (body.limit == null) throw new Error(tr('請填 GB 數', 'Give the number of GB'));
+        if (body.limit == null) throw new Error(tr('請填大小', 'Give a size'));
       }
       await api('PUT', `/mounts/${m.id}/quotas`, body);
       toast(tr('已儲存', 'Saved'));
@@ -2385,7 +2512,7 @@ function createVolumeDialog({ t, places, groups, templates, group, name, onCreat
     ...(reviewed ? [] : [[NEW, tr('＋ 建立新的專案群組…', '+ New project group…')]]),
   ];
   if (!groupOptions.length) {
-    toast(tr('你還沒有通過審核的專案群組：先到總覽「建立專案」，同意之後再來建存放區。', 'You have no approved project group yet: use "Create project" on the overview first, and come back once it is approved.'), 'error');
+    toast(tr('你還沒有專案群組：先到總覽「建立專案」，在草稿裡規劃存放區。', 'You have no project group yet: use "Create project" on the overview and plan its volumes in the draft.'), 'error');
     return;
   }
   const defaultGroup = (place) => {
@@ -2400,16 +2527,11 @@ function createVolumeDialog({ t, places, groups, templates, group, name, onCreat
   const preview = h('div', { class: 'secret' }, '—');
   const fields = [
     places.length > 1 ? { name: 'place', label: tr('位置', 'Where'), type: 'select', wide: true, value: 0, options: places.map((x, i) => [i, placeLabel(x)]) } : null,
-    { name: 'group', label: tr('專案群組', 'Project group'), type: 'select', wide: true, value: defaultGroup(places[0]), options: groupOptions,
-      hint: reviewed
-        ? tr('每個存放區屬於一個專案群組。這個 team 的新專案群組要先審核：請到總覽「建立專案」，同意之後才會出現在這裡', 'Every volume belongs to one project group. This team reviews new project groups: use "Create project" on the overview; it shows up here once approved')
-        : tr('每個存放區屬於一個專案群組；成員預設可讀寫，其他人照群組的可見度', 'Every volume belongs to one project group; its members read and write by default, others get what the group\'s visibility gives') },
-    { name: 'g_display', label: tr('新專案群組的名稱', 'Name of the new project group'), wide: true, hint: tr('可以有大寫、空白、. 與中文', 'May contain capitals, spaces, . and non-Latin text') },
-    { name: 'g_id', label: tr('新專案群組的 id', 'Id of the new project group'), wide: true, hint: tr('節點上的群組名稱：小寫英數、- 與 _。打名稱時自動產生', 'The group name on the nodes: lower-case letters, digits, - and _. Filled in from the name as you type') },
+    { name: 'group', label: tr('專案群組', 'Project group'), type: 'select', wide: true, value: defaultGroup(places[0]), options: groupOptions },
+    { name: 'g_display', label: tr('新專案群組的名稱', 'Name of the new project group'), wide: true },
+    { name: 'g_id', label: tr('新專案群組的 id', 'Id of the new project group'), wide: true },
     { name: 'g_vis', label: tr('可見度', 'Visibility'), type: 'select', value: 'public_read', options: VIS_OPTIONS, wide: true },
-    { name: 'name', label: tr('存放區名稱', 'Volume name'), required: true, wide: true,
-      hint: tr('預設是專案群組的名稱，可以改；可以有大寫、中文與空白，不能有 /，也不能以 . 開頭',
-        'Defaults to the project group\'s name and can be changed; may contain capitals, non-Latin text and spaces, but no / and may not start with .') },
+    { name: 'name', label: tr('存放區名稱', 'Volume name'), required: true, wide: true },
     { name: 'template', label: tr('模板', 'Template'), type: 'select', wide: true, value: defaultTemplate(places[0]),
       options: [['', tr('不用模板', 'No template')], ...templates.map((x) => [x.key, x.name])] },
   ].filter(Boolean);
@@ -2481,6 +2603,182 @@ function volumesPanel({ g, t, volumes, storages, templates, manager }) {
         `${volumes.length - archivedCount} in use${archivedCount ? `, ${archivedCount} archived` : ''}`),
     actions: [archivedCount ? h('label', { class: 'check small' }, toggle, h('span', null, tr('顯示已封存', 'Show archived'))) : null, create],
   }, holder);
+}
+
+// ---- project drafts (DESIGN §2.9) ----------------------------------------------------------
+// A project as it is being drafted: the project group's settings, who is in it and the volumes
+// it is to get. Nothing of it exists until it is created (or approved); then everything is
+// checked again, and what is in the way is listed here.
+
+const PROBLEM = {
+  name_invalid: tr('id 的格式不對', 'the id is not a valid group name'),
+  name_taken: tr('這個 id 已經有群組在用', 'a group already has this id'),
+  owner_limit: tr('申請人擁有或加入的群組已經到上限', 'whoever asked owns or is in as many groups as allowed'),
+  drafter_gone: tr('建立草稿的帳號已經不在了', 'the account that drafted it is gone'),
+  storage_gone: tr('storage 已經不在了', 'the storage is gone'),
+  parent_gone: tr('上層的存放區已經不在了', 'the volume above is gone'),
+  parent_archived: tr('上層的存放區已經封存', 'the volume above is archived'),
+  not_allowed: tr('這個位置不能再建立存放區', 'volumes may no longer be created there'),
+  volume_name_invalid: tr('名稱不能用', 'the name cannot be used'),
+  volume_taken: tr('這個位置已經有同名的存放區', 'a volume of that name is there already'),
+  volume_twice: tr('同一個位置規劃了兩次', 'planned twice'),
+};
+
+/** Where a draft's volume may go: the storages' top levels and the volumes open to the asker. */
+async function draftPlaces(t) {
+  const storages = await api('GET', `/teams/${t.id}/storages`).catch(() => []);
+  const per = await Promise.all(storages.map(async (st) => {
+    const storage = await api('GET', `/storages/${st.id}`).catch(() => st);
+    const page = await api('GET', `/storages/${st.id}/volumes?open=1&limit=200`).catch(() => ({ items: [] }));
+    return [{ storage }, ...page.items.map((volume) => ({ storage, volume }))];
+  }));
+  return per.flat().filter((place) => canCreateIn(t, place));
+}
+
+function draftVolumeDialog(d, t, places, templates) {
+  if (!places.length) {
+    toast(tr('沒有你可以建立存放區的位置；請管理員在分類上開放「可建立下層」。', 'There is no place you may create a volume in; ask an admin to allow creating below a category.'), 'error');
+    return;
+  }
+  const defaultTemplate = (place) => {
+    const at = place.volume || place.storage;
+    return at.child_policy !== 'managers' && templates.some((x) => x.key === at.child_template) ? at.child_template : '';
+  };
+  const preview = h('div', { class: 'secret' }, '—');
+  const dlg = formDialog({
+    title: tr('規劃存放區', 'Plan a volume'), columns: 1, submitText: tr('加入草稿', 'Add to the draft'),
+    fields: [
+      { name: 'place', label: tr('位置', 'Where'), type: 'select', wide: true, value: 0, options: places.map((x, i) => [i, placeLabel(x)]) },
+      { name: 'name', label: tr('名稱', 'Name'), required: true, wide: true, value: defaultVolumeName(d) },
+      { name: 'template', label: tr('模板', 'Template'), type: 'select', wide: true, value: defaultTemplate(places[0]),
+        options: [['', tr('不用模板', 'No template')], ...templates.map((x) => [x.key, x.name])] },
+    ],
+    onSubmit: async (f) => {
+      const place = places[Number(f.place || 0)];
+      const body = { name: f.name, template: f.template };
+      if (place.volume) body.parent = place.volume.id; else body.storage = place.storage.id;
+      await api('POST', `/drafts/${d.id}/volumes`, body);
+      await refresh();
+    },
+  });
+  const form = dlg.querySelector('form');
+  const el = form.elements;
+  let template = false;
+  el.template.addEventListener('input', () => { template = true; });
+  const sync = (changed) => {
+    const place = places[Number(el.place.value)];
+    if (changed === 'place' && !template) el.template.value = defaultTemplate(place);
+    const tpl = templates.find((x) => x.key === el.template.value);
+    const dirs = tpl ? templateDirs(tpl.subs) : [];
+    preview.textContent = nfsTarget(place.storage, `${place.volume ? place.volume.path + '/' : ''}${el.name.value.trim() || '…'}`)
+      + (dirs.length ? tr(`\n連同：${dirs.join('、')}`, `\nWith: ${dirs.join(', ')}`) : '');
+  };
+  form.querySelector('.form-error').before(h('label', { class: 'field' }, h('span', null, tr('NAS 上的位置', 'Location on the NAS')), preview));
+  form.addEventListener('input', (ev) => sync(ev.target.name));
+  sync('place');
+}
+
+async function pageDraft(id) {
+  const d = await api('GET', `/drafts/${id}`);
+  const t = await team(d.team_id);
+  const [users, templates] = await Promise.all([
+    d.may.edit ? api('GET', `/teams/${t.id}/users`).catch(() => []) : [],
+    api('GET', '/volume-templates').catch(() => []),
+  ]);
+  const dl = 'dl-draft-users';
+  const general = d.problems.filter((p) => p.volume == null);
+  const byVolume = new Map(d.problems.filter((p) => p.volume != null).map((p) => [p.volume, p]));
+  const problemText = (p) => PROBLEM[p.code] || p.detail;
+  const post = (what, done) => act(async () => {
+    const r = await api('POST', `/drafts/${d.id}/${what}`, {});
+    if (r && r.gid !== undefined) { await loadMe(); go(`/groups/${r.id}`); }
+  }, done);
+
+  const actions = [
+    notesButton([t]),
+    d.may.submit ? h('button', { class: 'primary', type: 'button', disabled: d.problems.length > 0, onclick: () => post('submit', tr('已提交審核', 'Submitted for review')) }, tr('提交審核', 'Submit for review')) : null,
+    d.may.create ? h('button', { class: 'primary', type: 'button', disabled: d.problems.length > 0, onclick: () => post('create', tr('已建立', 'Created')) }, tr('建立', 'Create')) : null,
+    d.may.withdraw ? h('button', { type: 'button', onclick: () => post('withdraw', tr('已撤回，可以修改', 'Withdrawn; it can be changed')) }, tr('撤回修改', 'Withdraw to change')) : null,
+    d.may.decide ? h('button', { class: 'primary', type: 'button', disabled: d.problems.length > 0, onclick: () => approveDialog(d) }, tr('同意', 'Approve')) : null,
+    d.may.decide && d.status === 'submitted' ? h('button', { class: 'danger', type: 'button', onclick: () => rejectDialog(d) }, tr('退回', 'Send back')) : null,
+    d.may.delete ? h('button', { class: 'ghost danger', type: 'button', onclick: () => confirmAction({
+      title: tr(`刪除草稿 ${groupLabel(d)}？`, `Delete the draft ${groupLabel(d)}?`), confirmText: tr('刪除', 'Delete'),
+      message: tr('草稿與它規劃的存放區都會刪除；NAS 上沒有任何東西要動。', 'The draft and the volumes it plans are deleted; nothing on the NAS is touched.'),
+      onConfirm: async () => { await api('DELETE', `/drafts/${d.id}`); toast(tr('已刪除草稿', 'Draft deleted')); go('/'); },
+    }) }, tr('刪除草稿', 'Delete draft')) : null,
+  ];
+  const out = [
+    h('datalist', { id: dl }, users.map((u) => h('option', { value: u.username }, u.full_name || ''))),
+    pageHead(groupLabel(d), { crumbs: [link(`/teams/${t.id}`, t.name), link(`/teams/${t.id}/groups`, tr('專案群組', 'Project groups'))],
+      sub: [mono(d.name), tr(` · ${d.owner} 的專案`, ` · ${d.owner}'s project`)], actions: [draftBadge(d)] }),
+  ];
+  if (d.status === 'rejected') {
+    out.push(h('div', { class: 'notice warn' }, tr(`審核沒有通過${d.reason ? `：${d.reason}` : '。'}修改後可以再提交。`, `It was sent back${d.reason ? `: ${d.reason}` : '.'} Change it and submit it again.`)));
+  }
+  if (d.problems.length) {
+    out.push(h('div', { class: 'notice warn' },
+      h('strong', null, tr('現在還不能建立：', 'It cannot become a project as it stands:')),
+      h('ul', null, d.problems.map((p) => {
+        const v = d.volumes.find((x) => x.id === p.volume);
+        return h('li', null, v ? `${v.path || v.name}：` : null, problemText(p));
+      })),
+      d.may.decide ? h('div', { class: 'muted small' }, tr('可以直接在下面修改，或退回讓申請人修改。', 'Change it below, or send it back for whoever asked to change it.')) : null));
+  }
+  out.push(h('div', { class: 'row' }, ...actions.filter(Boolean)));
+
+  // The project group it is to be.
+  const settings = d.may.edit
+    ? makeForm({
+      columns: 1,
+      fields: [
+        { name: 'display_name', label: tr('名稱', 'Name'), value: d.display_name, wide: true },
+        { name: 'name', label: 'id', value: d.name, wide: true },
+        { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: d.visibility, options: VIS_OPTIONS, wide: true },
+        quotaField(d.quota),
+        descriptionField(d.description),
+      ],
+      onSubmit: async (v) => {
+        checkGroupId(v.name);
+        await api('PATCH', `/drafts/${d.id}`, { display_name: v.display_name, name: v.name, visibility: v.visibility,
+          quota: quotaBytes(v.quota || '0'), description: v.description || '' });
+        toast(tr('已儲存', 'Saved'));
+        await refresh();
+      },
+    })
+    : h('dl', { class: 'facts' },
+      h('dt', null, 'id'), h('dd', null, mono(d.name)),
+      h('dt', null, tr('可見度', 'Visibility')), h('dd', null, VISIBILITY[d.visibility] ?? d.visibility),
+      h('dt', null, tr('容量上限', 'Quota')), h('dd', null, quotaText(d.quota)),
+      d.description ? [h('dt', null, tr('用途說明', 'What it is for')), h('dd', { class: 'pre-wrap' }, d.description)] : null,
+      general.length ? null : null);
+  const members = [d.owner, ...d.members];
+  const memberPanel = panel(tr('成員', 'Members'), null,
+    h('div', { class: 'chips' }, members.map((name, k) => h('span', { class: 'chip' + (d.may.edit && k ? '' : ' static') }, name,
+      k === 0 ? h('span', { class: 'muted small' }, ' owner') : null,
+      d.may.edit && k ? h('button', { type: 'button', title: tr('移除', 'Remove'), onclick: () => act(() => api('PUT', `/drafts/${d.id}/members`, { users: d.members.filter((x) => x !== name) }), tr(`已移除 ${name}`, `Removed ${name}`)) }, '×') : null))),
+    d.may.edit ? inlineAdd({ placeholder: 'username', list: dl, label: tr('加入 user', 'Add user'),
+      onAdd: (name) => act(() => api('PUT', `/drafts/${d.id}/members`, { users: [...d.members, name] }), tr(`已加入 ${name}`, `Added ${name}`)) }) : null);
+  out.push(h('div', { class: 'grid2' }, panel(tr('專案設定', 'Project settings'), null, settings), memberPanel));
+
+  // The volumes it is to get.
+  const rows = d.volumes.map((v) => {
+    const p = byVolume.get(v.id);
+    return h('tr', null,
+      h('td', null, v.storage ? mono(`${v.storage.name}:/${v.path || v.name}`) : mono(v.name)),
+      h('td', null, v.template === '' ? h('span', { class: 'faint' }, tr('不用', 'none')) : v.template ? mono(v.template) : h('span', { class: 'faint' }, tr('位置的預設', 'the place\'s default'))),
+      h('td', null, p ? badge(problemText(p), 'danger') : badge(tr('可以建立', 'fine'), 'ok')),
+      h('td', { class: 'actions' }, d.may.edit ? [
+        h('button', { class: 'small', type: 'button', onclick: () => formDialog({
+          title: tr('改名', 'Rename'), columns: 1, submitText: tr('改名', 'Rename'),
+          fields: [{ name: 'name', label: tr('名稱', 'Name'), value: v.name, required: true, wide: true }],
+          onSubmit: async (f) => { await api('PATCH', `/drafts/${d.id}/volumes/${v.id}`, { name: f.name }); await refresh(); },
+        }) }, tr('改名', 'Rename')),
+        h('button', { class: 'small danger', type: 'button', onclick: () => act(() => api('DELETE', `/drafts/${d.id}/volumes/${v.id}`), tr('已移除', 'Removed')) }, tr('移除', 'Remove'))] : null));
+  });
+  const add = d.may.edit ? h('button', { type: 'button', onclick: async () => draftVolumeDialog(d, t, await draftPlaces(t), templates) }, tr('規劃存放區', 'Plan a volume')) : null;
+  out.push(panel(tr('存放區', 'Volumes'), { flush: true, actions: add },
+    table([tr('位置', 'Where'), tr('模板', 'Template'), tr('狀態', 'Status'), ''], rows, tr('還沒有規劃存放區。', 'No volumes planned yet.'))));
+  return h('div', { class: 'page' }, ...out);
 }
 
 // ---- volume ----------------------------------------------------------------------------

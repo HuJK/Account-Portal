@@ -6,6 +6,7 @@
 //! in request bodies, accounts by login.
 
 mod admin;
+mod drafts;
 mod files;
 mod install;
 mod notices;
@@ -340,6 +341,7 @@ fn management() -> Router<AppRef> {
                 .patch(admin::team_update)
                 .delete(admin::team_delete),
         )
+        .route("/teams/{team}/notes", put(admin::team_notes))
         .route(
             "/teams/{team}/admins",
             get(admin::team_admins).put(admin::team_set_admins),
@@ -373,8 +375,23 @@ fn management() -> Router<AppRef> {
                 .patch(people::group_update)
                 .delete(people::group_delete),
         )
-        .route("/groups/{group}/approve", post(roles::group_approve))
-        .route("/groups/{group}/reject", post(roles::group_reject))
+        // project drafts (DESIGN §2.9)
+        .route("/teams/{team}/drafts", get(drafts::list).post(drafts::create))
+        .route(
+            "/drafts/{draft}",
+            get(drafts::get).patch(drafts::update).delete(drafts::delete),
+        )
+        .route("/drafts/{draft}/members", put(drafts::members))
+        .route("/drafts/{draft}/volumes", post(drafts::add_volume))
+        .route(
+            "/drafts/{draft}/volumes/{volume}",
+            axum::routing::patch(drafts::rename_volume).delete(drafts::remove_volume),
+        )
+        .route("/drafts/{draft}/submit", post(drafts::submit))
+        .route("/drafts/{draft}/withdraw", post(drafts::withdraw))
+        .route("/drafts/{draft}/create", post(drafts::create_now))
+        .route("/drafts/{draft}/approve", post(drafts::approve))
+        .route("/drafts/{draft}/reject", post(drafts::reject))
         .route("/roles", get(roles::list))
         .route("/teams/{team}/roles", get(roles::bindings))
         .route("/teams/{team}/roles/{role}", put(roles::set))

@@ -5,7 +5,7 @@ orgs / teams / groups / users, and a Linux client periodically pulls its team's
 snapshot and merges it into the local `passwd` / `shadow` / `group` /
 `authorized_keys` files.
 
-> English version of `DESIGN.md` (v0.24). The Chinese document is authoritative
+> English version of `DESIGN.md` (v0.25). The Chinese document is authoritative
 > when the two diverge.
 
 ---
@@ -214,29 +214,70 @@ matching local group":
 - The attributes are team-wide: once ticked they apply on every node of the team. To exclude a node, turn the attribute off in that node's agent config (§6.1).
 - `docker`, `sudo` and `wheel` are reserved names and cannot be used as a username or group name; otherwise a node's `/etc/group` would end up with two groups of the same name.
 
-### 2.9 Approval of project groups
+### 2.9 Drafting and approving projects
 
-A team can turn on "new project groups need approval" (`teams.group_approval`, off by default). With it, a project group a user creates for themselves starts out waiting for approval.
+A project is made in two steps (since v0.25): first a **draft**, then it is **created** or **submitted for review**. Up to v0.24 a "waiting for approval" group was made right away; it held its name and gid before anybody decided, and could not get volumes.
 
-- **Status**: `groups.status` is `active`, `pending` or `rejected`. Only an `active` group is synced to the nodes (the account snapshot leaves the other two out), and only it can own volumes. A `pending` group holds its name and gid, and its members can be set up meanwhile.
-- **Who needs no approval**: a group a team admin (or anybody with `groups.manage`) creates is `active` at once. With the switch off, everybody's are.
-- **Who decides**: whoever has the `groups.approve` permission, that is a team admin or the Reviewer role (§3.1). Approved, it becomes `active`; a rejection may carry a reason, which whoever asked sees on the group's page. A rejected group can still be approved.
-- **Whoever asked** may withdraw (delete) their own group while it is not approved; a `rejected` one does not count against the number of groups one may own. Once approved it is a group like any other, for admins to delete.
-- **When creating a volume**: in a team that reviews, a project group cannot be made on the spot together with its volume; the user is told to create the project group first and come back once it is approved. The request is one transaction, so a refusal leaves nothing half-made behind.
+- **What a draft is**: a draft (`project_drafts`) is what the project group is to be:
+  - name (id), display name, visibility, what it is for, quota, members;
+  - the **volumes** it is to get (`draft_volumes`: in which storage or below which volume, name, template). The volumes are part of the project's settings.
+- **A draft holds nothing**: no gid, no name kept, no folder on the NAS, nothing synced to the nodes.
+  - Two drafts may want the same name or the same place.
+  - A draft's volumes are seen by nobody else, and nothing can be planned below them.
+- **Planning a volume is checked once already**:
+  - the place exists and is not archived;
+  - the draft's owner may create there (by the place's "may create below");
+  - no volume of that name is there yet, and the same draft does not plan it twice.
+- **Creating or submitting**:
+  - where the team does not review new projects (`teams.group_approval`), or the owner has `groups.manage`: the owner presses "Create";
+  - where it does: the owner presses "Submit for review", and whoever has `groups.approve` decides (team admins, reviewers, §3.1);
+  - a draft with problems cannot be submitted. Once submitted its owner cannot change it without "Withdraw to change" first.
+- **Everything is checked again when it is applied**. Anything in the way stops all of it (one transaction), and the problems are listed:
+  - a group already has the name;
+  - a volume of that name is at the place already, or the volume above is gone or archived;
+  - the place no longer lets one create there;
+  - the owner owns or is in as many groups as allowed;
+  - the account that drafted it is gone.
+- **Two drafts wanting the same name or place**: once the first is approved and made, approving the second is stopped. Whoever decides may mend the draft (another id, another volume name, drop a volume) or send it back for whoever asked to change.
+- **Once approved or created**, in this order:
+  1. a gid is given and the project group made (the owner as owner and first member, plus the draft's members);
+  2. each volume is created as **whoever drafted it**, templates and all;
+  3. the draft is deleted.
+
+  The volumes' folders are made by the machine doing the jobs (§10.8).
+- **Sent back**: with a reason, which whoever asked sees on the draft's page, on the overview and in a notification; they may change it and submit it again. Whoever decides may also approve a draft that was sent back.
+- **Deleting**: the owner may delete their draft at any time, and so may whoever has `groups.manage`.
+- **Who sees a draft**: its owner, whoever has `groups.manage`, and, once submitted, whoever has `groups.approve`. For anybody else it answers 404.
+- **How many**: at most 20 drafts per person in a team, 50 volumes per draft.
+- **Making a group directly**: in a team that reviews new projects, `POST /teams/{team}/groups` is for `groups.manage` only, and so is a project group made on the spot with a volume (`new_group`).
+- **On upgrade**: project groups that waited for approval or were sent back become "submitted" or "sent back" drafts (with their members), and the groups are deleted. They never reached the nodes and had no volumes.
 
 ```
-PATCH  /teams/{team}                             # {group_approval: true|false}: team admin
-POST   /groups/{g}/approve                       # approve; takes groups.approve
-POST   /groups/{g}/reject                        # {reason?}: reject
-DELETE /groups/{g}                               # whoever asked may withdraw their own group while it is not approved
+PATCH  /teams/{team}                             # {group_approval: true|false}: org admin
+POST   /teams/{team}/drafts                      # {name, display_name?, visibility?, description?, quota?}: a new draft
+GET    /teams/{team}/drafts                      # the drafts one may see
+GET    /drafts/{d}                               # the draft, its planned volumes, problems: [{volume?, code, detail}],
+                                                 #   may: {edit, submit, withdraw, create, decide, delete}
+PATCH  /drafts/{d}                               # {name?, display_name?, visibility?, description?, quota?}
+PUT    /drafts/{d}/members                       # {users: [username]}: members besides the owner
+POST   /drafts/{d}/volumes                       # {storage | parent, name, template?}: left out = the place's default, "" = none
+PATCH  /drafts/{d}/volumes/{v}                   # {name}
+DELETE /drafts/{d}/volumes/{v}
+POST   /drafts/{d}/submit                        # the owner: submit for review
+POST   /drafts/{d}/withdraw                      # the owner: withdraw to change
+POST   /drafts/{d}/create                        # the owner, where no review is needed: the project group made
+POST   /drafts/{d}/approve                       # {quota?}: groups.approve; the project group made, 409 with problems
+POST   /drafts/{d}/reject                        # {reason?}: send back
+DELETE /drafts/{d}
 ```
 
 **Description and quota (v0.19)**: every project group has two more fields, given when it is created and shown to whoever decides in the list of groups waiting for approval.
 
 - `description`: what the project does and what data it will hold. The owner can change it later.
 - `quota`: bytes it may use; **0 = no limit**, left out it is **1 TiB**. A person's own user group gets 100 GiB, which only a team admin changes (§10.11).
-- **More than 1 TiB, or no limit, takes somebody's yes**: an admin creating the group may give it; in a team that reviews, a user may ask for any number and whoever approves may give another (`POST /groups/{g}/approve` with `{quota}`); in a team that does not, what a user creates gets 1 TiB at most and a team admin raises it later. Once it exists only a team admin changes the quota.
-- **When rejected**: `status_reason` comes back to whoever asked on the group's page, under "my projects" on the overview and in the list of groups.
+- **More than 1 TiB, or no limit, takes somebody's yes**: an admin creating the group may give it; in a team that reviews, a user may ask for any number and whoever approves may give another (`POST /drafts/{d}/approve` with `{quota}`); in a team that does not, what a user creates gets 1 TiB at most and a team admin raises it later. Once it exists only a team admin changes the quota.
+- **When sent back**: the draft's `reason` comes back to whoever asked on the draft's page, under "my project groups" on the overview and in the list of groups.
+- **Sizes in the forms** (v0.25): `500GB`, `1TB`, `10TB`, `1.5t` or a plain number of GB; 1 TB = 1024 GB; `0` or "no limit" for none. `1024 GB` is filled in to start with.
 - How the number reaches the NAS is in §10.11: it is the project's default limit on every mount point.
 
 **Who sees which groups (v0.24)**
@@ -246,14 +287,27 @@ DELETE /groups/{g}                               # whoever asked may withdraw th
 - Groups of any other visibility (people's own user groups among them) are seen by everybody in the team, as before.
 - The usage page (§10.11) follows the same rule.
 - This is what the portal shows, not a secret: `/etc/group` on the nodes lists every group and its members (`getent group`), directory names on the NAS go by the directories' modes, and `ls -l` shows group names. Do not put what nobody may know into a group's name.
-- In a team that reviews new projects, the dialog for creating one says "Submit for review" on its button, and its text says it waits for a yes.
+- Drafts go by their own rule (above): their owner, whoever manages groups, and once submitted whoever decides.
+
+**Project notes (v0.25)**
+
+- A team may write notes on projects for its people (`teams.project_notes`): how to name them, how volumes are filed, how old data moves over.
+- Markdown, one text per language (`zh`, `en`), shown in the interface's language, or in the other one where there is none.
+- Opened by the `?` left of "Create project" and on a draft's page.
+- Written by whoever has `groups.manage` (team admins) on the team's Settings tab, with a preview. An empty text takes that language away; at most 20000 characters each.
+- The page turns the Markdown into headings, paragraphs, lists, quotes, code and links itself. It only ever makes text nodes, and links lead to http(s), mailto or a page of the portal.
+
+```
+PUT    /teams/{team}/notes                       # {zh?, en?}: replaces them; groups.manage
+GET    /teams/{team}                             # also has project_notes
+```
 
 ### 2.10 To do and notifications
 
 The sidebar has "To do" and "Notifications", each with a count, refreshed on every page and once a minute.
 
-- **To do** (only for those who may decide: team admins, reviewers): registrations and project groups waiting for a decision. It is not stored but worked out from the requests each time, so once any reviewer decided it is gone for all of them. Project groups can be approved (with another quota if wanted) or rejected right on the to-do page; registrations link to the team's Registrations tab, where the username and uid can be changed.
-- **Notifications** (per portal account, kept in `notifications`): my registration approved or rejected (with the reason); a project group I asked for approved (saying so if the quota was changed) or rejected (with the reason); I was added to or removed from a project group (saying by whom); NAS work I asked for (rename, remove, archive, restore, purge, import, repair) done, failed or cancelled. The automatic measuring is not reported.
+- **To do** (only for those who may decide: team admins, reviewers): registrations and project drafts waiting for a decision (drafts since v0.25, §2.9). It is not stored but worked out from the requests each time, so once any reviewer decided it is gone for all of them. Project drafts can be approved (with another quota if wanted) or sent back right on the to-do page, or opened to see their planned volumes and problems; registrations link to the team's Registrations tab, where the username and uid can be changed.
+- **Notifications** (per portal account, kept in `notifications`): my registration approved or rejected (with the reason); a project draft I submitted approved (saying so if the quota was changed; it leads to the group made) or sent back (with the reason; it leads to the draft); I was added to or removed from a project group (saying by whom); NAS work I asked for (rename, remove, archive, restore, purge, import, repair) done, failed or cancelled. The automatic measuring is not reported.
 - **Nobody is told what they did themselves**: a reviewer does not hear of their own rejection, for one.
 - Each is read or unread; opening one marks it read and goes to the page it is about; all can be marked read at once. The newest 200 of an account are kept.
 - Notifications are in the web interface only; no email yet (accounts have an email field, so it can be added later).
@@ -2109,7 +2163,7 @@ POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{k
 **The usage page, and the dataset as a whole (v0.24)**
 
 - **Where**: in the sidebar, every team has two items below it, "Project groups" and "Usage & quotas"; they are tabs of the team's page too. With three teams or fewer all are open, otherwise only the one being looked at.
-- **What it lists**: one part per mount point. First the dataset as a whole: used, size (used + available), available, and how much of it snapshots hold. Then each user (where users are counted) and each group, with usage and limit, largest first. Mount points without a dataset, or with quotas off, are listed too, saying that usage cannot be read there.
+- **What it lists**: one part per mount point. On the mount point's own line, to the right, the dataset as a whole: used, size (used + available), available, and how much of it snapshots hold (on that line since v0.25). Below, each user (where users are counted) and each group, with usage and limit, largest first. Mount points without a dataset, or with quotas off, are listed too, saying that usage cannot be read there.
 - **Who sees what**:
   - Groups follow the list of groups in §2.9: a private one only for its members and whoever manages or decides on groups.
   - Other people's user groups are folded away until asked for; one's own always shows.

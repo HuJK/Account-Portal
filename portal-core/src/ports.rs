@@ -303,6 +303,19 @@ pub trait Store {
     /// Newest first; `before`: only those with a smaller id.
     fn notifications(&self, account: AccountId, limit: usize, before: Option<i64>) -> Result<Vec<Notification>>;
     fn notifications_unread(&self, account: AccountId) -> Result<u64>;
+    // ---- project drafts (DESIGN §2.9) ----------------------------------------------------
+    fn draft_insert(&mut self, d: &Draft) -> Result<DraftId>;
+    fn draft_get(&self, id: DraftId) -> Result<Draft>;
+    /// Everything but the id, the team and when it was made.
+    fn draft_update(&mut self, d: &Draft) -> Result<()>;
+    fn draft_delete(&mut self, id: DraftId) -> Result<()>;
+    fn drafts_of_team(&self, team: TeamId) -> Result<Vec<Draft>>;
+    fn drafts_of_owner(&self, owner: UserId) -> Result<Vec<Draft>>;
+    fn draft_volumes(&self, draft: DraftId) -> Result<Vec<DraftVolume>>;
+    fn draft_volume_insert(&mut self, v: &DraftVolume) -> Result<i64>;
+    fn draft_volume_rename(&mut self, draft: DraftId, id: i64, name: &str) -> Result<()>;
+    fn draft_volume_delete(&mut self, draft: DraftId, id: i64) -> Result<()>;
+
     /// Users of the team whose home is to be made.
     fn homes_pending(&self, team: TeamId) -> Result<Vec<PendingHome>>;
     /// `None`: nothing to do; otherwise `pending`, `done` or `failed`, and a message.

@@ -616,6 +616,52 @@ impl VolumeService {
         Ok((volume, storage))
     }
 
+    /// Whether `actor` could create a volume called `name` at `place` of `team` right now,
+    /// short of the group it is to belong to: how a draft's volumes are checked (DESIGN
+    /// §2.9). The path it would get, or what is in the way as a code and a message.
+    pub fn precheck(
+        cx: &Cx<'_>,
+        actor: &Actor,
+        team: TeamId,
+        place: Place,
+        name: &str,
+    ) -> std::result::Result<String, (&'static str, String)> {
+        let gone = match place {
+            Place::Storage(_) => "storage_gone",
+            Place::Below(_) => "parent_gone",
+        };
+        let spot = match Self::spot(cx, place) {
+            Ok(s) if s.scope.team == team => s,
+            Ok(_) => return Err((gone, "the place is not in this team".into())),
+            Err(DomainError::NotFound(what)) => return Err((gone, format!("{what} is gone"))),
+            Err(e) => return Err(("parent_archived", e.to_string())),
+        };
+        if authorize(
+            actor,
+            Action::CreateChildVolume {
+                scope: spot.scope,
+                group: spot.group,
+                policy: spot.policy,
+            },
+        )
+        .is_err()
+        {
+            return Err((
+                "not_allowed",
+                format!("volumes may not be created in {}:/{}", spot.storage.name, spot.path),
+            ));
+        }
+        let path = volume_path(&spot.path, name).map_err(|e| ("volume_name_invalid", e.to_string()))?;
+        match cx.store.volume_path_taken(spot.storage.id, &path) {
+            Ok(false) => Ok(path),
+            Ok(true) => Err((
+                "volume_taken",
+                format!("{}:/{path} is already taken", spot.storage.name),
+            )),
+            Err(e) => Err(("volume_taken", e.to_string())),
+        }
+    }
+
     /// Creates a volume in a storage or below another volume, with what its template
     /// brings; the new volume first. Two things are needed (DESIGN §10.2): the place lets
     /// the actor create there, and the actor speaks for the group the volume will belong
@@ -634,16 +680,9 @@ impl VolumeService {
         )?;
         let me = actor.user_in(scope.team);
         let group = match new.group {
-            GroupChoice::New(g) => {
-                let made = GroupService::create(cx, actor, scope.team, g)?;
-                if made.status != GroupStatus::Active {
-                    // Refusing takes the group back with it: the request is one transaction.
-                    return conflict(
-                        "this team reviews new project groups: create the project group first, and its volumes once it is approved",
-                    );
-                }
-                made.id
-            }
+            // Where the team reviews new projects this is refused (they are drafted), and the
+            // request takes nothing with it: it is one transaction.
+            GroupChoice::New(g) => GroupService::create(cx, actor, scope.team, g)?.id,
             GroupChoice::Existing(g) => {
                 if cx.store.group_get(g)?.team_id != scope.team {
                     return Err(DomainError::NotFound(format!("group {}", g.0)));

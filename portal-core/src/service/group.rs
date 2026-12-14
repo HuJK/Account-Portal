@@ -40,7 +40,7 @@ pub const DEFAULT_USER_GROUP_QUOTA: u64 = 100 << 30;
 /// Longest description in bytes.
 const MAX_DESCRIPTION: usize = 2000;
 
-fn description(raw: &str) -> Result<String> {
+pub(super) fn description(raw: &str) -> Result<String> {
     let v = raw.trim().to_string();
     if v.len() > MAX_DESCRIPTION || v.chars().any(|c| c.is_control() && c != '\n') {
         return invalid(format!(
@@ -51,7 +51,7 @@ fn description(raw: &str) -> Result<String> {
 }
 
 /// 0 is how a form says "no limit".
-fn quota(bytes: u64) -> Result<Option<u64>> {
+pub(super) fn quota(bytes: u64) -> Result<Option<u64>> {
     match bytes {
         0 => Ok(None),
         b if b < (1 << 20) => invalid("a quota below 1 MiB would only lock the project out; 0 means no limit"),
@@ -74,7 +74,7 @@ pub struct GroupPatch {
 /// Longest display name in bytes: 100 CJK characters.
 const MAX_DISPLAY_NAME: usize = 300;
 
-fn display_name(raw: &str) -> Result<String> {
+pub(super) fn display_name(raw: &str) -> Result<String> {
     let v = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     check_text("display name", &v, MAX_DISPLAY_NAME)?;
     Ok(v)
@@ -201,32 +201,90 @@ impl GroupService {
             if new.gid.is_some() || new.owner.is_some() {
                 return Err(DomainError::Forbidden);
             }
-            if cx.store.groups_owned_count(me)? >= team.max_owned_groups {
-                return conflict(format!(
-                    "a user may own at most {} groups in this team",
-                    team.max_owned_groups
-                ));
+            // Where new projects are reviewed they are drafted and submitted (DESIGN §2.9).
+            if team.group_approval {
+                return conflict("this team reviews new projects: draft the project and submit it for review");
             }
-            // Owning a group is a portal role; being in it is what counts on the machines.
-            // Somebody who starts a project means to use it.
-            if team
-                .max_groups_per_user
-                .is_some_and(|limit| cx.store.memberships_count(me).is_ok_and(|n| n >= limit))
-            {
-                return conflict("you are already in as many groups as this team allows");
-            }
+            Self::check_owner_limits(cx, &team, me)?;
             join = Some(me);
             Some(me)
         };
 
         let name = GroupName::new(new.name)?;
         let shown = display_name(&new.display_name)?;
+        let limit = match new.quota {
+            None => Some(DEFAULT_GROUP_QUOTA),
+            Some(bytes) => quota(bytes)?,
+        };
+        // More than everybody gets takes an admin to say yes.
+        if join.is_some() && limit.is_none_or(|b| b > DEFAULT_GROUP_QUOTA) {
+            return invalid(
+                "more than 1 TB (or no limit) is for a team admin to give: create the project with 1 TB and ask them to raise it",
+            );
+        }
+        let id = Self::insert_project(
+            cx,
+            &team,
+            &name,
+            &shown,
+            new.visibility,
+            new.gid,
+            owner,
+            join.as_slice(),
+            &description(&new.description)?,
+            limit,
+        )?;
+        let made = cx.store.group_get(id)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "group.create",
+            Self::target(&team, name.as_str()),
+            json!({ "gid": made.gid.0, "display_name": shown, "visibility": new.visibility.as_str(),
+                    "owner": owner.map(|o| o.0), "joined": join.is_some() }),
+        )?;
+        Ok(made)
+    }
+
+    /// What keeps `user` from owning one more project: `max_owned_groups`, so the gid range
+    /// cannot be drained, and `max_groups_per_user`, since its owner is its first member.
+    pub(super) fn check_owner_limits(cx: &Cx<'_>, team: &Team, user: UserId) -> Result<()> {
+        if cx.store.groups_owned_count(user)? >= team.max_owned_groups {
+            return conflict(format!(
+                "a user may own at most {} groups in this team",
+                team.max_owned_groups
+            ));
+        }
+        if team
+            .max_groups_per_user
+            .is_some_and(|limit| cx.store.memberships_count(user).is_ok_and(|n| n >= limit))
+        {
+            return conflict("already in as many groups as this team allows");
+        }
+        Ok(())
+    }
+
+    /// A new, active project group: the name checked free, the gid given or the lowest free
+    /// one, its members and its details set.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn insert_project(
+        cx: &mut Cx<'_>,
+        team: &Team,
+        name: &GroupName,
+        shown: &str,
+        visibility: Visibility,
+        gid: Option<u32>,
+        owner: Option<UserId>,
+        members: &[UserId],
+        description: &str,
+        limit: Option<u64>,
+    ) -> Result<GroupId> {
         if cx.store.group_find_by_name(team.id, name.as_str())?.is_some() {
             return conflict(format!("group name {} is taken", name.as_str()));
         }
         let ranges = cx.store.team_ranges(team.id)?;
         let in_use = UserService::ids_in_use(cx, team.id)?;
-        let gid = match new.gid {
+        let gid = match gid {
             Some(gid) => {
                 if !ranges.contains_gid(Gid(gid)) {
                     return invalid(format!("gid {gid} is outside the team's gid ranges"));
@@ -242,40 +300,14 @@ impl GroupService {
         };
         let id = cx
             .store
-            .group_insert(team.id, name.as_str(), &shown, new.visibility, gid, owner)?;
-        if let Some(me) = join {
-            cx.store.group_set_members(id, &[me])?;
+            .group_insert(team.id, name.as_str(), shown, visibility, gid, owner)?;
+        if !members.is_empty() {
+            cx.store.group_set_members(id, members)?;
         }
-        // Somebody's own project waits for approval where the team asks for that; one an
-        // admin creates is approved by being created (DESIGN §2.9).
-        let waits = join.is_some() && team.group_approval;
-        if waits {
-            cx.store.group_set_status(id, GroupStatus::Pending, "")?;
-        }
-        let limit = match new.quota {
-            None => Some(DEFAULT_GROUP_QUOTA),
-            Some(bytes) => quota(bytes)?,
-        };
-        // More than everybody gets takes somebody to say yes: an admin creating it, or
-        // whoever approves it.
-        if join.is_some() && !waits && limit.is_none_or(|b| b > DEFAULT_GROUP_QUOTA) {
-            return invalid(
-                "more than 1 TB (or no limit) is for a team admin to give: create the project with 1 TB and ask them to raise it",
-            );
-        }
-        cx.store.group_set_details(id, &description(&new.description)?, limit)?;
-        cx.audit(
-            actor,
-            AuditScope::Team(scope),
-            "group.create",
-            Self::target(&team, name.as_str()),
-            json!({ "gid": gid.0, "display_name": shown, "visibility": new.visibility.as_str(),
-                    "owner": owner.map(|o| o.0), "joined": join.is_some() }),
-        )?;
-        cx.store.group_get(id)
+        cx.store.group_set_details(id, description, limit)?;
+        Ok(id)
     }
 
-    /// Name and gid of a normal group. Users whose primary gid it is follow the new gid.
     pub fn update(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, patch: GroupPatch) -> Result<Group> {
         let (group, team, scope) = Self::load(cx, id)?;
         // Of a person's own group only the quota can be set, and only by an admin (below):
@@ -495,61 +527,7 @@ impl GroupService {
         Self::get(cx, actor, id)
     }
 
-    /// A group that is somebody's primary gid is kept unless `force`, which first moves
-    /// those users back to their own group (invariant 7). Live volumes always block
-    /// (§10.6 invariant 2).
-    /// Approves or rejects a project group that waits for approval (DESIGN §2.9). A
-    /// rejected one can still be approved; an active one is not taken back this way.
-    pub fn decide(
-        cx: &mut Cx<'_>,
-        actor: &Actor,
-        id: GroupId,
-        approve: bool,
-        reason: &str,
-        grant: Option<u64>,
-    ) -> Result<Group> {
-        let (group, team, scope) = Self::load(cx, id)?;
-        authorize(actor, Action::ApproveGroups(scope))?;
-        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-        check_text("reason", &reason, 500)?;
-        match (group.status, approve) {
-            (GroupStatus::Pending | GroupStatus::Rejected, true) => {
-                // Whoever approves may give another quota than was asked for.
-                if let Some(bytes) = grant {
-                    cx.store.group_set_details(id, &group.description, quota(bytes)?)?;
-                }
-                cx.store.group_set_status(id, GroupStatus::Active, "")?
-            }
-            (GroupStatus::Pending, false) => cx.store.group_set_status(id, GroupStatus::Rejected, &reason)?,
-            _ => return conflict(format!("the group is {}", group.status.as_str())),
-        }
-        cx.audit(
-            actor,
-            AuditScope::Team(scope),
-            if approve { "group.approve" } else { "group.reject" },
-            Self::target(&team, group.name.as_str()),
-            json!({ "reason": reason, "quota": grant }),
-        )?;
-        let now = cx.store.group_get(id)?;
-        // Whoever asked for it hears how it went.
-        if let GroupKind::Normal { owner: Some(owner) } = now.kind {
-            let to = NoticeService::account_of(cx, owner)?;
-            NoticeService::send(
-                cx,
-                Some(actor),
-                to,
-                Notice {
-                    kind: if approve { "group.approved" } else { "group.rejected" },
-                    team: Some(team.id),
-                    data: json!({ "team": team.name, "group": now.name.as_str(), "label": Self::label(&now),
-                                  "reason": reason, "quota": now.quota.unwrap_or(0), "asked": group.quota.unwrap_or(0) }),
-                    link: format!("/groups/{}", id.0),
-                },
-            )?;
-        }
-        Ok(now)
-    }
-
+    /// What people call it: its display name, or its name.
     fn label(g: &Group) -> String {
         if g.display_name.is_empty() {
             g.name.as_str().to_string()
@@ -558,13 +536,12 @@ impl GroupService {
         }
     }
 
+    /// A group that is somebody's primary gid is kept unless `force`, which first moves
+    /// those users back to their own group (invariant 7). Live volumes always block
+    /// (§10.6 invariant 2).
     pub fn delete(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, force: bool) -> Result<()> {
         let (group, team, scope) = Self::load(cx, id)?;
-        // Its owner may withdraw a project that was never approved.
-        let withdrawn = group.status != GroupStatus::Active && actor.owner_of.contains(&id);
-        if !withdrawn {
-            authorize(actor, Action::ManageGroups(scope))?;
-        }
+        authorize(actor, Action::ManageGroups(scope))?;
         if matches!(group.kind, GroupKind::User { .. }) {
             return invalid("a user group goes away with its user");
         }

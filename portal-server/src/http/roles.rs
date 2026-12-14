@@ -5,11 +5,11 @@ use axum::http::HeaderMap;
 use axum::Json;
 use portal_core::authz::Permission;
 use portal_core::entity::*;
-use portal_core::service::{GroupService, RoleService};
+use portal_core::service::RoleService;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{views, Api, AppRef, Body};
+use super::{Api, AppRef, Body};
 
 fn role(r: &Role) -> Value {
     json!({ "key": r.key, "name": r.name, "description": r.description, "builtin": r.builtin,
@@ -59,59 +59,6 @@ pub async fn set(
     app.write_as(&headers, move |cx, who| {
         let logins = RoleService::set(cx, &who.actor, TeamId(team), &key, &req.accounts)?;
         Ok(Json(json!({ "accounts": logins })))
-    })
-    .await
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct DecideReq {
-    /// Why not, for whoever asked.
-    #[serde(default)]
-    reason: String,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct ApproveReq {
-    /// Bytes the project gets instead of what was asked for; 0: no limit.
-    quota: Option<u64>,
-}
-
-pub async fn group_approve(
-    State(app): State<AppRef>,
-    headers: HeaderMap,
-    Path(group): Path<i64>,
-    Body(req): Body<ApproveReq>,
-) -> Api {
-    app.write_as(&headers, move |cx, who| {
-        Ok(Json(views::group(&GroupService::decide(
-            cx,
-            &who.actor,
-            GroupId(group),
-            true,
-            "",
-            req.quota,
-        )?)))
-    })
-    .await
-}
-
-pub async fn group_reject(
-    State(app): State<AppRef>,
-    headers: HeaderMap,
-    Path(group): Path<i64>,
-    Body(req): Body<DecideReq>,
-) -> Api {
-    app.write_as(&headers, move |cx, who| {
-        Ok(Json(views::group(&GroupService::decide(
-            cx,
-            &who.actor,
-            GroupId(group),
-            false,
-            &req.reason,
-            None,
-        )?)))
     })
     .await
 }

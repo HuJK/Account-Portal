@@ -522,6 +522,21 @@ pub async fn team_update(
     .await
 }
 
+/// What the team tells its people about projects: `{"zh": markdown, "en": markdown}`; the
+/// whole set is replaced, an empty text takes a language away (DESIGN §2.9).
+pub async fn team_notes(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(notes): Body<std::collections::BTreeMap<String, String>>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        let team = TeamService::set_notes(cx, &who.actor, TeamId(id), notes)?;
+        Ok(Json(json!(team.project_notes)))
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 pub struct ConfirmQuery {
     /// Must repeat the team's name.

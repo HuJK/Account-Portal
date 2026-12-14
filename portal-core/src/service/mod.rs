@@ -8,6 +8,7 @@
 
 mod account;
 mod auth;
+mod draft;
 mod group;
 mod home;
 mod import;
@@ -24,6 +25,7 @@ mod volume;
 
 pub use account::{AccountService, NewAccount};
 pub use auth::{AuthService, Login, SESSION_TTL};
+pub use draft::{Abilities, DraftPatch, DraftService, DraftView, NewDraft, PlannedVolume, Problem};
 pub use group::{GroupDetail, GroupPatch, GroupService, NewGroup, DEFAULT_GROUP_QUOTA, DEFAULT_USER_GROUP_QUOTA};
 pub use home::HomeService;
 pub use import::ImportService;

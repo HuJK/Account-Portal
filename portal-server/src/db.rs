@@ -51,6 +51,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0020_dataset_space",
         include_str!("../migrations/0020_dataset_space.sql"),
     ),
+    (
+        "0021_project_drafts",
+        include_str!("../migrations/0021_project_drafts.sql"),
+    ),
 ];
 
 /// Read connections kept around; more are opened on demand and dropped afterwards.
@@ -228,6 +232,68 @@ mod tests {
         migrate(&conn).unwrap();
         assert_eq!(one::<i64>(&conn, "PRAGMA user_version"), MIGRATIONS.len() as i64);
         assert_eq!(one::<i64>(&conn, "SELECT count(*) FROM volume_templates"), 2);
+    }
+
+    /// DESIGN §2.9: project groups that waited for approval, or were sent back, become
+    /// drafts with their members; nothing else is touched.
+    #[test]
+    fn pending_groups_become_drafts() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        let at = MIGRATIONS
+            .iter()
+            .position(|(n, _)| *n == "0021_project_drafts")
+            .unwrap();
+        for (i, (_, sql)) in MIGRATIONS.iter().enumerate().take(at) {
+            conn.execute_batch(&format!("BEGIN; {sql}\nPRAGMA user_version = {}; COMMIT;", i + 1))
+                .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO orgs (id, name) VALUES (1, 'ntu');
+             INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'nlplab');
+             INSERT INTO team_ranges (team_id, kind, lo, hi) VALUES (1, 'uid', 5000, 5999), (1, 'gid', 6500, 6599);
+             INSERT INTO users (id, team_id, username, uid, gid) VALUES (1, 1, 'alice', 5001, 5001), (2, 1, 'bob', 5002, 5002);
+             INSERT INTO groups (id, team_id, name, gid, kind, owner_user_id, status, status_reason, description, quota_bytes)
+               VALUES (10, 1, 'asked', 6500, 'normal', 1, 'pending', '', 'ASR', 1099511627776),
+                      (11, 1, 'no', 6501, 'normal', 2, 'rejected', 'say why', '', NULL),
+                      (12, 1, 'live', 6502, 'normal', 1, 'active', '', '', NULL);
+             INSERT INTO group_members (group_id, user_id) VALUES (10, 1), (10, 2), (12, 2);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let drafts: Vec<(String, i64, String, String, String, Option<i64>)> = conn
+            .prepare(
+                "SELECT name, owner_user_id, status, reason, members, quota_bytes FROM project_drafts ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            drafts,
+            [
+                (
+                    "asked".into(),
+                    1,
+                    "submitted".into(),
+                    "".into(),
+                    "[2]".into(),
+                    Some(1 << 40)
+                ),
+                ("no".into(), 2, "rejected".into(), "say why".into(), "[]".into(), None)
+            ]
+        );
+        assert_eq!(
+            one::<String>(&conn, "SELECT group_concat(name) FROM groups WHERE kind = 'normal'"),
+            "live"
+        );
+        assert_eq!(
+            one::<i64>(&conn, "SELECT count(*) FROM group_members WHERE group_id = 12"),
+            1
+        );
     }
 
     /// DESIGN §10.3: the default templates open one level for everybody's own volumes.

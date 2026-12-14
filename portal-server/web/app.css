@@ -229,6 +229,28 @@ dialog {
   box-shadow: var(--shadow); width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 48px);
 }
 dialog::backdrop { background: rgb(10 15 12 / 45%); }
+dialog.wide { width: min(760px, calc(100vw - 32px)); }
+
+/* The "?" beside "Create project": the team's notes on projects. */
+button.help {
+  width: 32px; height: 32px; padding: 0; border-radius: 50%; justify-content: center;
+  font-weight: 700; color: var(--accent); border-color: var(--accent);
+}
+
+/* Markdown written by a team (its notes). */
+.md { display: flex; flex-direction: column; gap: 10px; line-height: 1.65; }
+.md h3, .md h4, .md h5, .md h6 { margin: 0; line-height: 1.35; }
+.md h3 { font-size: 18px; }
+.md h4 { font-size: 16px; margin-top: 8px; }
+.md h5, .md h6 { font-size: 14px; margin-top: 6px; }
+.md p, .md ul, .md ol, .md pre, .md blockquote { margin: 0; }
+.md ul, .md ol { padding-left: 1.4em; display: flex; flex-direction: column; gap: 4px; }
+.md li > ul, .md li > ol { margin-top: 4px; }
+.md code { font-family: var(--mono); font-size: 0.92em; background: var(--sunken); padding: 1px 5px; border-radius: 4px; }
+.md pre { background: var(--sunken); padding: 10px 12px; border-radius: 6px; overflow-x: auto; }
+.md pre code { background: none; padding: 0; }
+.md blockquote { border-left: 3px solid var(--line); padding-left: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 8px; }
+.md hr { border: 0; border-top: 1px solid var(--line); width: 100%; }
 dialog .dlg-head { padding: 16px 20px 0; display: flex; justify-content: space-between; align-items: center; }
 dialog .dlg-body { padding: 16px 20px 20px; display: flex; flex-direction: column; gap: 14px; }
 dialog .dlg-body > p { color: var(--muted); }

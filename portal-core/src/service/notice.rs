@@ -102,30 +102,27 @@ impl NoticeService {
                     });
                 }
             }
+            // Drafts of projects sent for approval (DESIGN §2.9).
             if authorize(actor, Action::ApproveGroups(scope)).is_ok() {
-                for g in cx.store.group_list(team.id)? {
-                    if g.status != GroupStatus::Pending {
+                for d in cx.store.drafts_of_team(team.id)? {
+                    if d.status != DraftStatus::Submitted {
                         continue;
                     }
-                    let by = match g.kind {
-                        GroupKind::Normal { owner: Some(u) } => cx.store.user_get(u)?.username.as_str().to_string(),
-                        _ => String::new(),
-                    };
-                    let name = if g.display_name.is_empty() {
-                        g.name.as_str().to_string()
-                    } else {
-                        g.display_name.clone()
-                    };
                     out.push(TodoItem {
                         kind: "group",
                         team_id: team.id,
                         team: team.name.clone(),
-                        id: g.id.0,
-                        name,
-                        by,
-                        at: None,
-                        detail: json!({ "description": g.description, "quota": g.quota.unwrap_or(0), "gid": g.gid.0 }),
-                        link: format!("/teams/{}/groups", team.id.0),
+                        id: d.id.0,
+                        name: if d.display_name.is_empty() {
+                            d.name.clone()
+                        } else {
+                            d.display_name.clone()
+                        },
+                        by: cx.store.user_get(d.owner)?.username.as_str().to_string(),
+                        at: d.submitted_at,
+                        detail: json!({ "description": d.description, "quota": d.quota.unwrap_or(0), "name": d.name,
+                                        "volumes": cx.store.draft_volumes(d.id)?.len() }),
+                        link: format!("/drafts/{}", d.id.0),
                     });
                 }
             }

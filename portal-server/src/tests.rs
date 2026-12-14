@@ -4314,6 +4314,35 @@ async fn private_groups_and_usage() {
     t.get(&usage, &outsider).await.is(403);
 }
 
+/// What a team tells its people about projects (§2.9): Markdown per language, written by
+/// whoever looks after the team's groups, read by everybody in the team.
+#[tokio::test]
+async fn team_notes() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let notes = format!("/api/v1/teams/{team}/notes");
+    t.put(&notes, &alice_s, json!({ "zh": "# 細則" })).await.is(403);
+    t.put(&notes, &t.root, json!({ "fr": "non" })).await.is(422);
+    t.put(&notes, &t.root, json!({ "zh": "x".repeat(20_001) }))
+        .await
+        .is(422);
+    let r = t
+        .put(
+            &notes,
+            &t.root,
+            json!({ "zh": "  # 細則\r\n\n- 一  ", "en": "# Rules", }),
+        )
+        .await
+        .ok();
+    assert_eq!(r.body, json!({ "zh": "# 細則\n\n- 一", "en": "# Rules" }));
+    let seen = t.get(&format!("/api/v1/teams/{team}"), &alice_s).await.ok().body;
+    assert_eq!(seen["project_notes"]["en"], "# Rules");
+    // an empty text takes a language away
+    let r = t.put(&notes, &t.root, json!({ "zh": "# 細則", "en": " " })).await.ok();
+    assert_eq!(r.body, json!({ "zh": "# 細則" }));
+}
+
 /// Roles and project groups that wait for approval (§2.9, §3.1): a reviewer decides without
 /// being a team admin; a group that was not approved is not on the machines and gets no
 /// volumes.
@@ -4402,74 +4431,160 @@ async fn roles_and_group_approval() {
         .ok();
     assert_eq!(r.body["group_approval"], true);
 
-    // with it, somebody's own project waits; an admin's does not
-    let asked = t.post(&groups, &alice_s, json!({ "name": "asked" })).await.ok();
-    assert_eq!(asked.body["status"], "pending");
-    let asked = asked.id();
+    // with it, somebody's own project is drafted and submitted; an admin's is there at once
+    let r = t.post(&groups, &alice_s, json!({ "name": "asked" })).await.is(409);
+    assert!(r.body["error"].as_str().unwrap().contains("submit it for review"));
     assert_eq!(
         t.post(&groups, &t.root, json!({ "name": "made" })).await.ok().body["status"],
         "active"
     );
-    // it holds its name and gid, but is not on the machines and gets no volumes
-    t.post(&groups, &bob_s, json!({ "name": "asked" })).await.is(409);
-    let snap = t.snapshot(&machine).await;
-    assert!(snap.groups.iter().any(|g| g.name == "free"));
-    assert!(!snap.groups.iter().any(|g| g.name == "asked"));
-    let r = t
-        .post(&tree.code, &alice_s, json!({ "name": "early", "group": asked }))
+    // nor a project made on the spot with a volume: nothing is left behind
+    t.post(
+        &tree.code,
+        &alice_s,
+        json!({ "name": "spot", "new_group": { "name": "spot" } }),
+    )
+    .await
+    .is(409);
+    assert!(!names(&t.get(&groups, &alice_s).await.ok().body, "name").contains(&"spot".to_string()));
+    let drafts = format!("/api/v1/teams/{team}/drafts");
+    let asked = t
+        .post(&drafts, &alice_s, json!({ "name": "asked", "description": "ASR" }))
         .await
-        .is(409);
-    assert!(r.body["error"].as_str().unwrap().contains("waiting for approval"));
-    // nor a project made on the spot: nothing is left behind, and the message says what to do
-    let r = t
+        .is(201)
+        .id();
+    let d = format!("/api/v1/drafts/{asked}");
+    // a draft holds nothing: somebody else may want the same name, none of it is on the
+    // machines, and nobody else sees it before it is submitted
+    let twin = t.post(&drafts, &bob_s, json!({ "name": "asked" })).await.is(201).id();
+    assert!(!t.snapshot(&machine).await.groups.iter().any(|g| g.name == "asked"));
+    t.get(&d, &bob_s).await.is(404);
+    t.get(&d, &rev).await.is(404);
+    // its volumes are planned as its owner could create them: twice the same is refused,
+    // and so is a place they may not create in
+    let code: i64 = tree.code.split('/').nth(4).unwrap().parse().unwrap();
+    let audio: i64 = tree.audio.split('/').nth(4).unwrap().parse().unwrap();
+    let v = t
         .post(
-            &tree.code,
+            &format!("{d}/volumes"),
             &alice_s,
-            json!({ "name": "spot", "new_group": { "name": "spot" } }),
+            json!({ "parent": code, "name": "early" }),
         )
         .await
-        .is(409);
-    assert!(r.body["error"]
-        .as_str()
-        .unwrap()
-        .contains("create the project group first"));
-    assert!(!names(&t.get(&groups, &alice_s).await.ok().body, "name").contains(&"spot".to_string()));
+        .ok();
+    assert_eq!(v.body["volumes"][0]["path"], "Code/early");
+    t.post(
+        &format!("{d}/volumes"),
+        &alice_s,
+        json!({ "parent": code, "name": "early" }),
+    )
+    .await
+    .is(409);
+    t.post(
+        &format!("{d}/volumes"),
+        &alice_s,
+        json!({ "parent": tree.dataset, "name": "x" }),
+    )
+    .await
+    .is(409);
+    t.post(
+        &format!("{d}/volumes"),
+        &alice_s,
+        json!({ "parent": audio, "name": "shared" }),
+    )
+    .await
+    .ok();
+    // the twin plans the very same place, unseen
+    let tw = format!("/api/v1/drafts/{twin}");
+    t.post(
+        &format!("{tw}/volumes"),
+        &bob_s,
+        json!({ "parent": audio, "name": "shared" }),
+    )
+    .await
+    .ok();
 
-    // deciding: the reviewer or a team admin, not the owner and not a member
-    let approve = format!("/api/v1/groups/{asked}/approve");
+    // here it is submitted, not created
+    t.post(&format!("{d}/create"), &alice_s, json!({})).await.is(409);
+    t.post(&format!("{d}/submit"), &bob_s, json!({})).await.is(404);
+    let r = t.post(&format!("{d}/submit"), &alice_s, json!({})).await.ok();
+    assert_eq!(r.body["status"], "submitted");
+    t.post(&format!("{tw}/submit"), &bob_s, json!({})).await.ok();
+    // waiting, it is not its owner's to change
+    t.patch(&d, &alice_s, json!({ "description": "x" })).await.is(409);
+    assert_eq!(names(&t.get(&drafts, &rev).await.ok().body, "name"), ["asked", "asked"]);
+
+    // deciding: the reviewer or a team admin, not the owner and not anybody else
+    let approve = format!("{d}/approve");
     t.post(&approve, &alice_s, json!({})).await.is(403);
     t.post(&approve, &bob_s, json!({})).await.is(403);
-    let r = t.post(&approve, &rev, json!({})).await.ok();
-    assert_eq!(r.body["status"], "active");
-    t.post(&approve, &rev, json!({})).await.is(409);
+    let g = t.post(&approve, &rev, json!({})).await.ok();
+    assert_eq!(
+        (g.body["name"].clone(), g.body["status"].clone()),
+        (json!("asked"), json!("active"))
+    );
+    // the draft became the project group, on the machines, with its volumes as alice's
+    t.get(&d, &alice_s).await.is(404);
     assert!(t.snapshot(&machine).await.groups.iter().any(|g| g.name == "asked"));
-    t.post(&tree.code, &alice_s, json!({ "name": "early", "group": asked }))
+    let vols = t
+        .get(&format!("/api/v1/groups/{}/volumes", g.id()), &alice_s)
         .await
-        .is(201);
+        .ok()
+        .body;
+    // (Audio's default template brings its folders along)
+    assert_eq!(
+        names(&vols, "path"),
+        [
+            "Code/early",
+            "Dataset/Audio/shared",
+            "Dataset/Audio/shared/preprocessed",
+            "Dataset/Audio/shared/raw"
+        ]
+    );
 
-    // rejected with a reason; the owner sees it, may withdraw the request, and it no longer
-    // counts against what they may own
-    let no = t.post(&groups, &bob_s, json!({ "name": "no-thanks" })).await.ok().id();
+    // the twin's name and place are taken now: approving it says so and changes nothing
+    let r = t.post(&format!("{tw}/approve"), &rev, json!({})).await.is(409);
+    assert!(r.body["error"].as_str().unwrap().contains("is taken"));
+    let seen = t.get(&tw, &rev).await.ok().body;
+    let codes: Vec<&str> = seen["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["name_taken", "volume_taken"]);
+    assert_eq!(seen["problems"][1]["volume"], seen["volumes"][0]["id"]);
+    // whoever decides may mend it, or send it back for its owner to
+    t.patch(&tw, &rev, json!({ "name": "asked-too" })).await.ok();
     let r = t
         .post(
-            &format!("/api/v1/groups/{no}/reject"),
+            &format!("{tw}/reject"),
             &rev,
-            json!({ "reason": "  use   speech instead " }),
+            json!({ "reason": "  pick   another place " }),
         )
         .await
         .ok();
     assert_eq!(
-        (r.body["status"].clone(), r.body["status_reason"].clone()),
-        (json!("rejected"), json!("use speech instead"))
+        (r.body["status"].clone(), r.body["reason"].clone()),
+        (json!("rejected"), json!("pick another place"))
     );
+    let vid = seen["volumes"][0]["id"].as_i64().unwrap();
+    t.patch(&format!("{tw}/volumes/{vid}"), &bob_s, json!({ "name": "bobs" }))
+        .await
+        .ok();
+    assert_eq!(t.get(&tw, &bob_s).await.ok().body["problems"], json!([]));
+    t.post(&format!("{tw}/submit"), &bob_s, json!({})).await.ok();
     assert_eq!(
-        t.get(&format!("/api/v1/groups/{no}"), &bob_s).await.ok().body["status_reason"],
-        "use speech instead"
+        t.post(&format!("{tw}/approve"), &rev, json!({})).await.ok().body["name"],
+        "asked-too"
     );
-    t.delete(&format!("/api/v1/groups/{no}"), &alice_s).await.is(403);
-    t.delete(&format!("/api/v1/groups/{no}"), &bob_s).await.is(204);
+
+    // a draft is its owner's to throw away
+    let gone = t.post(&drafts, &bob_s, json!({ "name": "gone" })).await.is(201).id();
+    t.delete(&format!("/api/v1/drafts/{gone}"), &alice_s).await.is(404);
+    t.delete(&format!("/api/v1/drafts/{gone}"), &bob_s).await.is(204);
     // an active project is not its owner's to delete, as before
-    t.delete(&format!("/api/v1/groups/{asked}"), &alice_s).await.is(403);
+    t.delete(&format!("/api/v1/groups/{}", g.id()), &alice_s).await.is(403);
 
     // taking the role away takes the rights away
     t.put(&format!("{held}/reviewer"), &t.root, json!({ "accounts": [] }))
@@ -4582,30 +4697,29 @@ async fn group_description_and_quota() {
     )
     .await
     .ok();
+    let drafts = format!("/api/v1/teams/{team}/drafts");
     let huge = t
         .post(
-            &groups,
+            &drafts,
             &bob_s,
             json!({ "name": "huge", "quota": 10 * TIB, "description": "video corpus" }),
         )
         .await
-        .ok();
+        .is(201);
     assert_eq!(
         (&huge.body["status"], &huge.body["quota"]),
-        (&json!("pending"), &json!(10 * TIB))
+        (&json!("draft"), &json!(10 * TIB))
     );
-    let seen = t.get(&groups, &rev).await.ok().body;
+    let d = format!("/api/v1/drafts/{}", huge.id());
+    t.post(&format!("{d}/submit"), &bob_s, json!({})).await.ok();
+    let seen = t.get(&drafts, &rev).await.ok().body;
     let seen = seen.as_array().unwrap().iter().find(|g| g["name"] == "huge").unwrap();
     assert_eq!(
         (&seen["description"], &seen["quota"]),
         (&json!("video corpus"), &json!(10 * TIB))
     );
     let r = t
-        .post(
-            &format!("/api/v1/groups/{}/approve", huge.id()),
-            &rev,
-            json!({ "quota": 4 * TIB }),
-        )
+        .post(&format!("{d}/approve"), &rev, json!({ "quota": 4 * TIB }))
         .await
         .ok();
     assert_eq!(
@@ -4613,24 +4727,50 @@ async fn group_description_and_quota() {
         (&json!("active"), &json!(4 * TIB))
     );
 
-    // rejected: whoever asked sees why, in the list as well
+    // rejected: whoever asked sees why
     let no = t
-        .post(&groups, &bob_s, json!({ "name": "nope", "quota": 0 }))
+        .post(&drafts, &bob_s, json!({ "name": "nope", "quota": 0 }))
         .await
-        .ok()
+        .is(201)
         .id();
+    t.post(&format!("/api/v1/drafts/{no}/submit"), &bob_s, json!({}))
+        .await
+        .ok();
     t.post(
-        &format!("/api/v1/groups/{no}/reject"),
+        &format!("/api/v1/drafts/{no}/reject"),
         &rev,
         json!({ "reason": "say what for" }),
     )
     .await
     .ok();
-    let mine = t.get(&groups, &bob_s).await.ok().body;
-    let mine = mine.as_array().unwrap().iter().find(|g| g["name"] == "nope").unwrap();
+    let mine = t.get(&format!("/api/v1/drafts/{no}"), &bob_s).await.ok().body;
     assert_eq!(
-        (&mine["status"], &mine["status_reason"]),
+        (&mine["status"], &mine["reason"]),
         (&json!("rejected"), &json!("say what for"))
+    );
+
+    // where projects are not reviewed, a draft is created by its owner, within what
+    // everybody gets
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "group_approval": false }),
+    )
+    .await
+    .ok();
+    let mid = t
+        .post(&drafts, &alice_s, json!({ "name": "mid", "quota": 2 * TIB }))
+        .await
+        .is(201)
+        .id();
+    let m = format!("/api/v1/drafts/{mid}");
+    t.post(&format!("{m}/submit"), &alice_s, json!({})).await.is(409);
+    t.post(&format!("{m}/create"), &alice_s, json!({})).await.is(422);
+    t.patch(&m, &alice_s, json!({ "quota": TIB })).await.ok();
+    let r = t.post(&format!("{m}/create"), &alice_s, json!({})).await.ok();
+    assert_eq!(
+        (&r.body["name"], &r.body["quota"], &r.body["status"]),
+        (&json!("mid"), &json!(TIB), &json!("active"))
     );
 }
 
@@ -4927,13 +5067,18 @@ async fn todo_and_notifications() {
     // two requests wait: a project and a registration
     let asked = t
         .post(
-            &format!("/api/v1/teams/{team}/groups"),
+            &format!("/api/v1/teams/{team}/drafts"),
             &alice_s,
             json!({ "name": "speech", "description": "speech models" }),
         )
         .await
-        .ok()
+        .is(201)
         .id();
+    // a draft is nobody else's business until it is submitted
+    assert_eq!(t.get("/api/v1/me/todo", &rev).await.ok().body["items"], json!([]));
+    t.post(&format!("/api/v1/drafts/{asked}/submit"), &alice_s, json!({}))
+        .await
+        .ok();
     let applied = t
         .post(&format!("/api/v1/register/{team}"), "", application("carol"))
         .await
@@ -4950,7 +5095,7 @@ async fn todo_and_notifications() {
 
     // one reviewer decides: gone for everybody; whoever asked is told
     t.post(
-        &format!("/api/v1/groups/{asked}/reject"),
+        &format!("/api/v1/drafts/{asked}/reject"),
         &rev,
         json!({ "reason": "say more" }),
     )
@@ -4975,7 +5120,7 @@ async fn todo_and_notifications() {
             mine["items"][0]["data"]["reason"].clone(),
             mine["items"][0]["link"].clone()
         ),
-        (json!("say more"), json!(format!("/groups/{asked}")))
+        (json!("say more"), json!(format!("/drafts/{asked}")))
     );
     let theirs = t.get("/api/v1/me/notifications", &carol).await.ok().body;
     assert_eq!(kinds(&theirs), ["registration.approved"]);
