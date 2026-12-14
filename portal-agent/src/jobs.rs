@@ -1289,6 +1289,11 @@ mod tests {
     /// way the portal's jobs ask for them (DESIGN §10.4).
     #[test]
     fn volumes_move_into_the_trash_and_back() {
+        // Volume directories are root's; only root can make them so.
+        if !crate::fsx::is_root() {
+            eprintln!("skipped: needs root");
+            return;
+        }
         let tmp = Tmp::new("moves");
         let sn = storage(vec![]);
         let m = mounts(&tmp);
@@ -1347,6 +1352,11 @@ mod tests {
     /// the daily look at everything.
     #[test]
     fn only_what_changed_is_touched() {
+        // Volume directories are root's; only root can make them so.
+        if !crate::fsx::is_root() {
+            eprintln!("skipped: needs root");
+            return;
+        }
         let tmp = Tmp::new("diff");
         std::fs::create_dir_all(tmp.path("ds/Managed")).unwrap();
         let info = tmp.path("mountinfo");
