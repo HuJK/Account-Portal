@@ -63,6 +63,19 @@ pub struct QuotaReport {
     /// Why it could not be read or set; empty when all went well.
     #[serde(default)]
     pub problem: String,
+    /// The dataset as a whole; `None` from an agent that does not read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<DatasetSpace>,
+}
+
+/// The dataset as a whole, as `zfs get used,available,usedbysnapshots` says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatasetSpace {
+    /// Snapshots and datasets below included.
+    pub used: u64,
+    pub available: u64,
+    /// Of `used`, what only snapshots hold.
+    pub snapshots: u64,
 }
 
 /// A ZFS dataset name the agent will put on a command line: pool and components of

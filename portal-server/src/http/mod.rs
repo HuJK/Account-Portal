@@ -418,6 +418,7 @@ fn management() -> Router<AppRef> {
             get(quota::get).patch(quota::configure).put(quota::set),
         )
         .route("/me/quotas", get(quota::mine))
+        .route("/teams/{team}/usage", get(quota::team))
         .route("/volume-templates", get(storage::templates))
         .route(
             "/volume-templates/{key}",

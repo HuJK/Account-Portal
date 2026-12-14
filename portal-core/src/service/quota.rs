@@ -6,13 +6,14 @@
 use std::collections::BTreeMap;
 
 use portal_types::quota::{dataset_ok, QuotaKind, QuotaLimit, QuotaOrder, QuotaReport, QuotaUsage};
+use portal_types::storage::Visibility;
 use serde_json::json;
 
 use crate::authz::{authorize, Action, Actor};
 use crate::entity::*;
 use crate::error::{invalid, DomainError, Result};
 
-use super::{AuditScope, Cx};
+use super::{AuditScope, Cx, GroupService};
 
 #[derive(Default)]
 pub struct QuotaSettings {
@@ -56,11 +57,14 @@ pub struct QuotaRow {
     pub on_nas: Option<u64>,
     /// A person's own group: whose.
     pub personal: Option<UserId>,
+    /// A private group: seen only by those in it and those who see every group.
+    pub private: bool,
 }
 
 pub struct QuotaView {
     pub mount: MountPoint,
-    /// Whether the asker sees everybody (a team admin) or only themselves and their groups.
+    /// Whether the asker sees and changes everybody's (a team admin), or sees the groups they
+    /// may see and only their own row as a user.
     pub all: bool,
     pub rows: Vec<QuotaRow>,
 }
@@ -203,7 +207,8 @@ impl QuotaService {
                         label: String,
                         xid: u32,
                         default: Option<u64>,
-                        personal: Option<UserId>| {
+                        personal: Option<UserId>,
+                        private: bool| {
             let k = QuotaKind2::of(kind);
             let mine = own.get(&(k, subject));
             let usage = seen.get(&(k, xid));
@@ -218,6 +223,7 @@ impl QuotaService {
                 used: usage.map(|u| u.used),
                 on_nas: usage.map(|u| u.quota),
                 personal,
+                private,
             });
         };
         let users = if mount.quota_users {
@@ -235,11 +241,13 @@ impl QuotaService {
                 u.uid.0,
                 mount.quota_user_default,
                 None,
+                false,
             );
         }
         // A person's own group only where the mount point says so: every file with that gid
         // counts, home folders included.
         for g in cx.store.group_list(mount.team_id)? {
+            let private = g.visibility == Visibility::Private;
             if let GroupKind::User { user_id } = g.kind {
                 if mount.quota_user_groups {
                     let name = g.name.as_str().to_string();
@@ -251,6 +259,7 @@ impl QuotaService {
                         g.gid.0,
                         g.quota,
                         Some(user_id),
+                        private,
                     );
                 }
                 continue;
@@ -271,13 +280,15 @@ impl QuotaService {
                     // every project.
                     g.quota.or(mount.quota_group_default),
                     None,
+                    private,
                 );
             }
         }
         Ok(rows)
     }
 
-    /// A team admin sees everybody; anybody else their own row and their groups'.
+    /// A team admin sees everybody. Anybody else sees the groups they may see on the group
+    /// list (DESIGN §2.9) and, of the users, only themselves.
     pub fn view(cx: &Cx<'_>, actor: &Actor, id: MountId) -> Result<QuotaView> {
         let mount = cx.store.mount_get(id)?;
         let scope = cx.scope(mount.team_id)?;
@@ -286,36 +297,53 @@ impl QuotaService {
         let me = actor.user_in(mount.team_id);
         let mut rows = Self::rows(cx, &mount)?;
         if !all {
+            let sees = GroupService::sees_all(actor, scope);
             rows.retain(|r| match r.kind {
                 QuotaKind::User => Some(UserId(r.subject)) == me,
-                QuotaKind::Group if r.personal.is_some() => r.personal == me,
-                QuotaKind::Group => {
-                    let g = GroupId(r.subject);
-                    actor.member_of.contains(&g) || actor.owner_of.contains(&g) || actor.admin_of.contains(&g)
-                }
+                QuotaKind::Group => GroupService::may_see(actor, sees, GroupId(r.subject), r.private),
             });
         }
         Ok(QuotaView { mount, all, rows })
     }
 
-    /// The asker's own rows on every mount point of their teams that has a dataset.
+    /// Every mount point of the team, with what the asker may see of it; the ones that
+    /// measure nothing (no dataset, or quotas off) without rows.
+    pub fn team(cx: &Cx<'_>, actor: &Actor, team: TeamId) -> Result<Vec<QuotaView>> {
+        let scope = cx.scope(team)?;
+        authorize(actor, Action::ViewTeam(scope))?;
+        let all = authorize(actor, Action::ManageGroups(scope)).is_ok();
+        let mut out = Vec::new();
+        for mount in cx.store.mount_list(team)? {
+            if mount.dataset.is_some() && mount.quota_mode != QuotaMode::Off {
+                out.push(Self::view(cx, actor, mount.id)?);
+            } else {
+                out.push(QuotaView {
+                    mount,
+                    all,
+                    rows: Vec::new(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The asker's own rows on every mount point of their teams that has a dataset: their
+    /// user, their own group and the projects they are in.
     pub fn mine(cx: &Cx<'_>, actor: &Actor) -> Result<Vec<QuotaView>> {
         let mut out = Vec::new();
         for (team, _) in &actor.posix_users {
             for mount in cx.store.mount_list(*team)? {
                 if mount.dataset.is_some() && mount.quota_mode != QuotaMode::Off {
                     let mut view = Self::view(cx, actor, mount.id)?;
-                    if view.all {
-                        let me = actor.user_in(*team);
-                        view.rows.retain(|r| match r.kind {
-                            QuotaKind::User => Some(UserId(r.subject)) == me,
-                            QuotaKind::Group if r.personal.is_some() => r.personal == me,
-                            QuotaKind::Group => {
-                                let g = GroupId(r.subject);
-                                actor.member_of.contains(&g) || actor.owner_of.contains(&g)
-                            }
-                        });
-                    }
+                    let me = actor.user_in(*team);
+                    view.rows.retain(|r| match r.kind {
+                        QuotaKind::User => Some(UserId(r.subject)) == me,
+                        QuotaKind::Group if r.personal.is_some() => r.personal == me,
+                        QuotaKind::Group => {
+                            let g = GroupId(r.subject);
+                            actor.member_of.contains(&g) || actor.owner_of.contains(&g)
+                        }
+                    });
                     out.push(view);
                 }
             }
@@ -366,7 +394,8 @@ impl QuotaService {
                 .unwrap_or(0);
             report.problem.truncate(cut);
         }
-        cx.store.quota_usage_replace(id, &report.rows, &report.problem, cx.now)
+        cx.store
+            .quota_usage_replace(id, &report.rows, &report.problem, report.space, cx.now)
     }
 }
 

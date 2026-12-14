@@ -425,6 +425,8 @@ const myUserIn = (teamId) => me.users.find((u) => u.team_id === teamId);
 const can = (team, permission) => teamAdmin(team) || ((me.team_perms || {})[team.id] || []).includes(permission);
 const GROUP_STATUS = { pending: [tr('等待審核', 'waiting for approval'), 'warn'], rejected: [tr('未通過', 'not approved'), 'danger'] };
 const statusBadge = (g) => (GROUP_STATUS[g.status] ? badge(GROUP_STATUS[g.status][0], GROUP_STATUS[g.status][1]) : null);
+/** A private project group: only those in it, and those who look after the team's groups, see it. */
+const privateBadge = () => h('span', { class: 'badge', title: tr('只有成員和管理專案群組的人看得到', 'Only its members and whoever looks after the team\'s groups see it') }, tr('私密', 'private'));
 const ROLE_NAME = { reviewer: tr('審核員', 'Reviewer'), auditor: tr('稽核員', 'Auditor') };
 const ROLE_NOTE = { reviewer: tr('審核註冊申請與新專案群組的申請。', 'Decides registration requests and requests for new project groups.'), auditor: tr('可以看這個 team 的稽核紀錄。', 'Reads the team\'s audit log.') };
 const PERMISSION = { 'users.manage': tr('管理 user', 'manage users'), 'users.host_groups': tr('設定 docker / sudo', 'set docker / sudo'), 'groups.manage': tr('管理專案群組與存放區', 'manage project groups and volumes'),
@@ -473,7 +475,7 @@ const routes = [
   [/^\/orgs$/, pageOrgs],
   [/^\/orgs\/(\d+)$/, pageOrg],
   [/^\/teams\/(\d+)\/users\/(\d+)$/, pageUser],
-  [/^\/teams\/(\d+)(?:\/(users|groups|storages|tokens|import|registrations|settings|audit))?$/, pageTeam],
+  [/^\/teams\/(\d+)(?:\/(users|groups|usage|storages|tokens|import|registrations|settings|audit))?$/, pageTeam],
   [/^\/groups\/(\d+)$/, pageGroup],
   [/^\/quotas\/(\d+)$/, pageQuotas],
   [/^\/files$/, pageFilesHome],
@@ -702,8 +704,19 @@ async function sidebar(path) {
   const item = (p, label, hint, exact = false) =>
     h('a', { href: '#' + p, class: active(p, exact) ? 'active' : null }, h('span', null, label), hint ? h('span', { class: 'hint' }, hint) : null);
 
+  // Each team with its project groups and its usage below it: for every team when there are
+  // few, otherwise for the one that is open.
   const teams = await visibleTeams();
-  const teamLinks = teams.map((t) => item(`/teams/${t.id}`, t.name, teamAdmin(t) ? tr('管理', 'manage') : null));
+  const teamLinks = teams.flatMap((t) => {
+    const base = `/teams/${t.id}`;
+    const subs = [[`${base}/groups`, tr('專案群組', 'Project groups')], [`${base}/usage`, tr('用量與 Quota', 'Usage & quotas')]];
+    const inTeam = path === base || path.startsWith(base + '/');
+    const onSub = subs.some(([p]) => p === path);
+    const head = h('a', { href: '#' + base, class: inTeam && !onSub ? 'active' : null },
+      h('span', null, t.name), teamAdmin(t) ? h('span', { class: 'hint' }, tr('管理', 'manage')) : null);
+    if (teams.length > 3 && !inTeam) return [head];
+    return [head, ...subs.map(([p, label]) => h('a', { href: '#' + p, class: 'sub' + (path === p ? ' active' : '') }, h('span', null, label)))];
+  });
 
   const admin = [];
   if (isSys() || me.org_admin_of.length) admin.push(item('/orgs', tr('組織與 team', 'Organizations & teams')));
@@ -858,7 +871,10 @@ async function pageHome() {
         tr('還沒有。到「存放區」找一個開放的分類建立，或把常用的釘選到這裡。', 'None yet. Find an open category under Volumes and create one, or pin the ones you use here.'))) : null);
 }
 
-function createProject(teamId) {
+async function createProject(teamId) {
+  // Where new projects are reviewed, the button says that it only asks (DESIGN §2.9).
+  const teams = new Map((await Promise.all(me.users.map((u) => team(u.team_id).catch(() => null)))).filter(Boolean).map((x) => [x.id, x]));
+  const reviewed = (id) => { const x = teams.get(Number(id)); return !!x && x.group_approval && !can(x, 'groups.manage'); };
   const fields = [...GROUP_NAME_FIELDS, descriptionField(),
     quotaField(null, tr('預設 1024（1 TB）；0 = 不限。超過 1 TB 或不限要有人同意：開啟審核的 team 由審核的人決定，其他 team 請先用 1 TB 建立，再請 team admin 調高',
       'Default 1024 (1 TB); 0 = no limit. More than 1 TB, or no limit, takes somebody\'s yes: where projects are reviewed, whoever approves decides; elsewhere create it with 1 TB and ask a team admin to raise it'))];
@@ -866,10 +882,16 @@ function createProject(teamId) {
     fields.unshift({ name: 'team', label: 'Team', type: 'select', wide: true,
       options: me.users.map((u) => [u.team_id, teamCache.get(u.team_id)?.name ?? `#${u.team_id}`]) });
   }
+  const first = teamId || me.users[0]?.team_id;
+  const intro = (id) => (reviewed(id)
+    ? tr('送出後要等審核的人同意，才會同步到節點、才能建立存放區。你會成為這個專案的 owner 與第一個成員。',
+      'Once sent, it waits for a reviewer\'s yes before it is synced to the nodes and can get volumes. You become the owner and first member of the project.')
+    : tr('你會成為這個專案的 owner 與第一個成員，之後可以加入其他成員、建立存放區。',
+      'You become the owner and first member of the project; afterwards you can add members and create volumes.'));
+  const submitText = (id) => (reviewed(id) ? tr('提交審核', 'Submit for review') : tr('建立', 'Create'));
   const dlg = formDialog({
-    title: tr('建立專案', 'Create project'), intro: tr('你會成為這個專案的 owner 與第一個成員，之後可以加入其他成員、建立存放區。',
-      'You become the owner and first member of the project; afterwards you can add members and create volumes.'),
-    fields, submitText: tr('建立', 'Create'), columns: 1,
+    title: tr('建立專案', 'Create project'), intro: intro(first),
+    fields, submitText: submitText(first), columns: 1,
     onSubmit: async (v) => {
       checkGroupId(v.name);
       const t = Number(v.team || teamId || me.users[0].team_id);
@@ -880,7 +902,14 @@ function createProject(teamId) {
       go(`/groups/${g.id}`);
     },
   });
-  autoId(dlg.querySelector('form'));
+  const form = dlg.querySelector('form');
+  autoId(form);
+  // A different team may review differently.
+  form.elements.team?.addEventListener('change', (e) => {
+    form.querySelector('button[type=submit]').textContent = submitText(e.target.value);
+    const p = dlg.querySelector('.dlg-body > p');
+    if (p) p.textContent = intro(e.target.value);
+  });
 }
 
 // ---- 個人設定 ----------------------------------------------------------------------------
@@ -1070,7 +1099,7 @@ async function pageTeam(id, tab = 'users') {
   const admin = teamAdmin(t);
   const orgName = (await orgs().catch(() => [])).find((o) => o.id === t.org_id)?.name;
 
-  const tabs = [['users', 'User'], ['groups', tr('專案群組', 'Project groups')], ['storages', 'Storage']];
+  const tabs = [['users', 'User'], ['groups', tr('專案群組', 'Project groups')], ['usage', tr('用量與 Quota', 'Usage & quotas')], ['storages', 'Storage']];
   // Each tab for whoever may do what is on it: a team admin all of them, a role its own.
   if (can(t, 'import.run')) tabs.push(['import', tr('匯入', 'Import')]);
   if (can(t, 'registrations.decide')) tabs.push(['registrations', tr('註冊審核', 'Registrations')]);
@@ -1082,6 +1111,7 @@ async function pageTeam(id, tab = 'users') {
   let body;
   switch (tab) {
     case 'groups': body = await teamGroups(t, admin); break;
+    case 'usage': body = await teamUsage(t); break;
     case 'storages': body = await teamStorages(t); break;
     case 'tokens': body = await teamTokens(t); break;
     case 'import': body = importView(t); break;
@@ -1251,7 +1281,7 @@ async function teamGroups(t, admin) {
     const row = rowLink(`/groups/${g.id}`,
       h('td', null, g.display_name ? [link(`/groups/${g.id}`, g.display_name), h('div', { class: 'muted small' }, mono(g.name))] : link(`/groups/${g.id}`, mono(g.name))),
       h('td', { class: 'num' }, g.gid),
-      h('td', null, g.kind === 'user' ? badge('user group') : [badge(tr('專案', 'project'), 'accent'), ' ', statusBadge(g)]),
+      h('td', null, g.kind === 'user' ? badge('user group') : [badge(tr('專案', 'project'), 'accent'), ' ', statusBadge(g), g.visibility === 'private' ? [' ', privateBadge()] : null]),
       h('td', null, g.owner_user_id ? names.get(g.owner_user_id) ?? `#${g.owner_user_id}` : h('span', { class: 'faint' }, '—')),
       h('td', null, me.owner_of.includes(g.id) ? badge('owner', 'accent') : me.admin_of.includes(g.id) ? badge('admin', 'accent') : me.member_of.includes(g.id) ? badge(tr('成員', 'member')) : null));
     row.dataset.user = g.kind === 'user' ? '1' : '';
@@ -1311,6 +1341,86 @@ async function teamGroups(t, admin) {
           `Also show user groups (one per user, ${groups.length - projects} in all)`))),
         create),
       table([tr('專案群組', 'Project group'), { label: 'gid', class: 'num' }, tr('種類', 'Kind'), 'Owner', tr('你', 'You')], rows, tr('還沒有專案群組。', 'No project groups yet.'))));
+}
+
+// Usage per mount point (DESIGN §10.11): the dataset as a whole, and each group the asker
+// may see on the group list; of the users, everybody for a team admin and oneself for anybody
+// else. Read from what the machine last reported, so it costs the NAS nothing.
+async function teamUsage(t) {
+  const views = await api('GET', `/teams/${t.id}/usage`);
+  if (!views.length) return h('p', { class: 'muted' }, tr('這個 team 還沒有掛載點。', 'This team has no mount points yet.'));
+  const showUserGroups = h('input', { type: 'checkbox' });
+  const personalRows = [];
+  const whole = (m) => {
+    const s = m.space;
+    if (!s) return h('p', { class: 'muted' }, tr('還沒有整個 dataset 的用量：執行工作的機器下一輪回報時就會有。', 'No figures for the dataset as a whole yet: they come with the machine\'s next report.'));
+    const total = s.used + s.available;
+    const pct = total ? Math.round((s.used / total) * 100) : 0;
+    return h('div', { class: 'space' },
+      h('div', { class: 'space-figures' },
+        h('strong', null, sizeText(s.used)), ` / ${sizeText(total)}（${pct}%）`,
+        h('span', { class: 'muted' }, tr(` · 剩 ${sizeText(s.available)}`, ` · ${sizeText(s.available)} free`)),
+        s.snapshots ? h('span', { class: 'muted' }, tr(` · 其中快照 ${sizeText(s.snapshots)}`, ` · snapshots ${sizeText(s.snapshots)} of it`)) : null),
+      h('div', { class: 'usage-track space-track' }, h('div', { class: 'usage-fill' + (pct >= 95 ? ' over' : pct >= 85 ? ' near' : ''), vars: { '--pct': `${pct}%` } })));
+  };
+  const parts = views.map((v) => {
+    const m = v.mount;
+    const measured = m.dataset && m.quota_mode !== 'off';
+    const title = h('span', null, mono(`${m.nfs_host}:${m.nfs_path}`));
+    const sub = measured ? h('span', null, 'dataset ', mono(m.dataset), ` · ${QUOTA_MODE[m.quota_mode]}`) : null;
+    const actions = v.all || isSys() ? link(`/quotas/${m.id}`, measured ? tr('設定與調整上限', 'Settings & limits') : tr('設定…', 'Set up…')) : null;
+    if (!measured) {
+      return panel(title, { actions }, h('p', { class: 'muted' }, m.dataset
+        ? tr('這個掛載點的 quota 關閉了，不讀用量。', 'Quotas are off here, so usage is not read.')
+        : tr('這個掛載點沒有設定 ZFS dataset，讀不到用量（由 system admin 設定）。', 'This mount point names no ZFS dataset, so usage cannot be read (a system admin sets it).')));
+    }
+    const body = [whole(m)];
+    if (m.quota_problem) body.push(h('p', { class: 'notice warn' }, tr(`上一次和 NAS 同步失敗（${fmtTime(m.quota_seen_at)}）：${m.quota_problem}`, `The last sync with the NAS failed (${fmtTime(m.quota_seen_at)}): ${m.quota_problem}`)));
+    const byUse = (a, b) => (b.used || 0) - (a.used || 0);
+    const users = v.rows.filter((r) => r.kind === 'user').sort(byUse);
+    const groups = v.rows.filter((r) => r.kind === 'group').sort(byUse);
+    // What the rows do not account for: files of other uids or gids, and snapshots. Only for
+    // whoever sees every row; anybody else sees a part of the team.
+    if (v.all && m.space) {
+      for (const [list, what] of [[users, tr('每個人', 'the users')], [groups, tr('群組', 'the groups')]]) {
+        if (!list.length) continue;
+        const sum = list.reduce((n, r) => n + (r.used || 0), 0);
+        const rest = Math.max(0, m.space.used - m.space.snapshots - sum);
+        body.push(h('p', { class: 'muted small' }, tr(`${what}合計 ${sizeText(sum)}；其餘 ${sizeText(rest)} 不屬於列出的任何一個（root、已不在 portal 的 uid / gid 等），快照另計`,
+          `${what} come to ${sizeText(sum)}; the other ${sizeText(rest)} belong to none of them (root, uids / gids the portal no longer has, …); snapshots aside`)));
+      }
+    }
+    if (m.quota_users) {
+      body.push(table(['Username', { label: 'uid', class: 'num' }, tr('用量', 'Used'), tr('上限', 'Limit')], users.map((r) => h('tr', null,
+        h('td', null, mono(r.name)), h('td', { class: 'num muted' }, r.xid), h('td', null, usageBar(r.used, r.limit)), h('td', null, limitText(r.limit)))),
+      tr('沒有資料。', 'Nothing to show.')));
+    }
+    if (m.quota_projects || m.quota_user_groups) {
+      const rows = groups.map((r) => {
+        const row = rowLink(`/groups/${r.id}`,
+          h('td', null, link(`/groups/${r.id}`, r.label), r.label !== r.name ? h('div', { class: 'muted small' }, mono(r.name)) : null),
+          h('td', null, r.personal ? badge('user group') : [badge(tr('專案', 'project'), 'accent'), r.private ? [' ', privateBadge()] : null]),
+          h('td', { class: 'num muted' }, r.xid),
+          h('td', null, usageBar(r.used, r.limit)),
+          h('td', null, limitText(r.limit)));
+        // Other people's own groups only when asked for; one's own stays in sight.
+        if (r.personal && !me.owner_of.includes(r.id)) {
+          row.hidden = true;
+          personalRows.push(row);
+        }
+        return row;
+      });
+      body.push(table([tr('群組', 'Group'), tr('種類', 'Kind'), { label: 'gid', class: 'num' }, tr('用量', 'Used'), tr('上限', 'Limit')], rows, tr('沒有你看得到的群組。', 'No group you may see.')));
+    }
+    if (m.quota_seen_at) body.push(h('p', { class: 'muted small' }, tr(`NAS 在 ${fmtTime(m.quota_seen_at)} 回報，約每 5 分鐘更新。`, `Reported by the NAS at ${fmtTime(m.quota_seen_at)}; refreshed about every 5 minutes.`)));
+    return panel(title, { sub, actions }, ...body);
+  });
+  showUserGroups.addEventListener('change', () => { for (const r of personalRows) r.hidden = !showUserGroups.checked; });
+  return h('div', { class: 'stack' },
+    h('div', { class: 'row' },
+      h('span', { class: 'muted' }, tr('依掛載點分開。群組看得到哪些，和「專案群組」頁相同：私密的只有成員看得到。', 'By mount point. Which groups show is the same as on the Project groups tab: a private one only to its members.')),
+      personalRows.length ? h('label', { class: 'check' }, showUserGroups, h('span', null, tr(`也顯示其他人的 user group（${personalRows.length} 個）`, `Also show other people's user groups (${personalRows.length})`))) : null),
+    ...parts);
 }
 
 // NFS shares as machines mount them (DESIGN §10.8). A storage below one is covered by it;
@@ -2022,7 +2132,7 @@ async function pageQuotas(mountId) {
   const t = await team(m.team_id);
   const admin = teamAdmin(t);
   const where = `${m.nfs_host}:${m.nfs_path}`;
-  const out = [pageHead(tr('用量與 quota', 'Usage & quotas'), { crumbs: [link(`/teams/${t.id}`, t.name), link(`/teams/${t.id}/storages`, 'Storage')],
+  const out = [pageHead(tr('用量與 quota', 'Usage & quotas'), { crumbs: [link(`/teams/${t.id}`, t.name), link(`/teams/${t.id}/usage`, tr('用量與 Quota', 'Usage & quotas'))],
     sub: h('span', null, mono(where), m.dataset ? [' · dataset ', mono(m.dataset)] : null),
     actions: m.dataset ? badge(QUOTA_MODE[m.quota_mode], m.quota_mode === 'enforce' ? 'ok' : m.quota_mode === 'observe' ? 'warn' : '') : null })];
   if (!m.dataset) {

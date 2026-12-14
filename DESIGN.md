@@ -190,9 +190,18 @@ DELETE /groups/{g}                               # 申請人可以撤回自己�
 
 - `description`：這個專案做什麼、要放哪些資料。owner 之後可以改。
 - `quota`：容量上限，位元組；**0 = 不限**，沒給就是 **1 TiB**。user group 預設 100 GiB，只有 team admin 能改（§10.11）。
-- **超過 1 TiB 或不限要有人同意**：管理員建立的可以直接給；開了審核的 team，使用者可以申請任何數字，審核的人同意時可以改成別的（`POST /groups/{g}/approve` 帶 `{quota}`）；沒開審核的 team，使用者自己建立的最多 100 GiB，之後由 team admin 調高。建立之後只有 team admin 能改 quota。
+- **超過 1 TiB 或不限要有人同意**：管理員建立的可以直接給；開了審核的 team，使用者可以申請任何數字，審核的人同意時可以改成別的（`POST /groups/{g}/approve` 帶 `{quota}`）；沒開審核的 team，使用者自己建立的最多 1 TiB，之後由 team admin 調高。建立之後只有 team admin 能改 quota。
 - **被退回時**：`status_reason` 在群組頁、總覽的「我的專案」和群組清單都會回給申請人。
 - 這個數字怎麼落到 NAS 上見 §10.11：它是每個掛載點上這個專案的預設上限。
+
+**誰看得到哪些群組（v0.24）**
+
+- **私密**（`private`）的專案群組只有它的 owner、admin、成員，以及看得到全部群組的人看得到。看得到全部群組的是有 `groups.manage` 或 `groups.approve` 的人：team admin 與審核員（審核私密的申請要看得到它）。
+- 其他人在群組清單上看不到它；用 id 開它的群組頁或存放區清單一律回 404，不透露它存在。
+- 其他可見度的群組（含每個人的 user group）team 裡所有人都看得到，和以前一樣。
+- 用量頁（§10.11）照同一條規則。
+- 這是 portal 上的可見度，不是機密：節點上的 `/etc/group` 列出所有群組與成員（`getent group` 看得到），NAS 上的目錄名稱照目錄權限、`ls -l` 也顯示群組名稱。不能讓人知道的名稱不要拿來當群組名稱。
+- 開了審核的 team，使用者建立專案的視窗送出按鈕寫「提交審核」，說明也改成要等同意。
 
 ### 2.10 待辦與通知
 
@@ -1791,19 +1800,20 @@ POST   /sync/v1/files/{id}                       # 機器的回答：{entries, t
 - **範圍是整個 dataset**，不是只有 storage：同一個 dataset 裡 storage 以外的舊資料也算在內。要對某一個資料夾設上限做不到，除非它自己是一個 dataset。
 - **預設值每個掛載點各一份**：每人預設上限、每個專案群組預設上限，`NULL` 是不限；新建的掛載點兩者都不限。例：`/mnt/PoolA/DS` 每人 200 GB，`/mnt/PoolB/DS` 不限、只對個別專案或個人設。個別的人或專案可以有自己的上限（含「不限」），沒有就照預設。新使用者、新專案自動照預設。
 - **三種模式**：`observe`（預設）只讀用量與 NAS 上現有的 quota，不改任何東西；`enforce` 把上限設到 NAS，只改和應有值不同的；`off` 不讀也不設。先用 `observe` 看清楚每個人用多少，再決定上限：已經超過的人一套用就不能寫入，網頁在切換前會提示有幾個人超過。
-- **誰設定**：dataset 名稱由 system admin 填（和掛載點一樣）；模式、預設值、個別上限由 team admin 設。team admin 看得到所有人的用量，其他人只看得到自己和自己所屬專案的，總覽上也有一份。
+- **誰設定**：dataset 名稱由 system admin 填（和掛載點一樣）；模式、預設值、個別上限由 team admin 設。team admin 看得到所有人的用量；其他人看得到自己，以及照 §2.9 看得到的群組（v0.24，見下方「用量頁」），總覽上另有一份只有自己和自己所屬專案的。
 - **不在 NAS 上裝東西**：quota 沒辦法透過 NFS 設定。`portal-agent jobs` 用 ssh 連到 NAS，以一個只被委派 quota 權限的帳號執行 `zfs get` 與 `zfs set`：`zfs allow -u <帳號> userquota,groupquota,userused,groupused <dataset>`。TrueNAS Core 的 API key 等同 root，所以不用它。這個帳號做不了別的事；委派存在 pool 裡，升級不會掉，SCALE 也適用。agent 設定檔的 `[quota]` 一節填 `ssh_user` 與 `ssh_key`；沒有這一節的機器不碰 quota。
 - **同步**：每分鐘問一次 portal；設定有變就立刻同步，否則每 5 分鐘讀一次用量。dataset 名稱與 id 在送上命令列前檢查過（只允許英數與 `_ . : -`）。某一輪失敗時保留上一次的數字，並在頁面上顯示原因。
 - **ZFS 的 quota 不是即時的**：每隔幾秒結算，可能超出一點才開始拒絕寫入；使用者在節點上看到的是「超出磁碟配額」。
 
 ```
 GET    /mounts/{m}/quotas                        # {mount, all, rows: [{kind: user|group, id, name, label, xid, limit, own, used, on_nas}]}
-                                                 #   team admin：全部；其他人：自己和所屬專案
+                                                 #   team admin：全部；其他人：自己，與照 §2.9 看得到的群組（私密的只有成員）
+GET    /teams/{team}/usage                       # 同上，team 的每個掛載點一份；mount 多了 space: {used, available, snapshots}（v0.24）
 PATCH  /mounts/{m}/quotas                        # {dataset?}：system admin；{mode?: off|observe|enforce, user_default?, group_default?}：team admin；位元組，null = 不限
 PUT    /mounts/{m}/quotas                        # {kind, id, limit?}：limit 是位元組，null = 這個不限，不給 = 回到預設；team admin
 GET    /me/quotas                                # 我在每個有 quota 的掛載點上的用量與上限
 GET    /sync/v1/quotas                           # 機器拿應有的狀態：[{mount_id, nfs_host, dataset, enforce, users: [{id, bytes}], groups}]，0 = 不限
-POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind, id, used, quota}], changed, problem}
+POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind, id, used, quota}], changed, problem, space?}
 ```
 
 **專案群組自己的上限（v0.19）**：專案的上限依序取：這個掛載點上為它個別設定的 → 專案群組自己的 `quota`（§2.9，預設 1 TiB）→ 掛載點給所有專案的預設。
@@ -1818,6 +1828,22 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 - ZFS 的 group quota 算的是整個 dataset 裡帶這個 gid 的所有檔案；user group 的 gid 就是使用者的主要群組，所以 home 與舊資料夾也會算進去。只放 home 的 dataset 通常只計入每個人；只放 managed storage 的 dataset 計入專案群組與 user group。portal 不知道哪個 dataset 放什麼，這是設定。
 - **user group 的上限預設 100 GiB**：每個使用者建立時（不論是手動、註冊或匯入）資料庫就給他的 user group 100 GiB。**只有 team admin 能改**（群組頁），使用者自己不能，避免有人設成不限撐爆 NAS。
 - 專案群組的預設維持 **1 TiB**（建立與審核時預填 1 TB）。
+
+**用量頁與整個 dataset 的用量（v0.24）**
+
+- **在哪裡**：側邊欄每個 team 底下有「專案群組」與「用量與 Quota」兩個子項目，也是 team 頁的分頁。team 不多於三個時每個都展開，否則只展開正在看的那個。
+- **列什麼**：依掛載點分開。每個掛載點先列整個 dataset 的已用、總量（已用＋剩餘）、剩餘與其中快照佔的部分，再列每個人（有計入每個人時）與每個群組的用量與上限，用量多的在前。沒有 dataset 或 quota 關閉的掛載點也列出來，註明讀不到用量。
+- **誰看得到哪些**：
+  - 群組照 §2.9 群組清單的規則：私密的只有成員與管理、審核群組的人看得到。
+  - 其他人的 user group 預設收起來，勾選才顯示；自己的一直顯示。
+  - 每個人的用量：team admin 看得到全部，其他人只看得到自己。
+  - 整個 dataset 的數字大家都看得到。
+- **其餘的部分**：team admin 另外看得到列出的合計，以及 dataset 已用扣掉快照與合計後的其餘部分。其餘是不屬於任何列出的 uid / gid 的檔案，例如 root 或已經不在 portal 的舊 gid。
+- **成本**：
+  - 頁面讀的是資料庫裡上一次回報的數字，不碰 NAS，多少人開都一樣。
+  - 回報本身是 `zfs get userused@… / groupused@…`：ZFS 隨時為每個 uid / gid 記著用量，讀取不掃檔案，幾百個 id 一次 ssh 就讀完。
+  - 整個 dataset 是 `zfs get used,available,usedbysnapshots`，一般屬性，不需要額外委派；每 5 分鐘每個 dataset 多一次 ssh。
+  - 回報新增 `space`；舊版 agent 不送它時保留上一次的數字。
 
 ---
 

@@ -120,7 +120,8 @@ pub fn mount_point(m: &MountPoint) -> Value {
             "dataset": m.dataset, "quota_mode": m.quota_mode.as_str(),
             "quota_user_default": m.quota_user_default, "quota_group_default": m.quota_group_default,
             "quota_users": m.quota_users, "quota_projects": m.quota_projects, "quota_user_groups": m.quota_user_groups,
-            "quota_seen_at": m.quota_seen_at, "quota_problem": m.quota_problem })
+            "quota_seen_at": m.quota_seen_at, "quota_problem": m.quota_problem,
+            "space": m.space.map(|s| json!({ "used": s.used, "available": s.available, "snapshots": s.snapshots })) })
 }
 
 pub fn volume(v: &Volume) -> Value {

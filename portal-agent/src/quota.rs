@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use portal_types::quota::{dataset_ok, QuotaKind, QuotaLimit, QuotaOrder, QuotaReport, QuotaUsage};
+use portal_types::quota::{dataset_ok, DatasetSpace, QuotaKind, QuotaLimit, QuotaOrder, QuotaReport, QuotaUsage};
 
 use crate::client::{Client, Posted, Pulled};
 use crate::config::{Config, QuotaConfig};
@@ -151,6 +151,39 @@ fn read(config: &QuotaConfig, order: &QuotaOrder, kind: QuotaKind, ids: &[QuotaL
         .collect()
 }
 
+/// The dataset as a whole. Plain properties: reading them needs nothing delegated.
+fn space(config: &QuotaConfig, order: &QuotaOrder) -> Result<DatasetSpace> {
+    let text = zfs(
+        config,
+        &order.nfs_host,
+        &format!(
+            "zfs get -H -p -o property,value used,available,usedbysnapshots {}",
+            order.dataset
+        ),
+    )?;
+    let mut found = (None, None, None);
+    for line in text.lines() {
+        let Some((prop, value)) = line.split_once('\t') else {
+            continue;
+        };
+        let n = value.trim().parse::<u64>().ok();
+        match prop {
+            "used" => found.0 = n,
+            "available" => found.1 = n,
+            "usedbysnapshots" => found.2 = n,
+            _ => {}
+        }
+    }
+    match found {
+        (Some(used), Some(available), snapshots) => Ok(DatasetSpace {
+            used,
+            available,
+            snapshots: snapshots.unwrap_or(0),
+        }),
+        _ => bail!("the NAS did not say how much of {} is used", order.dataset),
+    }
+}
+
 /// One dataset: read, set what differs when told to enforce, and say what was found.
 pub fn sync(config: &QuotaConfig, order: &QuotaOrder) -> QuotaReport {
     let mut report = QuotaReport::default();
@@ -188,11 +221,13 @@ pub fn sync(config: &QuotaConfig, order: &QuotaOrder) -> QuotaReport {
             }
             report.rows.extend(rows);
         }
+        report.space = Some(space(config, order)?);
         Ok(())
     })();
     if let Err(e) = done {
         // What was read before the failure is not half a picture worth keeping.
         report.rows.clear();
+        report.space = None;
         report.problem = format!("{e:#}");
     }
     report
@@ -257,7 +292,7 @@ mod tests {
         let state = tmp.path("props");
         std::fs::write(
             &state,
-            "userused@5000=700\nuserused@5001=10\ngroupused@6500=42\nuserquota@5001=999\n",
+            "userused@5000=700\nuserused@5001=10\ngroupused@6500=42\nuserquota@5001=999\nused=900\navailable=100\n",
         )
         .unwrap();
         std::fs::write(
@@ -310,6 +345,15 @@ esac
         assert_eq!(row(&r, QuotaKind::User, 5000), (700, 0));
         assert_eq!(row(&r, QuotaKind::User, 5001), (10, 999));
         assert_eq!(row(&r, QuotaKind::Group, 6500), (42, 0));
+        // and the dataset as a whole
+        assert_eq!(
+            r.space,
+            Some(DatasetSpace {
+                used: 900,
+                available: 100,
+                snapshots: 0
+            })
+        );
         // enforcing: 5000 and 5002 get theirs, 5001 loses the stray one, the group had none
         let r = sync(&config, &order(true));
         assert_eq!((r.problem.as_str(), r.changed), ("", 3));
@@ -322,7 +366,7 @@ esac
         let mut bad = order(true);
         bad.dataset = "tank/DS; rm -rf /".into();
         let r = sync(&config, &bad);
-        assert!(r.rows.is_empty() && r.problem.contains("not a dataset name"));
+        assert!(r.rows.is_empty() && r.space.is_none() && r.problem.contains("not a dataset name"));
         let broken = QuotaConfig {
             command: Some("/nonexistent/ssh".into()),
             ..Default::default()

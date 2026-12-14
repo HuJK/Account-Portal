@@ -5,7 +5,7 @@ orgs / teams / groups / users, and a Linux client periodically pulls its team's
 snapshot and merges it into the local `passwd` / `shadow` / `group` /
 `authorized_keys` files.
 
-> English version of `DESIGN.md` (v0.23). The Chinese document is authoritative
+> English version of `DESIGN.md` (v0.24). The Chinese document is authoritative
 > when the two diverge.
 
 ---
@@ -235,9 +235,18 @@ DELETE /groups/{g}                               # whoever asked may withdraw th
 
 - `description`: what the project does and what data it will hold. The owner can change it later.
 - `quota`: bytes it may use; **0 = no limit**, left out it is **1 TiB**. A person's own user group gets 100 GiB, which only a team admin changes (§10.11).
-- **More than 1 TiB, or no limit, takes somebody's yes**: an admin creating the group may give it; in a team that reviews, a user may ask for any number and whoever approves may give another (`POST /groups/{g}/approve` with `{quota}`); in a team that does not, what a user creates gets 100 GiB at most and a team admin raises it later. Once it exists only a team admin changes the quota.
+- **More than 1 TiB, or no limit, takes somebody's yes**: an admin creating the group may give it; in a team that reviews, a user may ask for any number and whoever approves may give another (`POST /groups/{g}/approve` with `{quota}`); in a team that does not, what a user creates gets 1 TiB at most and a team admin raises it later. Once it exists only a team admin changes the quota.
 - **When rejected**: `status_reason` comes back to whoever asked on the group's page, under "my projects" on the overview and in the list of groups.
 - How the number reaches the NAS is in §10.11: it is the project's default limit on every mount point.
+
+**Who sees which groups (v0.24)**
+
+- A **private** project group is seen only by its owner, admins and members, and by whoever sees every group. Whoever has `groups.manage` or `groups.approve` sees every group: team admins and reviewers (deciding on a private request takes seeing it).
+- Anybody else does not find it on the list of groups; opening its page or its volumes by id answers 404, not giving away that it exists.
+- Groups of any other visibility (people's own user groups among them) are seen by everybody in the team, as before.
+- The usage page (§10.11) follows the same rule.
+- This is what the portal shows, not a secret: `/etc/group` on the nodes lists every group and its members (`getent group`), directory names on the NAS go by the directories' modes, and `ls -l` shows group names. Do not put what nobody may know into a group's name.
+- In a team that reviews new projects, the dialog for creating one says "Submit for review" on its button, and its text says it waits for a yes.
 
 ### 2.10 To do and notifications
 
@@ -2068,19 +2077,20 @@ Behind every mount point is a ZFS dataset (e.g. `MainPool/DS`). The portal keeps
 - **It covers the whole dataset**, not just the storage: old data outside the storage, in the same dataset, counts too. A limit on one directory is not possible unless that directory is a dataset of its own.
 - **Defaults are per mount point**: a default per user and a default per project group, `NULL` meaning no limit; a new mount point limits neither. Example: `/mnt/PoolA/DS` gives everybody 200 GB while `/mnt/PoolB/DS` limits nobody and only single projects or people are given limits. One person or project may have a limit of its own (including "none"); without one the default applies. New users and projects get the default.
 - **Three modes**: `observe` (the default) only reads what is used and what quota the NAS has, changing nothing; `enforce` sets the limits on the NAS, touching only those that differ; `off` neither reads nor sets. Start with `observe` to see what everybody uses before deciding: whoever is over cannot write once it is enforced, and the page says how many are over before the switch.
-- **Who sets what**: the dataset's name is the system admin's (like the mount point itself); mode, defaults and single limits are the team admin's. A team admin sees everybody's usage, others only their own and their projects', which the overview shows as well.
+- **Who sets what**: the dataset's name is the system admin's (like the mount point itself); mode, defaults and single limits are the team admin's. A team admin sees everybody's usage; others see their own and that of the groups they may see by §2.9 (v0.24, see "The usage page" below), and the overview shows them their own and their projects'.
 - **Nothing is installed on the NAS**: quotas cannot be set through NFS. `portal-agent jobs` goes to the NAS over ssh as an account that was delegated only quotas, and runs `zfs get` and `zfs set`: `zfs allow -u <account> userquota,groupquota,userused,groupused <dataset>`. An API key of TrueNAS Core is as good as root, so none is used. The account can do nothing else; the delegation lives in the pool, survives upgrades, and works on SCALE too. The agent's config names `ssh_user` and `ssh_key` in a `[quota]` section; a machine without it does not touch quotas.
 - **Syncing**: the portal is asked once a minute; a change is synced at once, otherwise usage is read every 5 minutes. Dataset names and ids are checked before they reach a command line (letters, digits and `_ . : -` only). A round that fails keeps the previous numbers and shows why on the page.
 - **ZFS quotas are not immediate**: they are settled every few seconds, so a little more may be written before writes are refused; on a node the user sees "Disk quota exceeded".
 
 ```
 GET    /mounts/{m}/quotas                        # {mount, all, rows: [{kind: user|group, id, name, label, xid, limit, own, used, on_nas}]}
-                                                 #   a team admin: everybody; others: themselves and their projects
+                                                 #   a team admin: everybody; others: themselves, and the groups they may see by §2.9 (a private one: its members)
+GET    /teams/{team}/usage                       # the same for every mount point of the team; mount also has space: {used, available, snapshots} (v0.24)
 PATCH  /mounts/{m}/quotas                        # {dataset?}: system admin; {mode?: off|observe|enforce, user_default?, group_default?}: team admin; bytes, null = no limit
 PUT    /mounts/{m}/quotas                        # {kind, id, limit?}: limit in bytes, null = none for this one, left out = back to the default; team admin
 GET    /me/quotas                                # what I use and may use on every mount point that has quotas
 GET    /sync/v1/quotas                           # a machine fetches what should be: [{mount_id, nfs_host, dataset, enforce, users: [{id, bytes}], groups}], 0 = no limit
-POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{kind, id, used, quota}], changed, problem}
+POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{kind, id, used, quota}], changed, problem, space?}
 ```
 
 **A project group's own limit (v0.19)**: a project's limit is, in this order: what was set for it on this mount point → the project group's own `quota` (§2.9, 1 TiB by default) → the mount point's default for all projects.
@@ -2095,6 +2105,22 @@ POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{k
 - A ZFS group quota counts every file with that gid in the dataset; a user group's gid is the user's primary group, so home and old folders count too. A dataset of homes usually counts people only; one of managed storage counts project groups and user groups. The portal does not know which dataset holds what: that is configuration.
 - **A user group gets 100 GiB by default**: when a user is made (by hand, by a registration or an import) the database gives their own group 100 GiB. **Only a team admin changes it** (on the group's page), not the user, so that nobody gives themselves room without limit.
 - A project group's default stays **1 TiB** (1 TB prefilled when it is created or approved).
+
+**The usage page, and the dataset as a whole (v0.24)**
+
+- **Where**: in the sidebar, every team has two items below it, "Project groups" and "Usage & quotas"; they are tabs of the team's page too. With three teams or fewer all are open, otherwise only the one being looked at.
+- **What it lists**: one part per mount point. First the dataset as a whole: used, size (used + available), available, and how much of it snapshots hold. Then each user (where users are counted) and each group, with usage and limit, largest first. Mount points without a dataset, or with quotas off, are listed too, saying that usage cannot be read there.
+- **Who sees what**:
+  - Groups follow the list of groups in §2.9: a private one only for its members and whoever manages or decides on groups.
+  - Other people's user groups are folded away until asked for; one's own always shows.
+  - Users: a team admin sees all of them, anybody else only themselves.
+  - The figures for the dataset as a whole are for everybody.
+- **The rest**: a team admin also sees what the listed rows add up to, and the rest of what the dataset uses after snapshots and that sum. The rest is files of uids / gids that are none of the listed ones, such as root or old gids the portal no longer has.
+- **Cost**:
+  - The page reads the numbers last reported from the database and never touches the NAS, however many people open it.
+  - The report itself is `zfs get userused@… / groupused@…`: ZFS keeps the usage of every uid / gid at all times, so reading it scans no files, and a few hundred ids take one ssh.
+  - The dataset as a whole is `zfs get used,available,usedbysnapshots`, plain properties that need nothing delegated; one more ssh per dataset every 5 minutes.
+  - The report gains `space`; when an older agent leaves it out, the last numbers stay.
 
 ---
 

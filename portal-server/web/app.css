@@ -89,6 +89,8 @@ p { margin: 0; }
 .nav a:hover { background: var(--sunken); text-decoration: none; }
 .nav a.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .nav a .hint { color: var(--faint); font-size: 12px; font-weight: 400; }
+.nav a.sub { padding: 4px 8px 4px 22px; font-size: 13px; color: var(--muted); }
+.nav a.sub.active { color: var(--accent); }
 .side-foot { margin-top: auto; padding: 10px 8px 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
 .side-foot .who { font-weight: 600; }
 .side-foot .who small { display: block; color: var(--muted); font-weight: 400; }
@@ -311,6 +313,10 @@ a.button.small { padding: 3px 10px; font-size: 13px; }
 .usage-fill { height: 100%; width: var(--pct, 0%); background: var(--accent); }
 .usage-fill.near { background: var(--warn); }
 .usage-fill.over { background: var(--danger); }
+.space { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.space-figures { font-variant-numeric: tabular-nums; }
+.space-figures strong { font-size: 18px; }
+.space-track { height: 10px; border-radius: 5px; margin-top: 0; }
 td.actions > * + * { margin-left: 6px; }
 .pre-wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
 

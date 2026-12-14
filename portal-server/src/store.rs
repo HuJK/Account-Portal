@@ -279,7 +279,8 @@ fn volume(r: &Row<'_>) -> rusqlite::Result<Volume> {
 }
 
 const MOUNT: &str = "id, team_id, nfs_host, nfs_path, dataset, quota_mode, quota_user_default, quota_group_default, \
-                     quota_seen_at, quota_problem, quota_users, quota_projects, quota_user_groups";
+                     quota_seen_at, quota_problem, quota_users, quota_projects, quota_user_groups, \
+                     space_used, space_available, space_snapshots";
 
 fn mount_point(r: &Row<'_>) -> rusqlite::Result<MountPoint> {
     let bytes = |v: Option<i64>| v.map(|b| b.max(0) as u64);
@@ -302,6 +303,14 @@ fn mount_point(r: &Row<'_>) -> rusqlite::Result<MountPoint> {
         quota_users: r.get(10)?,
         quota_projects: r.get(11)?,
         quota_user_groups: r.get(12)?,
+        space: match (bytes(r.get(13)?), bytes(r.get(14)?)) {
+            (Some(used), Some(available)) => Some(portal_types::quota::DatasetSpace {
+                used,
+                available,
+                snapshots: bytes(r.get(15)?).unwrap_or(0),
+            }),
+            _ => None,
+        },
     })
 }
 
@@ -1641,8 +1650,15 @@ impl Store for SqliteStore<'_> {
         mount: MountId,
         rows: &[portal_types::quota::QuotaUsage],
         problem: &str,
+        space: Option<portal_types::quota::DatasetSpace>,
         now: i64,
     ) -> Result<()> {
+        if let Some(s) = space {
+            self.exec(
+                "UPDATE mount_points SET space_used = ?2, space_available = ?3, space_snapshots = ?4 WHERE id = ?1",
+                params![mount.0, s.used as i64, s.available as i64, s.snapshots as i64],
+            )?;
+        }
         // A round that failed keeps the last numbers and only says why.
         if !rows.is_empty() || problem.is_empty() {
             self.exec("DELETE FROM quota_usage WHERE mount_id = ?1", [mount.0])?;

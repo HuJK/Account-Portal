@@ -604,7 +604,9 @@ impl VolumeService {
     /// Every volume of the group, archived ones included.
     pub fn list_for_group(cx: &Cx<'_>, actor: &Actor, group: GroupId) -> Result<Vec<Volume>> {
         let g = cx.store.group_get(group)?;
-        authorize(actor, Action::ViewTeam(cx.scope(g.team_id)?))?;
+        let scope = cx.scope(g.team_id)?;
+        authorize(actor, Action::ViewTeam(scope))?;
+        GroupService::check_visible(actor, scope, &g)?;
         cx.store.volumes_of_group(group)
     }
 

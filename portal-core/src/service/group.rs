@@ -121,14 +121,51 @@ impl GroupService {
         Ok(out)
     }
 
+    /// Whether the actor sees every group of the team, the private ones too: whoever
+    /// manages the team's groups or decides on new ones.
+    pub fn sees_all(actor: &Actor, scope: TeamScope) -> bool {
+        authorize(actor, Action::ManageGroups(scope)).is_ok() || authorize(actor, Action::ApproveGroups(scope)).is_ok()
+    }
+
+    /// A private group is seen by whoever is in it (owner, admin, member) and by those who
+    /// see every group; any other group by everybody in the team (DESIGN §2.9). `sees_all`
+    /// is [`Self::sees_all`], asked once for a whole list.
+    pub fn may_see(actor: &Actor, sees_all: bool, id: GroupId, private: bool) -> bool {
+        !private
+            || sees_all
+            || actor.owner_of.contains(&id)
+            || actor.admin_of.contains(&id)
+            || actor.member_of.contains(&id)
+    }
+
+    /// The groups of the team the actor may see.
     pub fn list(cx: &Cx<'_>, actor: &Actor, team: TeamId) -> Result<Vec<Group>> {
-        authorize(actor, Action::ViewTeam(cx.scope(team)?))?;
-        cx.store.group_list(team)
+        let scope = cx.scope(team)?;
+        authorize(actor, Action::ViewTeam(scope))?;
+        let all = Self::sees_all(actor, scope);
+        let mut groups = cx.store.group_list(team)?;
+        groups.retain(|g| Self::may_see(actor, all, g.id, g.visibility == Visibility::Private));
+        Ok(groups)
+    }
+
+    /// One the actor may not see is not there for them.
+    pub fn check_visible(actor: &Actor, scope: TeamScope, g: &Group) -> Result<()> {
+        if Self::may_see(
+            actor,
+            Self::sees_all(actor, scope),
+            g.id,
+            g.visibility == Visibility::Private,
+        ) {
+            Ok(())
+        } else {
+            Err(DomainError::NotFound(format!("group {}", g.id.0)))
+        }
     }
 
     pub fn get(cx: &Cx<'_>, actor: &Actor, id: GroupId) -> Result<GroupDetail> {
         let (group, _, scope) = Self::load(cx, id)?;
         authorize(actor, Action::ViewTeam(scope))?;
+        Self::check_visible(actor, scope, &group)?;
         let name = |id: UserId| cx.store.user_get(id).map(|u| u.username.as_str().to_string());
         let owner = match group.kind {
             GroupKind::User { user_id } => Some(name(user_id)?),

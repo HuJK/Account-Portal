@@ -435,6 +435,8 @@ pub struct MountPoint {
     pub quota_user_groups: bool,
     pub quota_seen_at: Option<i64>,
     pub quota_problem: String,
+    /// The dataset as a whole at the last report; `None`: not read yet.
+    pub space: Option<portal_types::quota::DatasetSpace>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

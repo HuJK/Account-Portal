@@ -4112,9 +4112,10 @@ async fn quotas() {
     );
     assert_eq!(row(&all, "lab-admin")["used"], Value::Null, "nothing reported about it");
     assert!(all["mount"]["quota_seen_at"].is_number());
+    // anybody else: of the users only themselves, and the groups the group list shows them
     let own = t.get(&q, &alice_s).await.ok().body;
     assert_eq!(own["all"], false);
-    assert_eq!(names(&own["rows"], "name"), ["alice", "proj"]);
+    assert_eq!(names(&own["rows"], "name"), ["alice", "lab-admin", "proj"]);
     assert_eq!(
         (
             row(&own, "alice")["limit"].clone(),
@@ -4182,10 +4183,13 @@ async fn quotas() {
             (6501, 1024 * GIB)
         ]
     );
-    // a person sees their own group's row; a limit for a user here is refused
+    // a person sees the groups the group list shows them, people's own groups among them
+    // (those are not private); a limit for a user here is refused
     let own = t.get(&q, &alice_s).await.ok().body;
-    assert_eq!(names(&own["rows"], "name"), ["alice", "proj"]);
+    assert_eq!(names(&own["rows"], "name"), ["alice", "bob", "lab-admin", "proj"]);
     assert_eq!(own["rows"][0]["personal"], true);
+    let mine = t.get("/api/v1/me/quotas", &alice_s).await.ok().body;
+    assert_eq!(names(&mine[0]["rows"], "name"), ["alice", "proj"], "only their own");
     t.put(&q, &team_admin, json!({ "kind": "user", "id": bob, "limit": GIB }))
         .await
         .is(404);
@@ -4198,6 +4202,116 @@ async fn quotas() {
     t.patch(&q, &team_admin, json!({ "mode": "off" })).await.ok();
     assert_eq!(t.get(orders, &machine).await.ok().body, json!([]));
     let _ = (alice, tree.storage, tree.lab, tree.dataset, tree.audio, tree.code);
+}
+
+/// A private project group (§2.9) is seen by whoever is in it and by those who look after the
+/// team's groups; for anybody else it is not there: not on the list, not by id, not its
+/// volumes, not on the usage page (§10.11), which also shows each dataset as a whole.
+#[tokio::test]
+async fn private_groups_and_usage() {
+    const GIB: u64 = 1 << 30;
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let (_, bob_s) = t.member(team, "bob").await;
+    let _tree = t.tree(team).await;
+    let machine = t.machine_token(team, "portal").await;
+    let rev = t.account("rev").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/roles/reviewer"),
+        &t.root,
+        json!({ "accounts": ["rev"] }),
+    )
+    .await
+    .ok();
+    let groups = format!("/api/v1/teams/{team}/groups");
+    let secret = t
+        .post(&groups, &alice_s, json!({ "name": "secret", "visibility": "private" }))
+        .await
+        .ok()
+        .id();
+    t.post(&groups, &alice_s, json!({ "name": "open" })).await.ok();
+    let sees = |v: &Value, name: &str| names(v, "name").iter().any(|n| n == name);
+
+    // alice is in it; bob is not; the reviewer and the system admin see every group
+    let list = t.get(&groups, &bob_s).await.ok().body;
+    assert!(sees(&list, "open") && sees(&list, "lab-admin") && !sees(&list, "secret"));
+    for who in [&alice_s, &rev, &t.root] {
+        assert!(sees(&t.get(&groups, who).await.ok().body, "secret"));
+        t.get(&format!("/api/v1/groups/{secret}"), who).await.ok();
+    }
+    t.get(&format!("/api/v1/groups/{secret}"), &bob_s).await.is(404);
+    t.get(&format!("/api/v1/groups/{secret}/volumes"), &bob_s).await.is(404);
+
+    // the usage page: every mount point, the measured ones with the dataset as a whole
+    let mounts = format!("/api/v1/teams/{team}/mounts");
+    let m = t
+        .post(&mounts, &t.root, json!({ "nfs_host": "10.0.0.7", "nfs_path": "/mnt" }))
+        .await
+        .is(201)
+        .id();
+    t.post(
+        &mounts,
+        &t.root,
+        json!({ "nfs_host": "10.0.0.7", "nfs_path": "/other" }),
+    )
+    .await
+    .is(201);
+    t.patch(
+        &format!("/api/v1/mounts/{m}/quotas"),
+        &t.root,
+        json!({ "dataset": "tank/DS", "users": false, "user_groups": true }),
+    )
+    .await
+    .ok();
+    let gid =
+        |name: &str, list: &Value| list.as_array().unwrap().iter().find(|g| g["name"] == name).unwrap()["gid"].clone();
+    let all = t.get(&groups, &t.root).await.ok().body;
+    let report = json!({ "rows": [
+        { "kind": "group", "id": gid("secret", &all), "used": 7 * GIB, "quota": 0 },
+        { "kind": "group", "id": gid("open", &all), "used": 3 * GIB, "quota": 0 } ],
+        "space": { "used": 900 * GIB, "available": 100 * GIB, "snapshots": 20 * GIB } });
+    t.post(&format!("/sync/v1/quotas/{m}"), &machine, report).await.is(204);
+    let usage = format!("/api/v1/teams/{team}/usage");
+    let u = t.get(&usage, &bob_s).await.ok().body;
+    assert_eq!(u.as_array().unwrap().len(), 2);
+    assert_eq!(
+        u[0]["mount"]["space"],
+        json!({ "used": 900 * GIB, "available": 100 * GIB, "snapshots": 20 * GIB })
+    );
+    assert_eq!(
+        (u[1]["mount"]["space"].clone(), u[1]["rows"].clone()),
+        (Value::Null, json!([]))
+    );
+    let shown = names(&u[0]["rows"], "name");
+    assert!(shown.contains(&"open".to_string()) && shown.contains(&"bob".to_string()));
+    assert!(!shown.contains(&"secret".to_string()));
+    let u = t.get(&usage, &alice_s).await.ok().body;
+    let row = u[0]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "secret")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (row["used"].clone(), row["private"].clone()),
+        (json!(7 * GIB), json!(true))
+    );
+    assert!(names(&t.get(&usage, &rev).await.ok().body[0]["rows"], "name").contains(&"secret".to_string()));
+
+    // once bob is in it, it is there for him too; nobody outside the team sees anything
+    t.put(
+        &format!("/api/v1/groups/{secret}/members"),
+        &alice_s,
+        json!({ "users": ["alice", "bob"] }),
+    )
+    .await
+    .ok();
+    assert!(sees(&t.get(&groups, &bob_s).await.ok().body, "secret"));
+    t.get(&format!("/api/v1/groups/{secret}/volumes"), &bob_s).await.ok();
+    let outsider = t.account("outsider").await;
+    t.get(&usage, &outsider).await.is(403);
 }
 
 /// Roles and project groups that wait for approval (§2.9, §3.1): a reviewer decides without

@@ -24,7 +24,7 @@ fn view(v: &QuotaView) -> Value {
         "rows": v.rows.iter().map(|r| json!({
             "kind": r.kind.as_str(), "id": r.subject, "name": r.name, "label": r.label, "xid": r.xid,
             "limit": r.limit, "own": r.own, "used": r.used, "on_nas": r.on_nas,
-            "personal": r.personal.is_some(),
+            "personal": r.personal.is_some(), "private": r.private,
         })).collect::<Vec<_>>(),
     })
 }
@@ -32,6 +32,17 @@ fn view(v: &QuotaView) -> Value {
 pub async fn get(State(app): State<AppRef>, headers: HeaderMap, Path(mount): Path<i64>) -> Api {
     app.read_as(&headers, move |cx, who| {
         Ok(Json(view(&QuotaService::view(cx, &who.actor, MountId(mount))?)))
+    })
+    .await
+}
+
+/// Every mount point of the team with the usage the asker may see (DESIGN §10.11).
+pub async fn team(State(app): State<AppRef>, headers: HeaderMap, Path(team): Path<i64>) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        Ok(Json(json!(QuotaService::team(cx, &who.actor, TeamId(team))?
+            .iter()
+            .map(view)
+            .collect::<Vec<_>>())))
     })
     .await
 }

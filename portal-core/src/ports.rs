@@ -354,6 +354,7 @@ pub trait Store {
         mount: MountId,
         rows: &[portal_types::quota::QuotaUsage],
         problem: &str,
+        space: Option<portal_types::quota::DatasetSpace>,
         now: i64,
     ) -> Result<()>;
 
