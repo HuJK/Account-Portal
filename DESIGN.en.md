@@ -2186,7 +2186,7 @@ POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{k
 - **Folding**: every mount point folds away under its title, leaving the address and the dataset as a whole. What is folded is remembered on this browser (localStorage), and a folded mount point loads no rows.
 - **Sums**: "what the listed rows add up to" and "the rest" are worked out by the server in the summary.
 - **The Quota settings page** pages the same way. Before switching to "enforce", how many are already above the default is counted by the server (`above`), so no list has to reach the browser whole.
-- **The project's page**: a project group's page (and a user group's) gains "Usage & quota": one row per mount point that counts it, with usage, limit, where the limit comes from (set for it on this mount point, the project's quota, or the mount point's default) and when it was reported; where a mount point only reads usage, it says the limit is not set on the NAS.
+- **The project's page**: a project group's page (and a user group's) gains "Usage & quota": one row per mount point that counts it, with usage, limit, where the limit comes from (set for it on this mount point, the project's quota, or the mount point's default) and when it was reported.
 - **Cost**: each request still works out the whole list from the database on the server and then takes one page of it; a few thousand groups take milliseconds, and only one page travels to the browser and gets drawn.
 
 ---

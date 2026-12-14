@@ -2330,7 +2330,7 @@ function groupUsagePanel(g, t, list) {
     : g.quota ? (g.kind === 'user' ? tr('群組的容量上限', 'the group\'s quota') : tr('專案的容量上限', 'the project\'s quota'))
       : tr('掛載點的預設', 'the mount point\'s default'));
   const rows = list.map(({ mount: m, row: r }) => h('tr', null,
-    h('td', null, mono(`${m.nfs_host}:${m.nfs_path}`), m.quota_mode === 'observe' ? h('div', { class: 'muted small' }, tr('只讀用量，上限沒有套用到 NAS', 'usage only; the limit is not set on the NAS')) : null),
+    h('td', null, mono(`${m.nfs_host}:${m.nfs_path}`)),
     h('td', null, usageBar(r.used, r.limit)),
     h('td', null, limitText(r.limit), h('div', { class: 'muted small' }, source(r))),
     h('td', { class: 'small muted' }, m.quota_seen_at ? fmtTime(m.quota_seen_at) : '—'),
