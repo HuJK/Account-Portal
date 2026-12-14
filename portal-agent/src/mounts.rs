@@ -86,14 +86,15 @@ fn helper_installed() -> bool {
 
 fn run(config: &StorageConfig, w: &Wanted) -> Result<(), String> {
     std::fs::create_dir_all(&w.target).map_err(|e| format!("create {}: {e}", w.target.display()))?;
-    let mut child = Command::new(&config.mount_command)
-        .args(["-t", "nfs", "-o", &config.mount_options, &w.source])
-        .arg(&w.target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("run {}: {e}", config.mount_command.display()))?;
+    let mut child = crate::fsx::spawn(
+        Command::new(&config.mount_command)
+            .args(["-t", "nfs", "-o", &config.mount_options, &w.source])
+            .arg(&w.target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped()),
+    )
+    .map_err(|e| format!("run {}: {e}", config.mount_command.display()))?;
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {

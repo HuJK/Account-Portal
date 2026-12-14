@@ -43,6 +43,19 @@ impl ImportMode {
     }
 }
 
+/// What a machine says when it asks for work with `POST /sync/v1/jobs/claim`. A machine does
+/// several jobs at a time (DESIGN §10.8).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobClaim {
+    /// The jobs it is doing right now. A job that is running on this machine and is not
+    /// listed was lost when the machine restarted, and is handed out again.
+    #[serde(default)]
+    pub running: Vec<i64>,
+    /// Its hands are full of repairs: only an import, which takes a moment, is welcome.
+    #[serde(default)]
+    pub imports_only: bool,
+}
+
 /// `POST /sync/v1/jobs/claim`: the job this machine is to do now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobOrder {

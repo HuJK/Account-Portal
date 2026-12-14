@@ -152,6 +152,8 @@ impl ImportService {
                         visibility: Default::default(),
                         gid: Some(g.gid),
                         owner: None,
+                        description: String::new(),
+                        quota: None,
                     },
                 )?;
                 out.created_groups.push(g.name.clone());

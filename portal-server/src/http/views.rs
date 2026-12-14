@@ -86,7 +86,9 @@ pub fn group(g: &Group) -> Value {
     json!({ "id": g.id.0, "team_id": g.team_id.0, "name": g.name.as_str(), "display_name": g.display_name,
             "visibility": g.visibility.as_str(),
             "gid": g.gid.0, "kind": kind, "owner_user_id": owner,
-            "status": g.status.as_str(), "status_reason": g.status_reason })
+            "status": g.status.as_str(), "status_reason": g.status_reason,
+            // 0: no limit
+            "description": g.description, "quota": g.quota.unwrap_or(0) })
 }
 
 pub fn group_detail(d: &GroupDetail) -> Value {

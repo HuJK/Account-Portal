@@ -385,6 +385,22 @@ impl FileLock {
     }
 }
 
+/// Starts a program. A file that was just written can still be open for writing in a process
+/// that is between fork and exec (every thread of this one forks), and the kernel does not
+/// run it meanwhile ("text file busy"): that passes in a moment, so try again.
+pub fn spawn(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
+    let mut tries = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};

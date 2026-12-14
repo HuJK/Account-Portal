@@ -71,7 +71,19 @@ pub struct DecideReq {
     reason: String,
 }
 
-pub async fn group_approve(State(app): State<AppRef>, headers: HeaderMap, Path(group): Path<i64>) -> Api {
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveReq {
+    /// Bytes the project gets instead of what was asked for; 0: no limit.
+    quota: Option<u64>,
+}
+
+pub async fn group_approve(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(group): Path<i64>,
+    Body(req): Body<ApproveReq>,
+) -> Api {
     app.write_as(&headers, move |cx, who| {
         Ok(Json(views::group(&GroupService::decide(
             cx,
@@ -79,6 +91,7 @@ pub async fn group_approve(State(app): State<AppRef>, headers: HeaderMap, Path(g
             GroupId(group),
             true,
             "",
+            req.quota,
         )?)))
     })
     .await
@@ -97,6 +110,7 @@ pub async fn group_reject(
             GroupId(group),
             false,
             &req.reason,
+            None,
         )?)))
     })
     .await

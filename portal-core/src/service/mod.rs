@@ -22,7 +22,7 @@ mod volume;
 
 pub use account::{AccountService, NewAccount};
 pub use auth::{AuthService, Login, SESSION_TTL};
-pub use group::{GroupDetail, GroupPatch, GroupService, NewGroup};
+pub use group::{GroupDetail, GroupPatch, GroupService, NewGroup, DEFAULT_GROUP_QUOTA};
 pub use import::ImportService;
 pub use job::{JobService, NewJobRequest, STALE_AFTER};
 pub use org::{NewTeam, OrgService, TeamPatch, TeamService};

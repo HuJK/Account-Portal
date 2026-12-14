@@ -5,7 +5,7 @@ orgs / teams / groups / users, and a Linux client periodically pulls its team's
 snapshot and merges it into the local `passwd` / `shadow` / `group` /
 `authorized_keys` files.
 
-> English version of `DESIGN.md` (v0.18). The Chinese document is authoritative
+> English version of `DESIGN.md` (v0.19). The Chinese document is authoritative
 > when the two diverge.
 
 ---
@@ -230,6 +230,14 @@ POST   /groups/{g}/approve                       # approve; takes groups.approve
 POST   /groups/{g}/reject                        # {reason?}: reject
 DELETE /groups/{g}                               # whoever asked may withdraw their own group while it is not approved
 ```
+
+**Description and quota (v0.19)**: every project group has two more fields, given when it is created and shown to whoever decides in the list of groups waiting for approval.
+
+- `description`: what the project does and what data it will hold. The owner can change it later.
+- `quota`: bytes it may use; **0 = no limit**, left out it is **1 TiB**. It means nothing for a person's own user group (their files count as theirs).
+- **More than 1 TiB, or no limit, takes somebody's yes**: an admin creating the group may give it; in a team that reviews, a user may ask for any number and whoever approves may give another (`POST /groups/{g}/approve` with `{quota}`); in a team that does not, what a user creates gets 1 TiB at most and a team admin raises it later. Once it exists only a team admin changes the quota.
+- **When rejected**: `status_reason` comes back to whoever asked on the group's page, under "my projects" on the overview and in the list of groups.
+- How the number reaches the NAS is in §10.11: it is the project's default limit on every mount point.
 
 ---
 
@@ -1933,6 +1941,13 @@ CREATE TABLE mount_points (                -- mount points; no foreign key to a 
 ) STRICT;
 ```
 
+**Several jobs at a time (v0.19)**: a machine does several jobs at once, and an import does not wait behind a repair.
+
+- Asking for work (`POST /sync/v1/jobs/claim`) the machine sends `{running: [ids it has in hand], imports_only}`: what it has in hand is not handed out again; a job that is running on that machine and is not listed was lost when the machine restarted, and is handed to it again.
+- Among the queued jobs **imports go first** (a rename, done in seconds); at most `[jobs] parallel` repairs run at a time (4 by default), and with that many in hand the machine asks for imports only.
+- **One repair walks with several threads** (`[jobs] repair_threads`, 8 by default): the time goes into waiting for the NAS, not into this machine's processors, so more threads than cores is right. The directories still to walk are one shared stack (deep first), kept as "parent + name" and not opened ahead, so a directory with a hundred thousand directories in it does not hold as many file descriptors. The rules are exactly those of the single thread, and symbolic links are still not followed.
+- A volume still has one job at a time, so two jobs never change the same volume.
+
 ### 10.9 Browsing and scale
 
 There may be thousands of projects, so no page and no API hands out the whole tree at once. Ordinary users start at Volumes in the sidebar and look at one level at a time, as in a file browser.
@@ -1998,6 +2013,12 @@ GET    /me/quotas                                # what I use and may use on eve
 GET    /sync/v1/quotas                           # a machine fetches what should be: [{mount_id, nfs_host, dataset, enforce, users: [{id, bytes}], groups}], 0 = no limit
 POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{kind, id, used, quota}], changed, problem}
 ```
+
+**A project group's own limit (v0.19)**: a project's limit is, in this order: what was set for it on this mount point → the project group's own `quota` (§2.9, 1 TiB by default) → the mount point's default for all projects.
+
+- The mount point's default for projects only applies where the project group's `quota` is 0 (no limit).
+- A ZFS group quota is counted per dataset, so "1 TiB" means 1 TiB on each mount point.
+- On upgrade the project groups there are get 1 TiB; a mount point in `observe` only shows it, so look at the Quota page for those already above it before switching to `enforce`.
 
 ---
 

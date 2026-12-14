@@ -262,6 +262,20 @@ function checkGroupId(id) {
     'The id may only use lower-case letters, digits, - and _, must start with a letter or _, at most 32 characters; fill in the id yourself if the name has no Latin letters'));
 }
 
+// What a project is for and how much it may use (DESIGN §2.9). In the forms the quota is in
+// GB and 0 means no limit; a new project gets 1 TB.
+const DEFAULT_QUOTA_GB = 1024;
+const quotaText = (bytes) => (bytes ? sizeText(bytes) : tr('不限', 'no limit'));
+const quotaBytes = (v) => {
+  const n = v == null || v === '' ? DEFAULT_QUOTA_GB : Number(v);
+  if (!Number.isFinite(n) || n < 0) throw new Error(tr('容量上限請填 GB 數，0 表示不限', 'Give the quota in GB; 0 means no limit'));
+  return Math.round(n * 1024 ** 3);
+};
+const descriptionField = (value = '') => ({ name: 'description', label: tr('用途說明', 'What it is for'), type: 'textarea', rows: 3, value, wide: true,
+  hint: tr('這個專案做什麼、要放哪些資料；審核的人會看到', 'What the project does and what data it will hold; whoever approves it reads this') });
+const quotaField = (bytes, hint) => ({ name: 'quota', label: tr('容量上限（GB）', 'Quota (GB)'), type: 'number',
+  value: bytes == null ? DEFAULT_QUOTA_GB : Math.round((bytes / 1024 ** 3) * 100) / 100,
+  hint: hint ?? tr('預設 1024（1 TB）；0 = 不限', 'Default 1024 (1 TB); 0 = no limit') });
 const GROUP_NAME_FIELDS = [
   { name: 'display_name', label: tr('名稱', 'Name'), required: true, wide: true, hint: tr('可以有大寫、空白、. 與中文', 'May contain capitals, spaces, . and non-Latin text') },
   { name: 'name', label: 'id', required: true, wide: true, hint: tr('節點上的群組名稱，建立後只有 team admin 能改。打名稱時自動產生，也可以自己改',
@@ -674,7 +688,8 @@ async function pageHome() {
         h('td', null, link(`/groups/${g.id}`, groupLabel(g)), g.display_name ? h('div', { class: 'muted small' }, mono(g.name)) : null),
         h('td', { class: 'num' }, g.gid),
         h('td', null, teams.get(teamId)?.name ?? ''),
-        h('td', null, role(g), ' ', statusBadge(g))));
+        h('td', null, role(g), ' ', statusBadge(g),
+          g.status === 'rejected' && g.status_reason ? h('div', { class: 'muted small' }, tr(`原因：${g.status_reason}`, `Reason: ${g.status_reason}`)) : null)));
     }
   }
 
@@ -719,7 +734,9 @@ async function pageHome() {
 }
 
 function createProject(teamId) {
-  const fields = [...GROUP_NAME_FIELDS];
+  const fields = [...GROUP_NAME_FIELDS, descriptionField(),
+    quotaField(null, tr('預設 1024（1 TB）；0 = 不限。超過 1 TB 或不限要有人同意：開啟審核的 team 由審核的人決定，其他 team 請先用 1 TB 建立，再請 team admin 調高',
+      'Default 1024 (1 TB); 0 = no limit. More than 1 TB, or no limit, takes somebody\'s yes: where projects are reviewed, whoever approves decides; elsewhere create it with 1 TB and ask a team admin to raise it'))];
   if (!teamId && me.users.length > 1) {
     fields.unshift({ name: 'team', label: 'Team', type: 'select', wide: true,
       options: me.users.map((u) => [u.team_id, teamCache.get(u.team_id)?.name ?? `#${u.team_id}`]) });
@@ -731,7 +748,8 @@ function createProject(teamId) {
     onSubmit: async (v) => {
       checkGroupId(v.name);
       const t = Number(v.team || teamId || me.users[0].team_id);
-      const g = await api('POST', `/teams/${t}/groups`, { name: v.name, display_name: v.display_name, visibility: v.visibility });
+      const g = await api('POST', `/teams/${t}/groups`, { name: v.name, display_name: v.display_name, visibility: v.visibility,
+        description: v.description || '', quota: quotaBytes(v.quota) });
       await loadMe();
       toast(g.status === 'pending' ? tr(`已送出 ${groupLabel(g)}，等待審核`, `${groupLabel(g)} was sent for approval`) : tr(`已建立專案 ${groupLabel(g)}`, `Created project ${groupLabel(g)}`));
       go(`/groups/${g.id}`);
@@ -1087,6 +1105,19 @@ function createUser(t) {
   });
 }
 
+/** Approving a project: what was asked for is shown, and the quota can be another. */
+function approveDialog(g) {
+  formDialog({
+    title: tr(`同意 ${groupLabel(g)}？`, `Approve ${groupLabel(g)}?`), columns: 1, submitText: tr('同意', 'Approve'),
+    intro: g.description ? tr(`用途說明：${g.description}`, `What it is for: ${g.description}`) : tr('申請人沒有填用途說明。', 'No description was given.'),
+    fields: [quotaField(g.quota, tr(`申請的是 ${quotaText(g.quota)}；可以改成別的數字，0 = 不限`, `${quotaText(g.quota)} was asked for; give another number if you like, 0 = no limit`))],
+    onSubmit: async (f) => {
+      await api('POST', `/groups/${g.id}/approve`, { quota: quotaBytes(f.quota) });
+      toast(tr(`已同意 ${groupLabel(g)}`, `Approved ${groupLabel(g)}`));
+      await refresh();
+    },
+  });
+}
 async function teamGroups(t, admin) {
   const [groups, users] = await Promise.all([api('GET', `/teams/${t.id}/groups`), api('GET', `/teams/${t.id}/users`)]);
   const names = new Map(users.map((u) => [u.id, u.username]));
@@ -1114,11 +1145,12 @@ async function teamGroups(t, admin) {
         ...GROUP_NAME_FIELDS,
         { name: 'gid', label: 'gid', type: 'number', placeholder: tr('自動', 'auto') },
         { name: 'owner', label: tr('Owner（username）', 'Owner (username)'), list: 'dl-users-' + t.id, placeholder: tr('可留空', 'optional') },
+        quotaField(null), descriptionField(),
       ],
       submitText: tr('建立', 'Create'),
       onSubmit: async (v) => {
         checkGroupId(v.name);
-        const body = { name: v.name, display_name: v.display_name, visibility: v.visibility };
+        const body = { name: v.name, display_name: v.display_name, visibility: v.visibility, description: v.description || '', quota: quotaBytes(v.quota) };
         if (v.gid != null) body.gid = v.gid;
         if (v.owner) body.owner = v.owner;
         const g = await api('POST', `/teams/${t.id}/groups`, body);
@@ -1133,12 +1165,13 @@ async function teamGroups(t, admin) {
   const waiting = groups.filter((g) => g.status === 'pending');
   const decide = can(t, 'groups.approve') && waiting.length ? panel(tr('等待審核的專案群組', 'Project groups waiting for approval'), { flush: true,
     sub: tr('同意之後才會同步到節點，也才能建立存放區', 'Only once approved are they synced to the nodes and able to get volumes') },
-    table([tr('專案群組', 'Project group'), 'gid', tr('申請人', 'Asked by'), ''], waiting.map((g) => h('tr', null,
-      h('td', null, link(`/groups/${g.id}`, groupLabel(g)), g.display_name ? h('div', { class: 'muted small' }, mono(g.name)) : null),
-      h('td', { class: 'num' }, g.gid),
+    table([tr('專案群組', 'Project group'), tr('申請人', 'Asked by'), tr('用途說明', 'What it is for'), { label: tr('容量上限', 'Quota'), class: 'num' }, ''], waiting.map((g) => h('tr', null,
+      h('td', null, link(`/groups/${g.id}`, groupLabel(g)), h('div', { class: 'muted small' }, g.display_name ? [mono(g.name), ' · '] : null, `gid ${g.gid}`)),
       h('td', null, names.get(g.owner_user_id) ?? '—'),
+      h('td', { class: 'pre-wrap' }, g.description || h('span', { class: 'faint' }, tr('（沒有填）', '(none given)'))),
+      h('td', { class: 'num' }, quotaText(g.quota)),
       h('td', { class: 'actions' },
-        h('button', { class: 'small primary', type: 'button', onclick: () => act(() => api('POST', `/groups/${g.id}/approve`, {}), tr(`已同意 ${groupLabel(g)}`, `Approved ${groupLabel(g)}`)) }, tr('同意', 'Approve')),
+        h('button', { class: 'small primary', type: 'button', onclick: () => approveDialog(g) }, tr('同意', 'Approve')),
         h('button', { class: 'small danger', type: 'button', onclick: () => formDialog({
           title: tr(`退回 ${groupLabel(g)}？`, `Reject ${groupLabel(g)}?`), columns: 1, submitText: tr('退回', 'Reject'), danger: true,
           fields: [{ name: 'reason', label: tr('原因（申請人看得到）', 'Reason (shown to whoever asked)'), wide: true }],
@@ -1522,6 +1555,8 @@ async function pageGroup(id) {
     h('dt', null, 'gid'), h('dd', null, g.gid),
     h('dt', null, tr('種類', 'Kind')), h('dd', null, isUserGroup ? tr(`${g.owner} 的 user group`, `user group of ${g.owner}`) : tr('專案群組', 'project group')),
     isUserGroup ? null : [h('dt', null, tr('可見度', 'Visibility')), h('dd', null, VISIBILITY[g.visibility] ?? g.visibility)],
+    isUserGroup ? null : [h('dt', null, tr('容量上限', 'Quota')), h('dd', null, quotaText(g.quota))],
+    isUserGroup || !g.description ? null : [h('dt', null, tr('用途說明', 'What it is for')), h('dd', { class: 'pre-wrap' }, g.description)],
     h('dt', null, 'Owner'), h('dd', null, g.owner || '—'),
     h('dt', null, 'Team'), h('dd', null, link(`/teams/${t.id}/groups`, t.name)));
 
@@ -1540,7 +1575,7 @@ async function pageGroup(id) {
       onConfirm: async () => { await api('DELETE', `/groups/${g.id}`); await loadMe(); toast(tr('已撤回', 'Withdrawn')); go('/'); },
     }) }, tr('撤回', 'Withdraw')) : null;
     const decide = can(t, 'groups.approve') ? [
-      h('button', { class: 'primary small', type: 'button', onclick: () => act(() => api('POST', `/groups/${g.id}/approve`, {}), tr('已同意', 'Approved')) }, tr('同意', 'Approve')),
+      h('button', { class: 'primary small', type: 'button', onclick: () => approveDialog(g) }, tr('同意', 'Approve')),
       g.status === 'pending' ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
         title: tr(`退回 ${groupLabel(g)}？`, `Reject ${groupLabel(g)}?`), columns: 1, submitText: tr('退回', 'Reject'), danger: true,
         fields: [{ name: 'reason', label: tr('原因（申請人看得到）', 'Reason (shown to whoever asked)'), wide: true }],
@@ -1581,9 +1616,10 @@ async function pageGroup(id) {
       fields: [
         { name: 'display_name', label: tr('名稱', 'Name'), value: g.display_name, hint: tr('可以有大寫、空白、. 與中文；留空就顯示 id', 'May contain capitals, spaces, . and non-Latin text; leave empty to show the id') },
         { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: g.visibility, options: VIS_OPTIONS, hint: VIS_HINT },
+        descriptionField(g.description),
       ],
       onSubmit: async (v) => {
-        await api('PATCH', `/groups/${g.id}`, { display_name: v.display_name, visibility: v.visibility });
+        await api('PATCH', `/groups/${g.id}`, { display_name: v.display_name, visibility: v.visibility, description: v.description || '' });
         await refresh();
         toast(tr('已儲存', 'Saved'));
       },
@@ -1598,9 +1634,14 @@ async function pageGroup(id) {
           { name: 'name', label: 'id', value: g.name, hint: tr('節點上的群組名稱；改了節點上的群組也會改名', 'The group name on the nodes; changing it renames the group on the nodes') },
           { name: 'gid', label: 'gid', type: 'number', value: g.gid },
           { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: g.visibility, options: VIS_OPTIONS, wide: true, hint: VIS_HINT },
+          quotaField(g.quota || 0, tr('這個專案在每個掛載點上最多能用多少；0 = 不限（改用掛載點給專案的預設）。掛載點上個別設定的優先',
+            'How much the project may use on each mount point; 0 = no limit (the mount point\'s default for projects applies instead). What is set for it on a mount point goes first')),
+          descriptionField(g.description),
         ],
         onSubmit: async (v) => {
           const patch = {};
+          if ((v.description || '') !== (g.description || '')) patch.description = v.description || '';
+          if (quotaBytes(v.quota ?? 0) !== (g.quota || 0)) patch.quota = quotaBytes(v.quota ?? 0);
           if (v.display_name !== (g.display_name || '')) patch.display_name = v.display_name;
           if (v.visibility !== g.visibility) patch.visibility = v.visibility;
           if (v.name !== g.name) { checkGroupId(v.name); patch.name = v.name; }
@@ -1836,7 +1877,8 @@ async function pageQuotas(mountId) {
           ['enforce', tr('套用：把下面的上限設到 NAS，超過的人會立刻不能寫入', 'Enforce: set the limits below on the NAS; whoever is over cannot write from then on')],
           ['off', tr('關閉：不讀也不設', 'Off: neither read nor set')]] },
         { name: 'user_default', label: tr('每人預設上限（GB）', 'Default per user (GB)'), value: gb(m.quota_user_default), placeholder: tr('不限', 'no limit'), hint: tr('留空 = 不限。個別的人可以在下表另外設', 'Empty = no limit. A person can be given another below') },
-        { name: 'group_default', label: tr('每個專案群組預設上限（GB）', 'Default per project group (GB)'), value: gb(m.quota_group_default), placeholder: tr('不限', 'no limit'), hint: tr('留空 = 不限', 'Empty = no limit') },
+        { name: 'group_default', label: tr('每個專案群組預設上限（GB）', 'Default per project group (GB)'), value: gb(m.quota_group_default), placeholder: tr('不限', 'no limit'),
+          hint: tr('留空 = 不限。只用在自己沒有設上限（0）的專案群組；專案群組自己的上限優先', 'Empty = no limit. Only for project groups without a quota of their own (0); a project\'s own quota goes first') },
       ].filter(Boolean),
       onSubmit: async (f) => {
         const patch = {};

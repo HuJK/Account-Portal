@@ -290,6 +290,8 @@ pub trait Store {
     fn role_bind(&mut self, role: &str, account: AccountId, team: TeamId, now: i64) -> Result<()>;
     fn role_unbind(&mut self, role: &str, account: AccountId, team: TeamId) -> Result<()>;
     fn group_set_status(&mut self, id: GroupId, status: GroupStatus, reason: &str) -> Result<()>;
+    /// Description and quota (`None`: no limit).
+    fn group_set_details(&mut self, id: GroupId, description: &str, quota: Option<u64>) -> Result<()>;
 
     // ---- mount points (DESIGN §10.8) ----------------------------------------------------
     fn mount_list(&self, team: TeamId) -> Result<Vec<MountPoint>>;
@@ -320,7 +322,16 @@ pub trait Store {
     fn job_open_of_volume(&self, volume: VolumeId) -> Result<Option<Job>>;
     /// What `worker` is to do next in `team`: a job it was already running (it restarted),
     /// one whose machine has not reported since `stale_before`, or the oldest queued one.
-    fn job_next(&self, team: TeamId, worker: TokenId, stale_before: i64) -> Result<Option<Job>>;
+    /// Never one of `skip` (what the worker has in hand); imports go before repairs, which
+    /// take long; `imports_only` leaves the repairs for later.
+    fn job_next(
+        &self,
+        team: TeamId,
+        worker: TokenId,
+        stale_before: i64,
+        skip: &[i64],
+        imports_only: bool,
+    ) -> Result<Option<Job>>;
     fn job_start(&mut self, id: JobId, worker: TokenId, now: i64) -> Result<()>;
     fn job_progress(&mut self, id: JobId, scanned: u64, changed: u64, now: i64) -> Result<()>;
     fn job_finish(

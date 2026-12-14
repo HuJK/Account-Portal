@@ -114,6 +114,11 @@ pub struct Group {
     pub status: GroupStatus,
     /// Why it was rejected.
     pub status_reason: String,
+    /// What the project is for, in its owner's words.
+    pub description: String,
+    /// Bytes the project may use on a dataset unless a mount point says otherwise
+    /// (DESIGN §10.11); `None`: no limit.
+    pub quota: Option<u64>,
 }
 
 /// Only an active group exists on the machines and can be given volumes. A pending one

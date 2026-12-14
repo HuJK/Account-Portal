@@ -1,7 +1,9 @@
 //! Work on the NAS for the portal (DESIGN §10.8): move an old directory into a volume, and
 //! bring group and modes of everything in a volume in line with its settings. One machine
 //! that has the NAS mounted and keeps root there runs `portal-agent jobs`; it asks the
-//! portal for work, does it through its own mount and reports how far it is.
+//! portal for work, does it through its own mount and reports how far it is. It does
+//! several jobs at a time, and a repair walks its directories with several threads: the
+//! time goes into waiting for the NAS.
 //!
 //! Like the rest of the agent this is root working where users can write, so every step is
 //! relative to a held directory and nothing follows a symbolic link (see `fsx`).
@@ -10,10 +12,12 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use portal_types::jobs::{rule_mode, ImportMode, JobAck, JobKind, JobOrder, JobReport, MAX_PROBLEMS};
+use portal_types::jobs::{rule_mode, ImportMode, JobAck, JobClaim, JobKind, JobOrder, JobReport, MAX_PROBLEMS};
 use portal_types::nodes::{NodeVolume, NodesSnapshot, StorageNodes};
 use portal_types::storage::{OtherMode, Rw, VolumeState};
 
@@ -24,6 +28,8 @@ use crate::storage::{components, parse_mountinfo, Mount};
 
 /// How often the portal is asked for work when there is none.
 const POLL: Duration = Duration::from_secs(5);
+/// How long a thread of a repair waits for the others to find it a directory.
+const TICK: Duration = Duration::from_millis(100);
 /// After a request that failed altogether.
 const BACKOFF: Duration = Duration::from_secs(30);
 /// How often a running job says how far it is; also how soon it hears it should stop.
@@ -73,6 +79,7 @@ impl<'a> Progress<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Rule {
     gid: u32,
     group_mode: Rw,
@@ -130,6 +137,7 @@ pub fn repair(
     mounts: &[Mount],
     volume: &str,
     require_nfs: bool,
+    threads: usize,
     p: &mut Progress<'_>,
 ) -> Result<()> {
     let host = host(storage)?;
@@ -148,85 +156,205 @@ pub fn repair(
     let dir = descend(open_mount(mount, require_nfs)?, rest)
         .with_context(|| format!("open the volume's directory {}", spell(&full)))?;
 
-    struct Frame {
-        dir: Dir,
-        names: Vec<OsString>,
-        rel: Vec<String>,
-        rule: Rule,
+    if !p.go_on() {
+        bail!("stopped on request");
     }
-    let frame = |dir: Dir, rel: Vec<String>, rule: Rule| -> io::Result<Frame> {
-        let names = dir.names()?;
-        Ok(Frame { dir, names, rel, rule })
+    let walk = Walk {
+        rules: &rules,
+        queue: Mutex::new(vec![Task {
+            at: At::Here(dir),
+            rel,
+            rule: Rule::of(top),
+        }]),
+        wake: Condvar::new(),
+        pending: AtomicUsize::new(1),
+        stop: AtomicBool::new(false),
+        scanned: AtomicU64::new(0),
+        changed: AtomicU64::new(0),
+        problems: Mutex::new((Vec::new(), 0)),
+        boss: std::thread::current(),
     };
-    let mut stack = vec![frame(dir, rel, Rule::of(top)).context("list the volume's directory")?];
-    while let Some(here) = stack.last_mut() {
-        let Some(name) = here.names.pop() else {
-            stack.pop();
-            continue;
-        };
-        if !p.go_on() {
-            bail!("stopped on request");
+    std::thread::scope(|scope| {
+        for _ in 0..threads.max(1) {
+            scope.spawn(|| walk.work());
         }
-        let mut rel = here.rel.clone();
-        rel.push(name.to_string_lossy().into_owned());
-        let shown = rel.join("/");
-        let entry = match here.dir.entry(&name) {
-            Ok(e) => e,
-            // Somebody removed it in the meantime.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                p.problem(format!("{shown}: {e}"));
-                continue;
+        // This thread tells the portal how far the others are, and hears when to stop.
+        loop {
+            p.report.scanned = walk.scanned.load(Ordering::Relaxed);
+            p.report.changed = walk.changed.load(Ordering::Relaxed);
+            if !p.go_on() {
+                walk.stop.store(true, Ordering::SeqCst);
+                walk.wake.notify_all();
+                break;
             }
-        };
-        p.report.scanned += 1;
-        // A volume of its own: its directory is the portal's to set, what is in it follows it.
-        let node = rules.get(&rel).filter(|_| entry.kind == Kind::Dir);
-        let below = match node {
-            Some(v) if v.state != VolumeState::Active => continue,
-            Some(v) => Rule::of(v),
-            None => {
-                let rule = &here.rule;
-                let regrouped = entry.meta.gid != rule.gid;
-                let fixed = || -> io::Result<bool> {
-                    if regrouped {
-                        entry.chgrp(rule.gid)?;
-                    }
-                    if !matches!(entry.kind, Kind::Dir | Kind::File) {
-                        return Ok(regrouped);
-                    }
-                    let want = rule_mode(
-                        entry.meta.mode,
-                        rule.group_mode,
-                        rule.other_mode,
-                        entry.kind == Kind::Dir,
-                    );
-                    // A change of group can take setuid and setgid away: set the mode after it.
-                    if want != entry.meta.mode || regrouped {
-                        entry.chmod(want)?;
-                    }
-                    Ok(regrouped || want != entry.meta.mode)
-                };
-                match fixed() {
-                    Ok(true) => p.report.changed += 1,
-                    Ok(false) => {}
-                    Err(e) => p.problem(format!("{shown}: {e}")),
-                }
-                Rule {
-                    gid: rule.gid,
-                    group_mode: rule.group_mode,
-                    other_mode: rule.other_mode,
-                }
+            if walk.pending.load(Ordering::SeqCst) == 0 {
+                break;
             }
-        };
-        if entry.kind == Kind::Dir {
-            match entry.into_dir().and_then(|d| frame(d, rel, below)) {
-                Ok(f) => stack.push(f),
-                Err(e) => p.problem(format!("{shown}: {e}")),
-            }
+            std::thread::park_timeout(TICK);
         }
+    });
+    p.report.scanned = walk.scanned.load(Ordering::Relaxed);
+    p.report.changed = walk.changed.load(Ordering::Relaxed);
+    let stopped = walk.stop.load(Ordering::SeqCst);
+    let (mut kept, more) = walk.problems.into_inner().unwrap_or_else(|e| e.into_inner());
+    // The threads find them in no particular order.
+    kept.sort();
+    for msg in kept {
+        p.problem(msg);
+    }
+    p.more += more;
+    if stopped {
+        bail!("stopped on request");
     }
     Ok(())
+}
+
+/// Where a directory still to be walked is.
+enum At {
+    /// The volume's own directory, already open.
+    Here(Dir),
+    /// By name in its parent. Kept by name, not open: a directory with very many
+    /// directories in it would otherwise hold as many descriptors.
+    Below(Arc<Dir>, OsString),
+}
+
+struct Task {
+    at: At,
+    /// Relative to the storage root.
+    rel: Vec<String>,
+    /// What goes for everything in it.
+    rule: Rule,
+}
+
+/// One repair, shared by its threads. The directories still to do are a stack, so the walk
+/// goes deep first and few directories stay open at a time.
+struct Walk<'a> {
+    rules: &'a BTreeMap<Vec<String>, &'a NodeVolume>,
+    queue: Mutex<Vec<Task>>,
+    wake: Condvar,
+    /// Directories waiting or being walked; none left means done.
+    pending: AtomicUsize,
+    stop: AtomicBool,
+    scanned: AtomicU64,
+    changed: AtomicU64,
+    /// The ones kept, and how many more there were.
+    problems: Mutex<(Vec<String>, u64)>,
+    /// The thread that reports, to be woken when the walk is over.
+    boss: std::thread::Thread,
+}
+
+impl Walk<'_> {
+    fn problem(&self, msg: String) {
+        let mut p = self.problems.lock().unwrap_or_else(|e| e.into_inner());
+        if p.0.len() < MAX_PROBLEMS {
+            p.0.push(msg);
+        } else {
+            p.1 += 1;
+        }
+    }
+
+    fn push(&self, task: Task) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).push(task);
+        self.wake.notify_one();
+    }
+
+    /// One thread: takes directories until there are none left or the job is to stop.
+    fn work(&self) {
+        loop {
+            let task = {
+                let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if self.stop.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) == 0 {
+                        return;
+                    }
+                    if let Some(task) = queue.pop() {
+                        break task;
+                    }
+                    queue = self.wake.wait_timeout(queue, TICK).unwrap_or_else(|e| e.into_inner()).0;
+                }
+            };
+            self.directory(task);
+            if self.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.wake.notify_all();
+                self.boss.unpark();
+            }
+        }
+    }
+
+    /// Everything in one directory; the directories in it go onto the stack.
+    fn directory(&self, task: Task) {
+        let opened = match task.at {
+            At::Here(dir) => Ok(dir),
+            At::Below(parent, name) => parent.entry(&name).and_then(|e| e.into_dir()),
+        };
+        let (dir, names) = match opened.and_then(|d| d.names().map(|names| (Arc::new(d), names))) {
+            Ok(listed) => listed,
+            // Somebody removed it in the meantime.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) => return self.problem(format!("{}: {e}", task.rel.join("/"))),
+        };
+        let rule = task.rule;
+        for name in names {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut rel = task.rel.clone();
+            rel.push(name.to_string_lossy().into_owned());
+            let entry = match dir.entry(&name) {
+                Ok(e) => e,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    self.problem(format!("{}: {e}", rel.join("/")));
+                    continue;
+                }
+            };
+            self.scanned.fetch_add(1, Ordering::Relaxed);
+            // A volume of its own: its directory is the portal's to set, what is in it follows it.
+            let node = self.rules.get(&rel).filter(|_| entry.kind == Kind::Dir);
+            let below = match node {
+                Some(v) if v.state != VolumeState::Active => continue,
+                Some(v) => Rule::of(v),
+                None => {
+                    let regrouped = entry.meta.gid != rule.gid;
+                    let fixed = || -> io::Result<bool> {
+                        if regrouped {
+                            entry.chgrp(rule.gid)?;
+                        }
+                        if !matches!(entry.kind, Kind::Dir | Kind::File) {
+                            return Ok(regrouped);
+                        }
+                        let want = rule_mode(
+                            entry.meta.mode,
+                            rule.group_mode,
+                            rule.other_mode,
+                            entry.kind == Kind::Dir,
+                        );
+                        // A change of group can take setuid and setgid away: set the mode after it.
+                        if want != entry.meta.mode || regrouped {
+                            entry.chmod(want)?;
+                        }
+                        Ok(regrouped || want != entry.meta.mode)
+                    };
+                    match fixed() {
+                        Ok(true) => {
+                            self.changed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(false) => {}
+                        Err(e) => self.problem(format!("{}: {e}", rel.join("/"))),
+                    }
+                    rule
+                }
+            };
+            if entry.kind == Kind::Dir {
+                self.push(Task {
+                    at: At::Below(dir.clone(), name),
+                    rel,
+                    rule: below,
+                });
+            }
+        }
+    }
 }
 
 /// What an import moves.
@@ -386,7 +514,7 @@ fn execute(config: &Config, client: &Client, order: &JobOrder) {
         let mounts = parse_mountinfo(&table);
         let nfs = config.storage.require_nfs;
         match order.kind {
-            JobKind::Repair => repair(storage, &mounts, &order.path, nfs, &mut p),
+            JobKind::Repair => repair(storage, &mounts, &order.path, nfs, config.jobs.repair_threads, &mut p),
             JobKind::Import => {
                 let source = order.source.as_deref().context("the order names no source")?;
                 {
@@ -528,12 +656,37 @@ pub fn run(config: &Config, once: bool) -> Result<()> {
         retry_at: None,
         said: Vec::new(),
     };
+    // The jobs in hand, each on a thread of its own.
+    let mut running: Vec<(i64, JobKind, std::thread::JoinHandle<()>)> = Vec::new();
     loop {
         if config.storage.provision || config.storage.automount {
             provisioner.look(config, &client);
         }
-        match client.post::<_, JobOrder>("/sync/v1/jobs/claim", &serde_json::json!({})) {
-            Ok(Posted::Ok(order)) => execute(config, &client, &order),
+        running.retain(|(_, _, thread)| !thread.is_finished());
+        let repairs = running
+            .iter()
+            .filter(|(_, kind, _)| matches!(kind, JobKind::Repair))
+            .count();
+        let ask = JobClaim {
+            running: running.iter().map(|(id, _, _)| *id).collect(),
+            // An import is a rename and never waits behind the repairs.
+            imports_only: repairs >= config.jobs.parallel.max(1),
+        };
+        match client.post::<_, JobOrder>("/sync/v1/jobs/claim", &ask) {
+            Ok(Posted::Ok(order)) if once => execute(config, &client, &order),
+            Ok(Posted::Ok(order)) => {
+                let (id, kind) = (order.id, order.kind);
+                let config = config.clone();
+                let thread = std::thread::spawn(move || match Client::new(&config) {
+                    Ok(client) => execute(&config, &client, &order),
+                    Err(e) => {
+                        log(format!("job {}: {e:#}", order.id));
+                        // Unstarted, it is handed out again; not at once.
+                        std::thread::sleep(BACKOFF);
+                    }
+                });
+                running.push((id, kind, thread));
+            }
             Ok(_) if once => return Ok(()),
             Ok(_) => std::thread::sleep(POLL),
             Err(e) if once => return Err(e),
@@ -677,7 +830,7 @@ mod tests {
             ),
         ]);
         let mut p = Progress::new(|_| true);
-        repair(&list, &mounts(&tmp), "Dataset/Audio/AVSR", false, &mut p).unwrap();
+        repair(&list, &mounts(&tmp), "Dataset/Audio/AVSR", false, 4, &mut p).unwrap();
         assert_eq!(p.report.problems, Vec::<String>::new());
         assert_eq!(st(&vol.join("old")), (0, 6501, 0o2775));
         assert_eq!(st(&vol.join("old/clip.wav")), (5000, 6501, 0o664), "the owner stays");
@@ -696,12 +849,12 @@ mod tests {
 
         // again: everything is right already
         let mut p = Progress::new(|_| true);
-        repair(&list, &mounts(&tmp), "Dataset/Audio/AVSR", false, &mut p).unwrap();
+        repair(&list, &mounts(&tmp), "Dataset/Audio/AVSR", false, 4, &mut p).unwrap();
         assert_eq!((p.report.scanned, p.report.changed), (11, 0));
         // not a volume, or an archived one
         let mut p = Progress::new(|_| true);
-        assert!(repair(&list, &mounts(&tmp), "Dataset/Audio", false, &mut p).is_err());
-        assert!(repair(&list, &mounts(&tmp), "Dataset/Audio/AVSR/gone", false, &mut p).is_err());
+        assert!(repair(&list, &mounts(&tmp), "Dataset/Audio", false, 4, &mut p).is_err());
+        assert!(repair(&list, &mounts(&tmp), "Dataset/Audio/AVSR/gone", false, 4, &mut p).is_err());
     }
 
     #[test]
@@ -818,6 +971,45 @@ mod tests {
         .is_err());
     }
 
+    /// Many directories, several threads: everything is looked at once and set right.
+    #[test]
+    fn a_repair_walks_wide_and_deep() {
+        let tmp = Tmp::new("wide");
+        let vol = tmp.path("ds/Managed/Code/Wide");
+        // SAFETY: plain system call.
+        let gid = unsafe { libc::getegid() };
+        let mut files = Vec::new();
+        for a in 0..7 {
+            for b in 0..6 {
+                for f in 0..5 {
+                    let file = vol.join(format!("d{a}/s{b}/deeper/f{f}"));
+                    put(&file, 0o600, gid);
+                    files.push(file);
+                }
+            }
+        }
+        let list = storage(vec![volume(
+            1,
+            "Code/Wide",
+            gid,
+            Rw::Rw,
+            OtherMode::Ro,
+            VolumeState::Active,
+        )]);
+        for threads in [1, 8] {
+            let mut p = Progress::new(|_| true);
+            repair(&list, &mounts(&tmp), "Code/Wide", false, threads, &mut p).unwrap();
+            // 7 + 7 * 6 directories twice over (s*, deeper), and the files
+            assert_eq!(p.report.scanned, 7 + 42 + 42 + 210);
+            assert_eq!(p.report.problems, Vec::<String>::new());
+            // the second time round there is nothing left to change
+            assert_eq!(p.report.changed == 0, threads == 8);
+        }
+        for file in &files {
+            assert_eq!(st(file).2 & 0o777, 0o664, "{}", file.display());
+        }
+    }
+
     #[test]
     fn a_job_stops_when_told() {
         let tmp = Tmp::new("stop");
@@ -835,7 +1027,7 @@ mod tests {
         )]);
         let mut p = Progress::new(|_| false);
         p.last = Instant::now() - REPORT_EVERY;
-        let e = repair(&list, &mounts(&tmp), "Code/AVSR", false, &mut p).unwrap_err();
+        let e = repair(&list, &mounts(&tmp), "Code/AVSR", false, 4, &mut p).unwrap_err();
         assert_eq!(e.to_string(), "stopped on request");
         assert_eq!(p.report.scanned, 0);
     }

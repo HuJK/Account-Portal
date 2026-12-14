@@ -209,7 +209,9 @@ impl QuotaService {
                     g.name.as_str().to_string(),
                     label,
                     g.gid.0,
-                    mount.quota_group_default,
+                    // What the project was given goes before what the mount point gives
+                    // every project.
+                    g.quota.or(mount.quota_group_default),
                 );
             }
         }

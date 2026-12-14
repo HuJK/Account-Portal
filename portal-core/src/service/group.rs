@@ -24,15 +24,48 @@ pub struct NewGroup {
     pub gid: Option<u32>,
     /// Username. Admins only; a user creating a project owns it.
     pub owner: Option<String>,
+    /// What the project is for; whoever approves it reads this.
+    pub description: String,
+    /// Bytes the project may use: `None` is the default ([`DEFAULT_GROUP_QUOTA`]), 0 no
+    /// limit. More than the default, or no limit, is for an admin to give, or for whoever
+    /// approves the project to see and decide.
+    pub quota: Option<u64>,
+}
+
+/// What a new project may use when nobody says: 1 TiB.
+pub const DEFAULT_GROUP_QUOTA: u64 = 1 << 40;
+/// Longest description in bytes.
+const MAX_DESCRIPTION: usize = 2000;
+
+fn description(raw: &str) -> Result<String> {
+    let v = raw.trim().to_string();
+    if v.len() > MAX_DESCRIPTION || v.chars().any(|c| c.is_control() && c != '\n') {
+        return invalid(format!(
+            "the description may have at most {MAX_DESCRIPTION} bytes and no control characters"
+        ));
+    }
+    Ok(v)
+}
+
+/// 0 is how a form says "no limit".
+fn quota(bytes: u64) -> Result<Option<u64>> {
+    match bytes {
+        0 => Ok(None),
+        b if b < (1 << 20) => invalid("a quota below 1 MiB would only lock the project out; 0 means no limit"),
+        b => Ok(Some(b)),
+    }
 }
 
 #[derive(Default)]
 pub struct GroupPatch {
     pub name: Option<String>,
     pub gid: Option<u32>,
-    /// The owner may change these two as well; name and gid are admin only.
+    /// The owner may change these as well; name and gid are admin only.
     pub display_name: Option<String>,
     pub visibility: Option<Visibility>,
+    pub description: Option<String>,
+    /// Bytes, 0 for no limit. Admins only: an owner does not raise their own quota.
+    pub quota: Option<u64>,
 }
 
 /// Longest display name in bytes: 100 CJK characters.
@@ -175,9 +208,22 @@ impl GroupService {
         }
         // Somebody's own project waits for approval where the team asks for that; one an
         // admin creates is approved by being created (DESIGN §2.9).
-        if join.is_some() && team.group_approval {
+        let waits = join.is_some() && team.group_approval;
+        if waits {
             cx.store.group_set_status(id, GroupStatus::Pending, "")?;
         }
+        let limit = match new.quota {
+            None => Some(DEFAULT_GROUP_QUOTA),
+            Some(bytes) => quota(bytes)?,
+        };
+        // More than everybody gets takes somebody to say yes: an admin creating it, or
+        // whoever approves it.
+        if join.is_some() && !waits && limit.is_none_or(|b| b > DEFAULT_GROUP_QUOTA) {
+            return invalid(
+                "more than 1 TB (or no limit) is for a team admin to give: create the project with 1 TB and ask them to raise it",
+            );
+        }
+        cx.store.group_set_details(id, &description(&new.description)?, limit)?;
         cx.audit(
             actor,
             AuditScope::Team(scope),
@@ -194,6 +240,38 @@ impl GroupService {
         let (group, team, scope) = Self::load(cx, id)?;
         if matches!(group.kind, GroupKind::User { .. }) {
             return invalid("a user group takes its name and gid from its user");
+        }
+        if let Some(raw) = &patch.description {
+            authorize(actor, Action::EditGroupAdmins { scope, group: id })?;
+            let text = description(raw)?;
+            if text != group.description {
+                cx.store.group_set_details(id, &text, group.quota)?;
+            }
+        }
+        if let Some(bytes) = patch.quota {
+            authorize(actor, Action::ManageGroups(scope))?;
+            let limit = quota(bytes)?;
+            if limit != group.quota {
+                let text = cx.store.group_get(id)?.description;
+                cx.store.group_set_details(id, &text, limit)?;
+                cx.audit(
+                    actor,
+                    AuditScope::Team(scope),
+                    "group.set_quota",
+                    Self::target(&team, group.name.as_str()),
+                    json!({ "quota": limit }),
+                )?;
+            }
+        }
+        // Only those two: done. A patch that names nothing goes on to where it is refused
+        // or allowed like a rename.
+        if (patch.description.is_some() || patch.quota.is_some())
+            && patch.name.is_none()
+            && patch.gid.is_none()
+            && patch.display_name.is_none()
+            && patch.visibility.is_none()
+        {
+            return cx.store.group_get(id);
         }
         // Display name and visibility are the owner's to choose; renaming on the machines is not.
         if patch.display_name.is_some() || patch.visibility.is_some() {
@@ -343,13 +421,24 @@ impl GroupService {
     /// (§10.6 invariant 2).
     /// Approves or rejects a project group that waits for approval (DESIGN §2.9). A
     /// rejected one can still be approved; an active one is not taken back this way.
-    pub fn decide(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, approve: bool, reason: &str) -> Result<Group> {
+    pub fn decide(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        id: GroupId,
+        approve: bool,
+        reason: &str,
+        grant: Option<u64>,
+    ) -> Result<Group> {
         let (group, team, scope) = Self::load(cx, id)?;
         authorize(actor, Action::ApproveGroups(scope))?;
         let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
         check_text("reason", &reason, 500)?;
         match (group.status, approve) {
             (GroupStatus::Pending | GroupStatus::Rejected, true) => {
+                // Whoever approves may give another quota than was asked for.
+                if let Some(bytes) = grant {
+                    cx.store.group_set_details(id, &group.description, quota(bytes)?)?;
+                }
                 cx.store.group_set_status(id, GroupStatus::Active, "")?
             }
             (GroupStatus::Pending, false) => cx.store.group_set_status(id, GroupStatus::Rejected, &reason)?,
@@ -360,7 +449,7 @@ impl GroupService {
             AuditScope::Team(scope),
             if approve { "group.approve" } else { "group.reject" },
             Self::target(&team, group.name.as_str()),
-            json!({ "reason": reason }),
+            json!({ "reason": reason, "quota": grant }),
         )?;
         cx.store.group_get(id)
     }

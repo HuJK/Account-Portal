@@ -11,7 +11,7 @@ use portal_core::entity::{JobId, MachineToken, TeamId};
 use portal_core::ports::Store;
 use portal_core::service::{Cx, JobService, SyncService, TokenService};
 use portal_core::DomainError;
-use portal_types::jobs::{JobAck, JobReport};
+use portal_types::jobs::{JobAck, JobClaim, JobReport};
 use serde::Serialize;
 
 use super::{bearer, Api, AppRef, Body};
@@ -82,12 +82,12 @@ fn machine(cx: &Cx<'_>, headers_token: Option<String>) -> Result<MachineToken, D
 }
 
 /// The next job for this machine, now running on it; 204 when there is none.
-pub async fn job_claim(State(app): State<AppRef>, headers: HeaderMap) -> Api<Response> {
+pub async fn job_claim(State(app): State<AppRef>, headers: HeaderMap, Body(ask): Body<JobClaim>) -> Api<Response> {
     let token = bearer(&headers);
     let order = app
         .write(move |cx| {
             let machine = machine(cx, token)?;
-            JobService::claim(cx, &machine)
+            JobService::claim(cx, &machine, &ask)
         })
         .await?;
     Ok(match order {

@@ -229,6 +229,10 @@ pub struct NewGroupReq {
     display_name: String,
     #[serde(default)]
     visibility: Visibility,
+    #[serde(default)]
+    description: String,
+    /// Bytes; 0: no limit; left out: 1 TiB.
+    quota: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -262,6 +266,8 @@ fn create(
             visibility: g.visibility,
             gid: None,
             owner: None,
+            description: g.description,
+            quota: g.quota,
         }),
         (None, None) => GroupChoice::Default,
     };

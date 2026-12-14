@@ -151,7 +151,7 @@ fn user(r: &Row<'_>) -> rusqlite::Result<User> {
 }
 
 const GROUP: &str = "id, team_id, name, gid, kind, user_id, owner_user_id, display_name, visibility, status, \
-                     status_reason";
+                     status_reason, description, quota_bytes";
 
 fn group(r: &Row<'_>) -> rusqlite::Result<Group> {
     let kind: String = r.get(4)?;
@@ -176,6 +176,8 @@ fn group(r: &Row<'_>) -> rusqlite::Result<Group> {
             _ => return Err(corrupt("group status")),
         },
         status_reason: r.get(10)?,
+        description: r.get(11)?,
+        quota: r.get::<_, Option<i64>>(12)?.map(|b| b.max(0) as u64),
     })
 }
 
@@ -1381,6 +1383,14 @@ impl Store for SqliteStore<'_> {
         )
         .map(drop)
     }
+    fn group_set_details(&mut self, id: GroupId, description: &str, quota: Option<u64>) -> Result<()> {
+        self.exec_one(
+            "UPDATE groups SET description = ?2, quota_bytes = ?3 WHERE id = ?1 AND kind = 'normal'",
+            params![id.0, description, quota.map(|b| b as i64)],
+            "group",
+            id.0,
+        )
+    }
     fn group_set_status(&mut self, id: GroupId, status: GroupStatus, reason: &str) -> Result<()> {
         self.exec_one(
             "UPDATE groups SET status = ?2, status_reason = ?3 WHERE id = ?1 AND kind = 'normal'",
@@ -1538,14 +1548,24 @@ impl Store for SqliteStore<'_> {
         .optional()
         .map_err(db)
     }
-    fn job_next(&self, team: TeamId, worker: TokenId, stale_before: i64) -> Result<Option<Job>> {
+    fn job_next(
+        &self,
+        team: TeamId,
+        worker: TokenId,
+        stale_before: i64,
+        skip: &[i64],
+        imports_only: bool,
+    ) -> Result<Option<Job>> {
+        // Numbers only, so they can stand in the statement itself.
+        let skip = skip.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         self.one(
             &format!(
                 "SELECT {JOB} FROM volume_jobs WHERE team_id = ?1 AND (status = 'queued' OR (status = 'running' \
                  AND (worker_token_id = ?2 OR worker_token_id IS NULL OR coalesce(heartbeat_at, 0) < ?3))) \
-                 ORDER BY status = 'queued', id LIMIT 1"
+                 AND id NOT IN ({skip}) AND (?4 = 0 OR kind = 'import') \
+                 ORDER BY status = 'queued', kind = 'repair', id LIMIT 1"
             ),
-            params![team.0, worker.0, stale_before],
+            params![team.0, worker.0, stale_before, imports_only],
             job,
         )
         .optional()

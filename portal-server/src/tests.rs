@@ -3891,7 +3891,7 @@ async fn quotas() {
         .post(
             &format!("/api/v1/teams/{team}/groups"),
             &alice_s,
-            json!({ "name": "proj" }),
+            json!({ "name": "proj", "quota": 50u64 << 30 }),
         )
         .await
         .ok()
@@ -3981,7 +3981,9 @@ async fn quotas() {
     );
     assert_eq!(
         o[0]["groups"],
-        json!([{ "id": 6500, "bytes": 0 }, { "id": 6501, "bytes": 1024 * GIB }])
+        // lab-admin: the 1 TiB a project gets; proj asked for 50 GiB, but what was set for
+        // it on this mount point goes first
+        json!([{ "id": 6500, "bytes": 1024 * GIB }, { "id": 6501, "bytes": 1024 * GIB }])
     );
     t.patch(&q, &team_admin, json!({ "mode": "enforce" })).await.ok();
     assert_eq!(t.get(orders, &machine).await.ok().body[0]["enforce"], true);
@@ -4225,6 +4227,197 @@ async fn roles_and_group_approval() {
         .ok();
     t.get(&groups, &rev).await.is(403);
     let _ = (tree.storage, tree.lab, tree.dataset, tree.audio);
+}
+
+/// A project says what it is for and how much it may use (§2.9): 1 TiB unless asked
+/// otherwise, more only from an admin or from whoever approves it; 0 is no limit.
+#[tokio::test]
+async fn group_description_and_quota() {
+    const TIB: u64 = 1 << 40;
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let (_, bob_s) = t.member(team, "bob").await;
+    let rev = t.account("rev").await;
+    let groups = format!("/api/v1/teams/{team}/groups");
+
+    let plain = t.post(&groups, &alice_s, json!({ "name": "plain" })).await.ok();
+    assert_eq!(
+        (&plain.body["quota"], &plain.body["description"]),
+        (&json!(TIB), &json!(""))
+    );
+    // more than everybody gets is not one's own to take
+    t.post(&groups, &alice_s, json!({ "name": "big", "quota": 2 * TIB }))
+        .await
+        .is(422);
+    t.post(&groups, &alice_s, json!({ "name": "big", "quota": 0 }))
+        .await
+        .is(422);
+    let small = t
+        .post(
+            &groups,
+            &alice_s,
+            json!({ "name": "small", "quota": 100u64 << 30, "description": "  speech models\n" }),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        (&small.body["quota"], &small.body["description"]),
+        (&json!(100u64 << 30), &json!("speech models"))
+    );
+    let free = t
+        .post(&groups, &t.root, json!({ "name": "free", "quota": 0 }))
+        .await
+        .ok();
+    assert_eq!(free.body["quota"], 0);
+    // a person's own group has none
+    let all = t.get(&groups, &alice_s).await.ok().body;
+    let own = all.as_array().unwrap().iter().find(|g| g["name"] == "alice").unwrap();
+    assert_eq!(own["quota"], 0);
+
+    // the owner says what it is for; how much is the admin's to say
+    let one = format!("/api/v1/groups/{}", small.id());
+    let r = t
+        .patch(&one, &alice_s, json!({ "description": "new words" }))
+        .await
+        .ok();
+    assert_eq!(
+        (&r.body["description"], &r.body["quota"]),
+        (&json!("new words"), &json!(100u64 << 30))
+    );
+    t.patch(&one, &alice_s, json!({ "quota": 0 })).await.is(403);
+    t.patch(&one, &bob_s, json!({ "description": "x" })).await.is(403);
+    t.patch(&one, &bob_s, json!({})).await.is(403);
+    t.patch(&one, &t.root, json!({ "quota": 5 })).await.is(422);
+    let r = t.patch(&one, &t.root, json!({ "quota": 3 * TIB })).await.ok();
+    assert_eq!(
+        (&r.body["description"], &r.body["quota"]),
+        (&json!("new words"), &json!(3 * TIB))
+    );
+    assert_eq!(
+        t.patch(&one, &t.root, json!({ "quota": 0 })).await.ok().body["quota"],
+        0
+    );
+
+    // where projects are reviewed, one may ask for more: whoever decides sees what for and
+    // how much, and may give something else
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "group_approval": true }),
+    )
+    .await
+    .ok();
+    t.put(
+        &format!("/api/v1/teams/{team}/roles/reviewer"),
+        &t.root,
+        json!({ "accounts": ["rev"] }),
+    )
+    .await
+    .ok();
+    let huge = t
+        .post(
+            &groups,
+            &bob_s,
+            json!({ "name": "huge", "quota": 10 * TIB, "description": "video corpus" }),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        (&huge.body["status"], &huge.body["quota"]),
+        (&json!("pending"), &json!(10 * TIB))
+    );
+    let seen = t.get(&groups, &rev).await.ok().body;
+    let seen = seen.as_array().unwrap().iter().find(|g| g["name"] == "huge").unwrap();
+    assert_eq!(
+        (&seen["description"], &seen["quota"]),
+        (&json!("video corpus"), &json!(10 * TIB))
+    );
+    let r = t
+        .post(
+            &format!("/api/v1/groups/{}/approve", huge.id()),
+            &rev,
+            json!({ "quota": 4 * TIB }),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        (&r.body["status"], &r.body["quota"]),
+        (&json!("active"), &json!(4 * TIB))
+    );
+
+    // rejected: whoever asked sees why, in the list as well
+    let no = t
+        .post(&groups, &bob_s, json!({ "name": "nope", "quota": 0 }))
+        .await
+        .ok()
+        .id();
+    t.post(
+        &format!("/api/v1/groups/{no}/reject"),
+        &rev,
+        json!({ "reason": "say what for" }),
+    )
+    .await
+    .ok();
+    let mine = t.get(&groups, &bob_s).await.ok().body;
+    let mine = mine.as_array().unwrap().iter().find(|g| g["name"] == "nope").unwrap();
+    assert_eq!(
+        (&mine["status"], &mine["status_reason"]),
+        (&json!("rejected"), &json!("say what for"))
+    );
+}
+
+/// A machine does several jobs at a time (§10.8): it says which it has in hand, an import
+/// goes before a repair, and with its hands full of repairs it still takes imports.
+#[tokio::test]
+async fn jobs_side_by_side() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let tree = t.tree(team).await;
+    let machine = t.machine_token(team, "portal").await;
+    let proj = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &alice_s,
+            json!({ "name": "proj" }),
+        )
+        .await
+        .ok()
+        .id();
+    let mut vols = Vec::new();
+    for name in ["A", "B", "C"] {
+        vols.push(
+            t.volume(&tree.code, &alice_s, json!({ "name": name, "group": proj }))
+                .await,
+        );
+    }
+    let job = |v: i64, body: Value| {
+        let (t, at) = (&t, format!("/api/v1/volumes/{v}/jobs"));
+        async move { t.post(&at, &t.root, body).await.ok().id() }
+    };
+    let claim = "/sync/v1/jobs/claim";
+    let ra = job(vols[0], json!({ "kind": "repair" })).await;
+    let rb = job(vols[1], json!({ "kind": "repair" })).await;
+    let ic = job(vols[2], json!({ "kind": "import", "source": "/mnt/old/c" })).await;
+
+    // the import first, though it was asked for last
+    assert_eq!(t.post(claim, &machine, json!({})).await.ok().body["id"], ic);
+    // what the machine has in hand is not handed out again
+    let r = t.post(claim, &machine, json!({ "running": [ic] })).await.ok();
+    assert_eq!(r.body["id"], ra);
+    // full of repairs: nothing but imports, and there is none
+    t.post(claim, &machine, json!({ "running": [ic, ra], "imports_only": true }))
+        .await
+        .is(204);
+    let r = t.post(claim, &machine, json!({ "running": [ic, ra] })).await.ok();
+    assert_eq!(r.body["id"], rb);
+    t.post(claim, &machine, json!({ "running": [ic, ra, rb] }))
+        .await
+        .is(204);
+    // a job the machine no longer knows of (it restarted) comes back
+    let r = t.post(claim, &machine, json!({ "running": [ic, rb] })).await.ok();
+    assert_eq!(r.body["id"], ra);
 }
 
 /// What a node being installed fetches, without a session (DESIGN §6.1).

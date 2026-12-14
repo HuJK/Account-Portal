@@ -3,7 +3,7 @@
 //! only keeps the queue; a machine running `portal-agent jobs` does the work through its
 //! NFS mount and reports back.
 
-use portal_types::jobs::{ImportMode, JobKind, JobOrder, JobReport, MAX_PROBLEMS};
+use portal_types::jobs::{ImportMode, JobClaim, JobKind, JobOrder, JobReport, MAX_PROBLEMS};
 use serde_json::json;
 
 use crate::authz::{authorize, Action, Actor, TeamScope};
@@ -171,10 +171,18 @@ impl JobService {
 
     // ---- the machine's side -------------------------------------------------------------
 
-    /// The next job for this machine, marked as running on it.
-    pub fn claim(cx: &mut Cx<'_>, machine: &MachineToken) -> Result<Option<JobOrder>> {
+    /// The next job for this machine, marked as running on it. A machine does several at a
+    /// time and says which it has in hand.
+    pub fn claim(cx: &mut Cx<'_>, machine: &MachineToken, ask: &JobClaim) -> Result<Option<JobOrder>> {
         loop {
-            let Some(job) = cx.store.job_next(machine.team_id, machine.id, cx.now - STALE_AFTER)? else {
+            let next = cx.store.job_next(
+                machine.team_id,
+                machine.id,
+                cx.now - STALE_AFTER,
+                &ask.running,
+                ask.imports_only,
+            )?;
+            let Some(job) = next else {
                 return Ok(None);
             };
             let volume = cx.store.volume_get(job.volume)?;

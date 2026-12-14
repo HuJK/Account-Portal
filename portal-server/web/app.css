@@ -312,3 +312,4 @@ a.button.small { padding: 3px 10px; font-size: 13px; }
 .usage-fill.near { background: var(--warn); }
 .usage-fill.over { background: var(--danger); }
 td.actions > * + * { margin-left: 6px; }
+.pre-wrap { white-space: pre-wrap; overflow-wrap: anywhere; }

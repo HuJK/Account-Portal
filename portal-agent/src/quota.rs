@@ -59,13 +59,13 @@ fn zfs(config: &QuotaConfig, host: &str, remote: &str) -> Result<String> {
             c
         }
     };
-    let mut child = cmd
-        .arg(remote)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("run ssh")?;
+    let mut child = crate::fsx::spawn(
+        cmd.arg(remote)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .context("run ssh")?;
     // Read both pipes on threads: a full pipe would otherwise stall the child.
     let out = child.stdout.take().map(|mut p| {
         std::thread::spawn(move || {

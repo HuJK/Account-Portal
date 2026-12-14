@@ -393,6 +393,11 @@ pub struct GroupReq {
     gid: Option<u32>,
     /// Username of the owner.
     owner: Option<String>,
+    /// What the project is for.
+    #[serde(default)]
+    description: String,
+    /// Bytes it may use; 0: no limit; left out: 1 TiB.
+    quota: Option<u64>,
 }
 
 pub async fn group_create(
@@ -408,6 +413,8 @@ pub async fn group_create(
             visibility: req.visibility,
             gid: req.gid,
             owner: req.owner,
+            description: req.description,
+            quota: req.quota,
         };
         let group = GroupService::create(cx, &who.actor, TeamId(team), new)?;
         Ok((StatusCode::CREATED, Json(views::group(&group))))
@@ -433,6 +440,9 @@ pub struct GroupPatchReq {
     gid: Option<u32>,
     display_name: Option<String>,
     visibility: Option<portal_types::storage::Visibility>,
+    description: Option<String>,
+    /// Bytes; 0: no limit. Team admins only.
+    quota: Option<u64>,
 }
 
 pub async fn group_update(
@@ -447,6 +457,8 @@ pub async fn group_update(
             gid: req.gid,
             display_name: req.display_name,
             visibility: req.visibility,
+            description: req.description,
+            quota: req.quota,
         };
         Ok(Json(views::group(&GroupService::update(
             cx,

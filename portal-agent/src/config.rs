@@ -29,6 +29,8 @@ pub struct Config {
     pub host_groups: BTreeMap<HostGroup, Vec<String>>,
     #[serde(default)]
     pub storage: StorageConfig,
+    #[serde(default)]
+    pub jobs: JobsConfig,
     /// `jobs` only: how to reach the NAS to set quotas (DESIGN §10.11). Left out: this
     /// machine does not touch quotas.
     #[serde(default)]
@@ -110,6 +112,36 @@ fn mount_options() -> String {
 }
 fn mount_command() -> PathBuf {
     "mount".into()
+}
+
+/// `portal-agent jobs`: how much it does at once (DESIGN §10.8).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobsConfig {
+    /// Repairs running at the same time. Imports take a moment and never wait for one.
+    #[serde(default = "jobs_parallel")]
+    pub parallel: usize,
+    /// Threads walking the directories of one repair. The time goes into waiting for the
+    /// NAS, not into this machine's processors, so more than it has cores is right.
+    #[serde(default = "repair_threads")]
+    pub repair_threads: usize,
+}
+
+fn jobs_parallel() -> usize {
+    4
+}
+
+fn repair_threads() -> usize {
+    8
+}
+
+impl Default for JobsConfig {
+    fn default() -> Self {
+        Self {
+            parallel: jobs_parallel(),
+            repair_threads: repair_threads(),
+        }
+    }
 }
 
 impl Default for StorageConfig {
