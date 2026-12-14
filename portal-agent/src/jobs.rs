@@ -587,7 +587,10 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"data").unwrap();
         }
-        std::os::unix::fs::chown(path, None, Some(gid)).unwrap();
+        // Only root gives files away; the tests that look at groups skip themselves otherwise.
+        if crate::fsx::is_root() {
+            std::os::unix::fs::chown(path, None, Some(gid)).unwrap();
+        }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
