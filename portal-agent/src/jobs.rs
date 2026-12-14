@@ -8,7 +8,7 @@
 //! Like the rest of the agent this is root working where users can write, so every step is
 //! relative to a held directory and nothing follows a symbolic link (see `fsx`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::net::IpAddr;
@@ -481,7 +481,7 @@ fn storage_of(nodes: &NodesSnapshot, id: i64) -> Result<&StorageNodes> {
 }
 
 /// Does one job and tells the portal how it went.
-fn execute(config: &Config, client: &Client, order: &JobOrder) {
+fn execute(config: &Config, client: &Client, order: &JobOrder, _layout: &Layout) {
     let at = format!("/sync/v1/jobs/{}", order.id);
     log(format!(
         "job {}: {} {}{}",
@@ -565,37 +565,89 @@ fn execute(config: &Config, client: &Client, order: &JobOrder) {
     }
 }
 
-/// Mounts the shares the portal lists, then creates, corrects and archives the volumes'
-/// directories, as soon as the portal's list changes; `sync` does the latter on its timer,
-/// this machine does not wait for one. Nothing is kept on disk: the first look after a
-/// start goes through everything once, which is also how the mounts come back after a boot.
-struct Provisioner {
-    known: Option<u64>,
-    /// Something could not be done: look again then, even when nothing changed.
+/// How long one question to the portal waits for news.
+const WAIT: u64 = 25;
+/// Every volume is looked at again this often, in case somebody changed one on the NAS.
+const FULL_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// A volume that could not be done is tried again after this.
+const RETRY: Duration = Duration::from_secs(60);
+
+/// How a volume was when it was last set right, with where its storage is.
+type Seen = (String, String, NodeVolume);
+
+/// Keeps the volumes' directories as the portal lists them (DESIGN §10.8). It hears of a
+/// change through a long poll, at once, and touches only the volumes that changed: changes
+/// only come from the portal, so there is no need to look at the others. All of them are
+/// looked at when it starts (which is also how the mounts come back after a boot) and once
+/// a day; a volume that could not be done is tried again a minute later.
+pub struct Provisioner {
+    tag: Option<String>,
+    nodes: Option<NodesSnapshot>,
+    /// Volumes as they were set right; `None` until the first pass.
+    applied: Option<BTreeMap<i64, Seen>>,
+    full_at: Instant,
     retry_at: Option<Instant>,
     /// What was said about mount points that are not mounted, so that it is said once.
     said: Vec<String>,
 }
 
 impl Provisioner {
-    fn look(&mut self, config: &Config, client: &Client) {
-        let due = self.retry_at.is_some_and(|t| Instant::now() >= t);
-        let known = self.known.filter(|_| !due);
-        let nodes = match client.get::<NodesSnapshot>("/sync/v1/nodes", known) {
-            Ok(Pulled::Fresh { value, .. }) => value,
-            Ok(Pulled::NotModified) => return,
-            // Said once by the claim that follows.
-            Err(_) => return,
-        };
-        self.known = Some(nodes.serial);
+    pub fn new() -> Self {
+        Self {
+            tag: None,
+            nodes: None,
+            applied: None,
+            full_at: Instant::now(),
+            retry_at: None,
+            said: Vec::new(),
+        }
+    }
+
+    /// When something is due even if nothing changes.
+    fn next_due(&self) -> Instant {
+        self.retry_at.map_or(self.full_at, |r| r.min(self.full_at))
+    }
+
+    /// Asks for the list, waiting up to `wait` seconds for a change; then does what is due.
+    /// `layout` is held while directories are made, so that a job that renames or moves
+    /// one never runs in between (see `layout`).
+    pub fn look(&mut self, config: &Config, client: &Client, wait: u64, layout: &Mutex<()>) -> Result<()> {
+        let path = format!("/sync/v1/nodes?wait={wait}");
+        let fresh = self.fetch(client, &path)?;
+        if !fresh && self.nodes.is_some() && Instant::now() < self.next_due() {
+            return Ok(());
+        }
+        let _layout = layout.lock().unwrap_or_else(|e| e.into_inner());
+        // A job may have moved something while we waited for the lock: the newest list.
+        self.fetch(client, "/sync/v1/nodes")?;
+        self.apply(config);
+        Ok(())
+    }
+
+    fn fetch(&mut self, client: &Client, path: &str) -> Result<bool> {
+        match client.get::<NodesSnapshot>(path, self.tag.as_deref())? {
+            Pulled::Fresh { value, tag, .. } => {
+                self.tag = tag;
+                self.nodes = Some(value);
+                Ok(true)
+            }
+            Pulled::NotModified => Ok(false),
+        }
+    }
+
+    fn apply(&mut self, config: &Config) {
+        let Some(nodes) = &self.nodes else { return };
         self.retry_at = None;
         let read = || std::fs::read_to_string(&config.paths.mountinfo).map(|t| parse_mountinfo(&t));
         let mut mounts = match read() {
             Ok(m) => m,
-            Err(e) => return log(format!("read {}: {e}", config.paths.mountinfo.display())),
+            Err(e) => {
+                self.retry_at = Some(Instant::now() + RETRY);
+                return log(format!("read {}: {e}", config.paths.mountinfo.display()));
+            }
         };
         // The shares the portal lists, mounted here when this process may (§10.8).
-        let mut waiting = false;
+        let mut newly_mounted = false;
         if config.storage.automount {
             let out = crate::mounts::ensure(&config.storage, &nodes.mounts, &mounts);
             for m in &out.mounted {
@@ -604,22 +656,48 @@ impl Provisioner {
             for p in out.problems.iter().filter(|p| !self.said.contains(p)) {
                 log(p);
             }
-            waiting = !out.problems.is_empty();
+            if !out.problems.is_empty() {
+                self.retry_at = Some(Instant::now() + RETRY);
+            }
             self.said = out.problems;
             if !out.mounted.is_empty() {
+                newly_mounted = true;
                 mounts = read().unwrap_or(mounts);
             }
         }
         if !config.storage.provision {
-            if waiting {
-                self.retry_at = Some(Instant::now() + Duration::from_secs(60));
-            }
             return;
         }
-        let r = crate::storage::provision(&nodes, &mounts, config.storage.require_nfs, false);
+        let now: BTreeMap<i64, Seen> = nodes
+            .storages
+            .iter()
+            .flat_map(|s| {
+                s.volumes
+                    .iter()
+                    .map(|v| (v.id, (s.nfs_host.clone(), s.nfs_path.clone(), v.clone())))
+            })
+            .collect();
+        let full = self.applied.is_none() || newly_mounted || Instant::now() >= self.full_at;
+        let only: Option<BTreeSet<i64>> = match (&self.applied, full) {
+            (Some(before), false) => Some(
+                now.iter()
+                    .filter(|(id, v)| before.get(id) != Some(v))
+                    .map(|(id, _)| *id)
+                    .collect(),
+            ),
+            _ => None,
+        };
+        if only.as_ref().is_some_and(BTreeSet::is_empty) {
+            return;
+        }
+        if full {
+            self.full_at = Instant::now() + FULL_EVERY;
+        }
+        let r = crate::storage::provision(nodes, &mounts, config.storage.require_nfs, false, only.as_ref());
         if r.created + r.corrected + r.archived > 0 || !r.problems.is_empty() {
             log(format!(
-                "volumes: {} created, {} corrected, {} archived, {} failed",
+                "volumes{}: {} created, {} corrected, {} archived, {} failed",
+                if full { " (all looked at)" } else { "" },
                 r.created,
                 r.corrected,
                 r.archived,
@@ -627,8 +705,46 @@ impl Provisioner {
             ));
         }
         r.problems.iter().for_each(log);
-        if !r.problems.is_empty() || waiting {
-            self.retry_at = Some(Instant::now() + Duration::from_secs(60));
+        // What is not done stays out of `applied`, so the next pass takes it up again.
+        let mut applied = now;
+        applied.retain(|id, _| !r.pending.contains(id));
+        if !r.pending.is_empty() {
+            self.retry_at = Some(Instant::now() + RETRY);
+        }
+        self.applied = Some(applied);
+    }
+}
+
+/// Held by whatever makes, renames or moves a volume's directory: the provisioner while it
+/// works through the list, a job from before it moves a directory until the portal has the
+/// result. Otherwise the provisioner, still holding the old list, would make the old
+/// directory again right after a job moved it away.
+pub type Layout = Arc<Mutex<()>>;
+
+/// The provisioner on its own thread, waiting for changes of the list.
+fn provision_forever(config: Config, layout: Layout) {
+    let mut p = Provisioner::new();
+    let mut client = None;
+    loop {
+        let c = match client.as_ref() {
+            Some(c) => c,
+            None => match Client::new(&config) {
+                Ok(c) => client.insert(c),
+                Err(e) => {
+                    log(format!("{e:#}"));
+                    std::thread::sleep(BACKOFF);
+                    continue;
+                }
+            },
+        };
+        let wait = p
+            .next_due()
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .clamp(1, WAIT);
+        if let Err(e) = p.look(&config, c, wait, &layout) {
+            log(format!("{e:#}"));
+            std::thread::sleep(BACKOFF);
         }
     }
 }
@@ -642,26 +758,28 @@ pub fn run(config: &Config, once: bool) -> Result<()> {
         log("not running as root: changing groups on the NAS will fail");
     }
     let client = Client::new(config)?;
-    let config_for_quota = config.clone();
-    if !once {
+    let layout: Layout = Arc::default();
+    let tend = config.storage.provision || config.storage.automount;
+    if once {
+        if tend {
+            Provisioner::new().look(config, &client, 0, &layout)?;
+        }
+    } else {
         // Looking into directories for the portal's file browser, beside the jobs.
-        let config = config.clone();
-        std::thread::spawn(move || crate::listing::serve(&config));
+        let c = config.clone();
+        std::thread::spawn(move || crate::listing::serve(&c));
         // And the quotas of the NAS, when this machine was told how to reach it.
-        let config = config_for_quota.clone();
-        std::thread::spawn(move || crate::quota::serve(&config));
+        let c = config.clone();
+        std::thread::spawn(move || crate::quota::serve(&c));
+        // And the volumes' directories, as soon as the list changes.
+        if tend {
+            let (c, l) = (config.clone(), layout.clone());
+            std::thread::spawn(move || provision_forever(c, l));
+        }
     }
-    let mut provisioner = Provisioner {
-        known: None,
-        retry_at: None,
-        said: Vec::new(),
-    };
     // The jobs in hand, each on a thread of its own.
     let mut running: Vec<(i64, JobKind, std::thread::JoinHandle<()>)> = Vec::new();
     loop {
-        if config.storage.provision || config.storage.automount {
-            provisioner.look(config, &client);
-        }
         running.retain(|(_, _, thread)| !thread.is_finished());
         let repairs = running
             .iter()
@@ -672,13 +790,20 @@ pub fn run(config: &Config, once: bool) -> Result<()> {
             // An import is a rename and never waits behind the repairs.
             imports_only: repairs >= config.jobs.parallel.max(1),
         };
-        match client.post::<_, JobOrder>("/sync/v1/jobs/claim", &ask) {
-            Ok(Posted::Ok(order)) if once => execute(config, &client, &order),
+        // The portal answers as soon as there is work. A repair slot that frees up is only
+        // noticed when the question comes back, so ask more often while they are all taken.
+        let wait = match (once, ask.imports_only) {
+            (true, _) => 0,
+            (false, true) => 5,
+            (false, false) => WAIT,
+        };
+        match client.post::<_, JobOrder>(&format!("/sync/v1/jobs/claim?wait={wait}"), &ask) {
+            Ok(Posted::Ok(order)) if once => execute(config, &client, &order, &layout),
             Ok(Posted::Ok(order)) => {
                 let (id, kind) = (order.id, order.kind);
-                let config = config.clone();
+                let (config, layout) = (config.clone(), layout.clone());
                 let thread = std::thread::spawn(move || match Client::new(&config) {
-                    Ok(client) => execute(&config, &client, &order),
+                    Ok(client) => execute(&config, &client, &order, &layout),
                     Err(e) => {
                         log(format!("job {}: {e:#}", order.id));
                         // Unstarted, it is handed out again; not at once.
@@ -688,7 +813,8 @@ pub fn run(config: &Config, once: bool) -> Result<()> {
                 running.push((id, kind, thread));
             }
             Ok(_) if once => return Ok(()),
-            Ok(_) => std::thread::sleep(POLL),
+            // The wait was the pause.
+            Ok(_) => {}
             Err(e) if once => return Err(e),
             Err(e) => {
                 log(format!("{e:#}"));
@@ -969,6 +1095,62 @@ mod tests {
             &mut p
         )
         .is_err());
+    }
+
+    /// The provisioner touches what changed in the list, and leaves the rest alone until
+    /// the daily look at everything.
+    #[test]
+    fn only_what_changed_is_touched() {
+        let tmp = Tmp::new("diff");
+        std::fs::create_dir_all(tmp.path("ds/Managed")).unwrap();
+        let info = tmp.path("mountinfo");
+        std::fs::write(
+            &info,
+            format!(
+                "36 35 0:50 / {} rw - nfs4 10.0.0.7:/mnt/pool/DS rw,addr=10.0.0.7\n",
+                tmp.path("ds").display()
+            ),
+        )
+        .unwrap();
+        let toml = format!(
+            "server = \"https://p\"\ntoken_file = \"/t\"\n[storage]\nprovision = true\nautomount = false\nrequire_nfs = false\n[paths]\nmountinfo = \"{}\"\n",
+            info.display()
+        );
+        let config: Config = toml::from_str(&toml).unwrap();
+        // Any group but 0, which no volume may have.
+        let gid = 4242;
+        let list = |vols: Vec<NodeVolume>| NodesSnapshot {
+            serial: 1,
+            storages: vec![storage(vols)],
+            mounts: vec![],
+        };
+        let a = volume(1, "Code", gid, Rw::Rw, OtherMode::Ro, VolumeState::Active);
+        let b = volume(2, "Data", gid, Rw::Rw, OtherMode::Ro, VolumeState::Active);
+        let mut p = Provisioner::new();
+        p.nodes = Some(list(vec![a.clone(), b.clone()]));
+        p.apply(&config);
+        let (code, data) = (tmp.path("ds/Managed/Code"), tmp.path("ds/Managed/Data"));
+        let mode = |v: &NodeVolume| u32::from_str_radix(&v.mode, 8).unwrap();
+        assert_eq!((st(&code).2, st(&data).2), (mode(&a), mode(&b)));
+
+        // somebody changes both on the NAS; the list changes only for Data
+        std::fs::set_permissions(&code, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let b2 = NodeVolume {
+            other_mode: OtherMode::None,
+            mode: "2750".into(),
+            ..b.clone()
+        };
+        p.nodes = Some(list(vec![a.clone(), b2.clone()]));
+        p.apply(&config);
+        assert_eq!((st(&code).2, st(&data).2), (0o700, 0o2750), "only Data was looked at");
+
+        // nothing changed: nothing is looked at; the daily look sets Code right
+        p.apply(&config);
+        assert_eq!(st(&code).2, 0o700);
+        p.full_at = Instant::now();
+        p.apply(&config);
+        assert_eq!(st(&code).2, mode(&a));
     }
 
     /// Many directories, several threads: everything is looked at once and set right.

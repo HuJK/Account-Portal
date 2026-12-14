@@ -20,11 +20,13 @@ pub struct Client {
 }
 
 pub enum Pulled<T> {
-    /// The server's serial is the one we already applied.
+    /// What the portal has is what we already applied.
     NotModified,
     Fresh {
         value: T,
         raw: String,
+        /// The ETag: a hash of the content, sent back as `If-None-Match` next time.
+        tag: Option<String>,
     },
 }
 
@@ -80,21 +82,26 @@ impl Client {
         Ok(Self { agent, base, token })
     }
 
-    /// `GET {server}{path}`; `known` is the serial already applied.
-    pub fn get<T: DeserializeOwned>(&self, path: &str, known: Option<u64>) -> Result<Pulled<T>> {
+    /// `GET {server}{path}`; `known` is the tag of what was applied last.
+    pub fn get<T: DeserializeOwned>(&self, path: &str, known: Option<&str>) -> Result<Pulled<T>> {
         let url = format!("{}{path}", self.base);
         let mut req = self
             .agent
             .get(&url)
             .header("Authorization", format!("Bearer {}", self.token));
-        if let Some(serial) = known {
-            req = req.header("If-None-Match", format!("\"{serial}\""));
+        if let Some(tag) = known {
+            req = req.header("If-None-Match", format!("\"{tag}\""));
         }
         let mut res = req.call().with_context(|| format!("GET {url}"))?;
         let status = res.status().as_u16();
         if status == 304 {
             return Ok(Pulled::NotModified);
         }
+        let tag = res
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().trim_start_matches("W/").trim_matches('"').to_string());
         let raw = res
             .body_mut()
             .with_config()
@@ -104,7 +111,7 @@ impl Client {
         match status {
             200 => {
                 let value = serde_json::from_str(&raw).with_context(|| format!("parse the response of GET {url}"))?;
-                Ok(Pulled::Fresh { value, raw })
+                Ok(Pulled::Fresh { value, raw, tag })
             }
             401 => bail!("GET {url}: the portal does not accept this machine's token (revoked or mistyped)"),
             _ => {

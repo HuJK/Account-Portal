@@ -115,6 +115,8 @@ pub struct Report {
     /// Volumes whose storage this node has not mounted.
     pub not_mounted: usize,
     pub problems: Vec<String>,
+    /// Volumes that are not done: not mounted here, or something failed. Looked at again.
+    pub pending: BTreeSet<i64>,
 }
 
 enum Done {
@@ -193,7 +195,15 @@ fn ensure_volume(parent: &Dir, name: &str, v: &NodeVolume, mode: u32, dry: bool)
 }
 
 /// Creates, corrects and archives the directory of every volume this node can reach.
-pub fn provision(nodes: &NodesSnapshot, mounts: &[Mount], require_nfs: bool, dry: bool) -> Report {
+/// Sets up the volumes' directories; with `only`, just those volumes (by id). The levels
+/// above a volume are opened on the way, never looked at for their own sake.
+pub fn provision(
+    nodes: &NodesSnapshot,
+    mounts: &[Mount],
+    require_nfs: bool,
+    dry: bool,
+    only: Option<&BTreeSet<i64>>,
+) -> Report {
     let mut report = Report::default();
     for storage in &nodes.storages {
         let Ok(host) = storage.nfs_host.parse::<IpAddr>() else {
@@ -205,7 +215,11 @@ pub fn provision(nodes: &NodesSnapshot, mounts: &[Mount], require_nfs: bool, dry
         };
         let root = components(&storage.nfs_path);
         let volume_paths: BTreeSet<Vec<String>> = storage.volumes.iter().map(|v| components(&v.path)).collect();
-        for v in &storage.volumes {
+        for v in storage
+            .volumes
+            .iter()
+            .filter(|v| only.is_none_or(|o| o.contains(&v.id)))
+        {
             let label = format!("{}:{}/{}", storage.nfs_host, storage.nfs_path, v.path);
             let rel = components(&v.path);
             let mode = u32::from_str_radix(&v.mode, 8).ok().filter(|m| *m <= 0o7777);
@@ -222,6 +236,7 @@ pub fn provision(nodes: &NodesSnapshot, mounts: &[Mount], require_nfs: bool, dry
             let full: Vec<String> = root.iter().chain(rel.iter()).cloned().collect();
             let Some((mount, rest)) = locate(mounts, host, &full) else {
                 report.not_mounted += 1;
+                report.pending.insert(v.id);
                 continue;
             };
             let outcome = (|| -> io::Result<Done> {
@@ -268,7 +283,10 @@ pub fn provision(nodes: &NodesSnapshot, mounts: &[Mount], require_nfs: bool, dry
                 Err(e) if e.kind() == io::ErrorKind::NotFound && v.state == VolumeState::Archived => {
                     report.unchanged += 1
                 }
-                Err(e) => report.problems.push(format!("{label}: {e}")),
+                Err(e) => {
+                    report.problems.push(format!("{label}: {e}"));
+                    report.pending.insert(v.id);
+                }
             }
         }
     }
@@ -456,7 +474,7 @@ mod tests {
         ]);
 
         // a dry run says what it would do and does nothing
-        let r = provision(&list, &mounts, false, true);
+        let r = provision(&list, &mounts, false, true, None);
         assert_eq!(
             r,
             Report {
@@ -466,7 +484,7 @@ mod tests {
         );
         assert!(std::fs::read_dir(&mount).unwrap().next().is_none());
 
-        let r = provision(&list, &mounts, false, false);
+        let r = provision(&list, &mounts, false, false, None);
         assert_eq!(
             r,
             Report {
@@ -485,7 +503,7 @@ mod tests {
         assert_eq!(stat(&mount.join("Code/Audio Tools")), (0, 6501, 0o2775));
         // again: nothing to do
         assert_eq!(
-            provision(&list, &mounts, false, false),
+            provision(&list, &mounts, false, false, None),
             Report {
                 unchanged: 4,
                 ..Default::default()
@@ -504,7 +522,7 @@ mod tests {
         std::fs::write(mount.join("Code/existing/data"), "kept").unwrap();
         let mut more = list.clone();
         more.storages[0].volumes.push(volume(5, "Code/existing", 6502, "2750"));
-        let r = provision(&more, &mounts, false, false);
+        let r = provision(&more, &mounts, false, false, None);
         assert_eq!((r.unchanged, r.corrected, r.created), (3, 2, 0), "{r:?}");
         assert_eq!(stat(&audio), (0, 6501, 0o2775));
         assert_eq!(stat(&mount.join("Code/existing")), (0, 6502, 0o2750));
@@ -515,12 +533,16 @@ mod tests {
         later.storages[0].volumes[2] = archived(3, "Dataset/imagenet/preprocessed/carol-224px");
         later.storages[0].volumes[4] = archived(5, "Code/existing");
         later.storages[0].volumes.push(archived(6, "Other/never-made"));
-        let r = provision(&later, &mounts, false, false);
+        let r = provision(&later, &mounts, false, false, None);
         assert_eq!((r.archived, r.unchanged, r.problems.len()), (2, 4, 0), "{r:?}");
         assert_eq!(stat(&mount.join("Code/existing")), (0, 0, 0));
         assert_eq!(std::fs::read(mount.join("Code/existing/data")).unwrap(), b"kept");
         assert!(!mount.join("Other").exists());
-        assert_eq!(provision(&later, &mounts, false, false).archived, 0, "already locked");
+        assert_eq!(
+            provision(&later, &mounts, false, false, None).archived,
+            0,
+            "already locked"
+        );
     }
 
     #[test]
@@ -553,7 +575,7 @@ mod tests {
             volume(7, "Dataset/mode", 6500, "rwx"),
             volume(8, "", 6500, "2775"),
         ]);
-        let r = provision(&list, &mounts, false, false);
+        let r = provision(&list, &mounts, false, false, None);
         assert_eq!((r.unchanged + r.corrected, r.created), (1, 0), "{r:?}");
         assert_eq!(r.problems.len(), 7, "{:#?}", r.problems);
         assert_eq!(stat(&victim), before, "nothing reached the link's target");
@@ -563,10 +585,16 @@ mod tests {
         // a storage this node has not mounted is skipped, not an error
         let mut elsewhere = nodes(vec![volume(1, "Dataset/x", 6500, "2775")]);
         elsewhere.storages[0].nfs_host = "10.0.0.99".into();
-        let r = provision(&elsewhere, &mounts, false, false);
+        let r = provision(&elsewhere, &mounts, false, false, None);
         assert_eq!((r.not_mounted, r.problems.len()), (1, 0));
         // and with the NFS check on, a plain directory is not written to
-        let r = provision(&nodes(vec![volume(1, "Dataset/y", 6500, "2775")]), &mounts, true, false);
+        let r = provision(
+            &nodes(vec![volume(1, "Dataset/y", 6500, "2775")]),
+            &mounts,
+            true,
+            false,
+            None,
+        );
         assert!(r.problems[0].contains("not an NFS mount"), "{r:?}");
         assert!(!mount.join("Dataset/y").exists());
     }
@@ -587,11 +615,11 @@ mod tests {
         }];
         let list = nodes(vec![volume(1, "Dataset/x", 6500, "2775")]);
         // The storage root itself is the administrator's to create: without it, nothing is made.
-        let r = provision(&list, &above, false, false);
+        let r = provision(&list, &above, false, false, None);
         assert_eq!(r.problems.len(), 1, "{r:?}");
         assert!(std::fs::read_dir(&pool).unwrap().next().is_none());
         std::fs::create_dir(pool.join("Storage")).unwrap();
-        assert_eq!(provision(&list, &above, false, false).created, 1);
+        assert_eq!(provision(&list, &above, false, false, None).created, 1);
         assert_eq!(stat(&pool.join("Storage/Dataset/x")), (0, 6500, 0o2775));
 
         // Another node mounted only the Dataset directory.
@@ -604,7 +632,7 @@ mod tests {
             volume(1, "Dataset/x", 6500, "2775"),
             volume(2, "Code/y", 6500, "2775"),
         ]);
-        let r = provision(&list, &below, false, false);
+        let r = provision(&list, &below, false, false, None);
         assert_eq!((r.unchanged, r.not_mounted), (1, 1), "{r:?}");
     }
 

@@ -1,6 +1,7 @@
 //! Linux agent: pulls the team snapshot and merges it into the local passwd / shadow /
 //! group / authorized_keys, then sets up the team's volumes on the NAS (DESIGN §6, §10.4).
-//! Runs as root from a systemd timer.
+//! Runs as root: `follow` as a service that hears of changes at once, `sync` from a timer
+//! as a safety net.
 
 mod client;
 mod config;
@@ -22,10 +23,12 @@ use anyhow::{bail, Result};
 const DEFAULT_CONFIG: &str = "/etc/account-agent/config.toml";
 
 const USAGE: &str = "usage: portal-agent sync [--dry-run]
+       portal-agent follow
        portal-agent jobs [--once]
 
   sync        one run: accounts, then the volumes' directories
   --dry-run   show what a run would change; writes nothing
+  follow      stay connected and run `sync` as soon as something changed in the portal
   jobs        stay and do the portal's work on the NAS: moving old directories into
               volumes and repairing group and modes (one machine that mounts the NAS)
   --once      do the jobs that are waiting, then exit
@@ -41,6 +44,7 @@ fn main() -> Result<()> {
     };
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["sync"] | ["sync", "--dry-run"] => sync::sync(&config()?, args.len() == 2),
+        ["follow"] => sync::follow(&config()?),
         ["jobs"] | ["jobs", "--once"] => jobs::run(&config()?, args.len() == 2),
         _ => bail!("{USAGE}"),
     }

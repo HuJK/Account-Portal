@@ -59,6 +59,8 @@ pub struct App {
     pub settings: Settings,
     /// Questions about directories of the NAS on their way to a machine (§10.10).
     pub files: files::FileDesk,
+    /// What the machines fetch, built once per team serial (§6.2).
+    pub pulls: sync::PullCache,
 }
 
 pub type AppRef = Arc<App>;
@@ -88,6 +90,7 @@ impl App {
             limiter: Limiter::new(Duration::from_secs(300)),
             settings,
             files: files::FileDesk::default(),
+            pulls: sync::PullCache::default(),
         })
     }
 
@@ -448,6 +451,7 @@ fn machines() -> Router<AppRef> {
     Router::new()
         .route("/snapshot", get(sync::snapshot))
         .route("/nodes", get(sync::nodes))
+        .route("/watch", get(sync::watch))
         .route("/quotas", get(quota::orders))
         .route("/quotas/{mount}", post(quota::report))
         .route("/files/claim", post(files::claim))

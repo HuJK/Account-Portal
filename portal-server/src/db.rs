@@ -51,6 +51,9 @@ pub struct Db {
     readers: Mutex<Vec<Connection>>,
     /// `None` for an in-memory database, where the writer serves reads as well.
     path: Option<String>,
+    /// Counts the write transactions that changed something; whoever waits for news (a
+    /// machine's long poll, DESIGN §6.2) wakes up on it and looks again.
+    changed: tokio::sync::watch::Sender<u64>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -68,6 +71,7 @@ impl Db {
         Ok(Self {
             writer: Mutex::new(open(path)?),
             readers: Mutex::new(Vec::new()),
+            changed: tokio::sync::watch::channel(0).0,
             path: Some(path.to_string()),
         })
     }
@@ -80,6 +84,7 @@ impl Db {
         Self {
             writer: Mutex::new(conn),
             readers: Mutex::new(Vec::new()),
+            changed: tokio::sync::watch::channel(0).0,
             path: None,
         }
     }
@@ -99,9 +104,21 @@ impl Db {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(internal)?;
+        let before = tx.total_changes();
         let out = f(&mut SqliteStore::new(&tx))?;
+        let changed = tx.total_changes() != before;
         tx.commit().map_err(internal)?;
+        // Only real changes: a machine asking for work and finding none writes nothing, and
+        // must not wake the others who are waiting.
+        if changed {
+            self.changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
         Ok(out)
+    }
+
+    /// Wakes up after the next write that changed something.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
     }
 
     /// A consistent read-only view. Anything `f` tries to write fails.

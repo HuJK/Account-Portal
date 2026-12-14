@@ -160,6 +160,19 @@ agent sync && ok "a second run succeeds" || bad "run: $(cat "$WORK/agent.out")"
 has "accounts are up to date" "$WORK/agent.out" 'accounts: up to date'
 diff -r "$NODE/etc" "$NODE/etc.1" >/dev/null && ok "no file changed" || bad "files changed without a new serial"
 
+echo "== following the portal: a change arrives at once"
+ACCOUNT_AGENT_CONFIG=$NODE/config.toml "$AGENT" follow >"$WORK/follow.out" 2>&1 &
+FOLLOW=$!
+sleep 1
+CAROL=$(api POST /teams/$TEAM/users '{"username":"carol","password":"carol-password","student_id":"5002"}' | jq .id)
+for _ in $(seq 50); do grep -q '^carol:' "$NODE/etc/passwd" && break; sleep 0.1; done
+has "carol is there within seconds" "$NODE/etc/passwd" 'carol:x:5002:5002'
+kill $FOLLOW 2>/dev/null || true; wait $FOLLOW 2>/dev/null || true
+grep -q "accounts: serial" "$WORK/follow.out" && ok "follow ran a sync" || bad "follow: $(head -c 300 "$WORK/follow.out")"
+# The rest of the script counts on alice and bob alone.
+api DELETE /teams/$TEAM/users/$CAROL >/dev/null
+agent sync && ok "carol is gone again" || bad "run: $(cat "$WORK/agent.out")"
+
 echo "== over TLS, with a certificate from a private CA"
 if command -v openssl >/dev/null && command -v python3 >/dev/null; then
 	T=$WORK/tls

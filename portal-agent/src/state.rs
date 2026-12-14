@@ -17,8 +17,8 @@ const FILE: &str = "state.json";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
-    /// Serial of the snapshot applied last; sent as `If-None-Match`.
-    pub serial: Option<u64>,
+    /// Tag of the snapshot applied last; sent as `If-None-Match`.
+    pub tag: Option<String>,
     /// Ranges of that snapshot: a range that shrinks is still cleaned once.
     pub uid_ranges: Vec<(u32, u32)>,
     pub gid_ranges: Vec<(u32, u32)>,
@@ -28,10 +28,28 @@ pub struct State {
     pub keys_written: BTreeSet<String>,
     /// Fingerprint of the agent's lines in passwd / shadow / group after the last run.
     pub digest: Option<u64>,
-    /// Serial of the volume list applied last.
-    pub nodes_serial: Option<u64>,
+    /// Tag of the volume list applied last.
+    pub nodes_tag: Option<String>,
     /// The last run could not finish every directory: look at all of them again.
     pub nodes_pending: bool,
+}
+
+/// Held for as long as a run changes this machine: the timer's `sync` and `follow` never
+/// work at the same time. Released when the file is closed.
+pub fn lock(dir: &Path) -> Result<std::fs::File> {
+    open_dir(dir)?;
+    let path = dir.join("lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    // SAFETY: plain system call on an open descriptor.
+    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("lock {}", path.display()));
+    }
+    Ok(file)
 }
 
 /// The state directory, private to root.
@@ -87,7 +105,7 @@ mod tests {
         let dir = tmp.path("lib");
         assert_eq!(State::load(&dir), State::default(), "no file yet");
         let state = State {
-            serial: Some(42),
+            tag: Some("0a1b".into()),
             uid_ranges: vec![(5000, 5999)],
             host_members: BTreeMap::from([("docker".to_string(), BTreeSet::from(["alice".to_string()]))]),
             digest: Some(u64::MAX),
@@ -99,8 +117,8 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&dir), mode(&dir.join(FILE))), (0o700, 0o600));
         // a state file from an older agent, with fewer fields, still loads
-        std::fs::write(dir.join(FILE), r#"{"serial": 7}"#).unwrap();
-        assert_eq!(State::load(&dir).serial, Some(7));
+        std::fs::write(dir.join(FILE), r#"{"serial": 7, "digest": 9}"#).unwrap();
+        assert_eq!((State::load(&dir).tag, State::load(&dir).digest), (None, Some(9)));
         // a damaged one is the same as none
         std::fs::write(dir.join(FILE), "{ not json").unwrap();
         assert_eq!(State::load(&dir), State::default());

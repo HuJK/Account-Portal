@@ -22,6 +22,12 @@ fn log(msg: impl AsRef<str>) {
 
 pub fn sync(config: &Config, dry_run: bool) -> Result<()> {
     let client = Client::new(config)?;
+    // A dry run writes nothing, not even the lock file.
+    let _running = if dry_run {
+        None
+    } else {
+        Some(state::lock(&config.paths.state)?)
+    };
     let mut state = State::load(&config.paths.state);
     // An account problem stops the run: nothing below may act on half-applied accounts.
     accounts(config, &client, &mut state, dry_run)?;
@@ -46,16 +52,16 @@ fn accounts(config: &Config, client: &Client, state: &mut State, dry_run: bool) 
     let before = etc::read_local(etc_dir)?;
     let last = Managed::new(ranges(state)).context("the ranges in the state file")?;
     let intact = state.digest == Some(files::managed_digest(&before, &last, &state.host_members));
-    if !intact && state.serial.is_some() {
+    if !intact && state.tag.is_some() {
         log("the managed lines in passwd / shadow / group were changed locally; applying the snapshot again");
     }
-    let known = if intact { state.serial } else { None };
-    let snap = match client.get::<Snapshot>("/sync/v1/snapshot", known)? {
+    let known = if intact { state.tag.clone() } else { None };
+    let (snap, tag) = match client.get::<Snapshot>("/sync/v1/snapshot", known.as_deref())? {
         Pulled::NotModified => {
-            log(format!("accounts: up to date (serial {})", known.unwrap_or_default()));
+            log("accounts: up to date");
             return Ok(());
         }
-        Pulled::Fresh { value, .. } => value,
+        Pulled::Fresh { value, tag, .. } => (value, tag),
     };
 
     // From here on the files are read and written under the lock `passwd` and `useradd` use.
@@ -102,7 +108,7 @@ fn accounts(config: &Config, client: &Client, state: &mut State, dry_run: bool) 
         }
     }
 
-    state.serial = Some(snap.serial);
+    state.tag = tag;
     state.uid_ranges = snap.team.uid_ranges.clone();
     state.gid_ranges = snap.team.gid_ranges.clone();
     state.host_members = merged.host_members;
@@ -131,13 +137,14 @@ fn accounts(config: &Config, client: &Client, state: &mut State, dry_run: bool) 
 fn volumes(config: &Config, client: &Client, state: &mut State, dry_run: bool) -> Result<bool> {
     let dir = &config.paths.state;
     let cached = || -> Option<NodesSnapshot> { serde_json::from_slice(&state::load_cache(dir, NODES_CACHE)?).ok() };
-    let known = state.nodes_serial.filter(|_| cached().is_some());
-    let (nodes, fresh) = match client.get::<NodesSnapshot>("/sync/v1/nodes", known)? {
+    let known = state.nodes_tag.clone().filter(|_| cached().is_some());
+    let (nodes, fresh) = match client.get::<NodesSnapshot>("/sync/v1/nodes", known.as_deref())? {
         Pulled::NotModified => (cached().context("the cached volume list disappeared")?, false),
-        Pulled::Fresh { value, raw } => {
+        Pulled::Fresh { value, raw, tag } => {
             if !dry_run {
                 state::save_cache(dir, NODES_CACHE, raw.as_bytes())?;
             }
+            state.nodes_tag = tag;
             (value, true)
         }
     };
@@ -149,7 +156,7 @@ fn volumes(config: &Config, client: &Client, state: &mut State, dry_run: bool) -
         let table = std::fs::read_to_string(&config.paths.mountinfo)
             .with_context(|| format!("read {}", config.paths.mountinfo.display()))?;
         let mounts = storage::parse_mountinfo(&table);
-        let r = storage::provision(&nodes, &mounts, config.storage.require_nfs, dry_run);
+        let r = storage::provision(&nodes, &mounts, config.storage.require_nfs, dry_run, None);
         let verb = if dry_run { "would be " } else { "" };
         log(format!(
             "volumes: {} unchanged, {} {verb}created, {} {verb}corrected, {} {verb}archived, {} on storages not mounted here, {} failed",
@@ -173,6 +180,42 @@ fn volumes(config: &Config, client: &Client, state: &mut State, dry_run: bool) -
             ok = false;
         }
     }
-    state.nodes_serial = Some(nodes.serial);
     Ok(ok)
+}
+
+/// How long one question to the portal waits for news.
+const FOLLOW_WAIT: u64 = 25;
+/// After a run or a question that failed.
+const FOLLOW_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Stays connected to the portal and runs `sync` as soon as the accounts or the volume list
+/// changed (DESIGN §6.2): a long poll, so a change reaches this machine within about a
+/// second. The timer's `sync` keeps running as a safety net (it also puts the kernel
+/// module's list back after the module was reloaded); the two never overlap.
+pub fn follow(config: &Config) -> Result<()> {
+    let client = Client::new(config)?;
+    let mut due = true;
+    loop {
+        if due {
+            if let Err(e) = sync(config, false) {
+                log(format!("{e:#}"));
+                std::thread::sleep(FOLLOW_BACKOFF);
+            }
+        }
+        let state = State::load(&config.paths.state);
+        let path = format!(
+            "/sync/v1/watch?accounts={}&nodes={}&wait={FOLLOW_WAIT}",
+            state.tag.unwrap_or_default(),
+            state.nodes_tag.unwrap_or_default()
+        );
+        due = match client.get::<serde_json::Value>(&path, None) {
+            Ok(Pulled::Fresh { .. }) => true,
+            Ok(Pulled::NotModified) => false,
+            Err(e) => {
+                log(format!("{e:#}"));
+                std::thread::sleep(FOLLOW_BACKOFF);
+                false
+            }
+        };
+    }
 }

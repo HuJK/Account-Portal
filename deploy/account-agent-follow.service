@@ -1,0 +1,15 @@
+[Unit]
+Description=Account Portal agent: sync as soon as something changes in the portal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Holds one long poll open to the portal and runs a sync when the accounts or the volume list
+# changed (DESIGN §6.2). account-agent.timer keeps running as a safety net; the two never
+# work at the same time.
+ExecStart=/usr/local/bin/portal-agent follow
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

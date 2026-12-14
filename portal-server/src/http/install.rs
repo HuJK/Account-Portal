@@ -24,6 +24,7 @@ use super::AppRef;
 const SCRIPT: &str = include_str!("../../../deploy/install-node.sh");
 const SERVICE: &str = include_str!("../../../deploy/account-agent.service");
 const TIMER: &str = include_str!("../../../deploy/account-agent.timer");
+const FOLLOW_SERVICE: &str = include_str!("../../../deploy/account-agent-follow.service");
 const JOBS_SERVICE: &str = include_str!("../../../deploy/account-agent-jobs.service");
 
 /// What may be downloaded, and as what.
@@ -124,6 +125,10 @@ pub fn routes() -> Router<AppRef> {
         .route(
             "/install/account-agent.timer",
             get(|| async { text(TIMER, "text/plain; charset=utf-8") }),
+        )
+        .route(
+            "/install/account-agent-follow.service",
+            get(|| async { text(FOLLOW_SERVICE, "text/plain; charset=utf-8") }),
         )
         .route(
             "/install/account-agent-jobs.service",

@@ -262,10 +262,11 @@ if [ "$JOBS" = 1 ]; then
 	exit 0
 fi
 
-say "安裝 systemd timer（每 2 分鐘同步一次）"
+say "安裝 systemd 服務（portal 一有變動就同步，另有每 15 分鐘一次的保險）"
 fetch /install/account-agent.service "$WORK/account-agent.service"
 fetch /install/account-agent.timer "$WORK/account-agent.timer"
-install -m 0644 "$WORK/account-agent.service" "$WORK/account-agent.timer" /etc/systemd/system/
+fetch /install/account-agent-follow.service "$WORK/account-agent-follow.service"
+install -m 0644 "$WORK/account-agent.service" "$WORK/account-agent.timer" "$WORK/account-agent-follow.service" /etc/systemd/system/
 systemctl daemon-reload
 
 say "試跑一次（--dry-run，不會改任何東西）"
@@ -282,9 +283,11 @@ fi
 if [ "$START" = 1 ]; then
 	systemctl enable --now account-agent.timer >/dev/null
 	systemctl start account-agent.service || warn "第一次同步失敗：journalctl -u account-agent.service"
-	SYNC_STATUS="已啟用，每 2 分鐘一次"
+	systemctl enable account-agent-follow.service >/dev/null
+	systemctl restart account-agent-follow.service
+	SYNC_STATUS="已啟用：portal 一有變動約一秒內同步，另每 15 分鐘一次"
 else
-	SYNC_STATUS="還沒啟用；確認後執行 systemctl enable --now account-agent.timer"
+	SYNC_STATUS="還沒啟用；確認後執行 systemctl enable --now account-agent.timer account-agent-follow.service"
 fi
 
 echo
@@ -292,6 +295,6 @@ say "完成"
 echo "  agent：   /usr/local/bin/portal-agent（設定 $CONFIG）"
 echo "  同步：    $SYNC_STATUS"
 echo "  核心模組：$KMOD_STATUS"
-echo "  記錄：    journalctl -u account-agent.service"
+echo "  記錄：    journalctl -u account-agent.service -u account-agent-follow.service"
 [ "$KMOD" = 2 ] && exit 3
 exit 0

@@ -214,7 +214,7 @@ pub fn serve(config: &Config) {
     };
     let mut last: Option<(String, Instant)> = None;
     loop {
-        if let Ok(Pulled::Fresh { value, raw }) = client.get::<Vec<QuotaOrder>>("/sync/v1/quotas", None) {
+        if let Ok(Pulled::Fresh { value, raw, .. }) = client.get::<Vec<QuotaOrder>>("/sync/v1/quotas", None) {
             // At once when what should be changed, otherwise now and then for the usage.
             let due = last
                 .as_ref()

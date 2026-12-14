@@ -104,6 +104,17 @@ impl T {
     async fn get(&self, path: &str, token: &str) -> Reply {
         self.call("GET", path, token, Value::Null).await
     }
+    /// A machine's conditional GET.
+    async fn get_if(&self, path: &str, token: &str, etag: &str) -> Reply {
+        let req = Request::builder()
+            .method("GET")
+            .uri(path)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header("If-None-Match", etag)
+            .body(Body::empty())
+            .unwrap();
+        self.send(req).await
+    }
     async fn post(&self, path: &str, token: &str, mut body: Value) -> Reply {
         // A user added by hand needs a student / employee id (DESIGN §2.6). Tests that are not
         // about it get the number the user would get as uid, which is what a lab does.
@@ -1260,7 +1271,9 @@ async fn machine_tokens_and_the_snapshot() {
     let r = t.get("/sync/v1/snapshot", &token).await.ok();
     let etag = r.headers[ETAG].to_str().unwrap().to_string();
     let snap: Snapshot = serde_json::from_value(r.body).unwrap();
-    assert_eq!(etag, format!("\"{}\"", snap.serial));
+    // the tag is a hash of the content, not the serial
+    assert_eq!(etag.len(), 26, "{etag}");
+    t.get_if("/sync/v1/snapshot", &token, &etag).await.is(304);
     assert_eq!(snap.team.name, "nlplab");
     assert_eq!(
         (snap.team.uid_ranges.clone(), snap.team.gid_ranges.clone()),
@@ -1641,7 +1654,8 @@ async fn storages_volumes_and_the_node_list() {
     // what the node gets: every level, parents first, gid, modes, sticky where something is below
     let r = t.get("/sync/v1/nodes", &machine).await.ok();
     let nodes: NodesSnapshot = serde_json::from_value(r.body).unwrap();
-    assert_eq!(r.headers[ETAG].to_str().unwrap(), format!("\"{}\"", nodes.serial));
+    let etag = r.headers[ETAG].to_str().unwrap().to_string();
+    t.get_if("/sync/v1/nodes", &machine, &etag).await.is(304);
     let st = &nodes.storages[0];
     assert_eq!(
         (st.nfs_host.as_str(), st.nfs_path.as_str()),
@@ -1681,7 +1695,7 @@ async fn storages_volumes_and_the_node_list() {
     );
     let req = Request::get("/sync/v1/nodes")
         .header(AUTHORIZATION, format!("Bearer {machine}"))
-        .header(IF_NONE_MATCH, format!("\"{}\"", nodes.serial))
+        .header(IF_NONE_MATCH, etag.clone())
         .body(Body::empty())
         .unwrap();
     t.send(req).await.is(304);
@@ -4418,6 +4432,113 @@ async fn jobs_side_by_side() {
     // a job the machine no longer knows of (it restarted) comes back
     let r = t.post(claim, &machine, json!({ "running": [ic, rb] })).await.ok();
     assert_eq!(r.body["id"], ra);
+}
+
+/// Machines hear of a change at once (DESIGN §6.2): a request that waits is answered as soon
+/// as what it asks for changed, and only then; a change elsewhere in the team does not
+/// disturb the other list.
+#[tokio::test]
+async fn long_polls() {
+    use std::time::{Duration, Instant};
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let tree = t.tree(team).await;
+    let machine = t.machine_token(team, "node01").await;
+    let tag = |r: &Reply| r.headers[ETAG].to_str().unwrap().to_string();
+    let accounts = tag(&t.get("/sync/v1/snapshot", &machine).await.ok());
+    let nodes = tag(&t.get("/sync/v1/nodes", &machine).await.ok());
+
+    // nothing changes: the answer comes when the time is up
+    let started = Instant::now();
+    t.get_if("/sync/v1/nodes?wait=1", &machine, &nodes).await.is(304);
+    assert!(started.elapsed() >= Duration::from_millis(900));
+
+    // a new user changes the accounts, not the volume list
+    t.member(team, "bob").await;
+    t.get_if("/sync/v1/nodes", &machine, &nodes).await.is(304);
+    let accounts2 = tag(&t.get("/sync/v1/snapshot", &machine).await);
+    assert_ne!(accounts2, accounts);
+
+    // a volume made while a machine waits wakes it up at once
+    let waiting = {
+        let (router, machine, nodes) = (t.router.clone(), machine.clone(), nodes.clone());
+        tokio::spawn(async move {
+            let req = Request::builder()
+                .uri("/sync/v1/nodes?wait=20")
+                .header(AUTHORIZATION, format!("Bearer {machine}"))
+                .header("If-None-Match", nodes)
+                .body(Body::empty())
+                .unwrap();
+            let started = Instant::now();
+            let res = router.oneshot(req).await.unwrap();
+            (res.status(), started.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    t.volume(&tree.code, &t.root, json!({ "name": "Woken", "group": tree.lab }))
+        .await;
+    let (status, took) = waiting.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+
+    // one connection for both: the tags, as soon as either differs
+    let nodes2 = tag(&t.get("/sync/v1/nodes", &machine).await);
+    let w = t
+        .get(
+            &format!(
+                "/sync/v1/watch?accounts={}&nodes={}&wait=5",
+                accounts.trim_matches('"'),
+                nodes.trim_matches('"')
+            ),
+            &machine,
+        )
+        .await
+        .ok();
+    assert_eq!(w.body["nodes"], nodes2.trim_matches('"'));
+    let (a, n) = (accounts2.trim_matches('"'), nodes2.trim_matches('"'));
+    t.get(&format!("/sync/v1/watch?accounts={a}&nodes={n}&wait=1"), &machine)
+        .await
+        .is(304);
+
+    // a machine waiting for work gets it as soon as it is asked for
+    let worker = t.machine_token(team, "portal").await;
+    let vol = t
+        .volume(&tree.code, &t.root, json!({ "name": "Job", "group": tree.lab }))
+        .await;
+    let waiting = {
+        let (router, worker) = (t.router.clone(), worker.clone());
+        tokio::spawn(async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/sync/v1/jobs/claim?wait=20")
+                .header(AUTHORIZATION, format!("Bearer {worker}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let started = Instant::now();
+            let res = router.oneshot(req).await.unwrap();
+            (res.status(), started.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    t.post(
+        &format!("/api/v1/volumes/{vol}/jobs"),
+        &t.root,
+        json!({ "kind": "repair" }),
+    )
+    .await
+    .ok();
+    let (status, took) = waiting.await.unwrap();
+    assert_eq!(
+        (status, took < Duration::from_secs(5)),
+        (StatusCode::OK, true),
+        "{took:?}"
+    );
+    // nothing else asked for: 204 when the time is up
+    let job = t.get(&format!("/api/v1/volumes/{vol}/jobs"), &t.root).await.ok().body["jobs"][0]["id"].clone();
+    t.post("/sync/v1/jobs/claim?wait=1", &worker, json!({ "running": [job] }))
+        .await
+        .is(204);
 }
 
 /// What a node being installed fetches, without a session (DESIGN §6.1).
