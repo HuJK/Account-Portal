@@ -4776,6 +4776,176 @@ async fn renaming_and_removing() {
     assert_eq!(jobs.body["jobs"][0]["status"], "cancelled");
 }
 
+/// What waits for a decision, and what people are told (§2.10): the to-do list is the
+/// requests themselves, gone for every reviewer once one decided; notifications go to whoever
+/// asked or is concerned, never to whoever did it.
+#[tokio::test]
+async fn todo_and_notifications() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let (_, bob_s) = t.member(team, "bob").await;
+    let tree = t.tree(team).await;
+    let rev = t.account("rev").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/roles/reviewer"),
+        &t.root,
+        json!({ "accounts": ["rev"] }),
+    )
+    .await
+    .ok();
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "group_approval": true, "registration_mode": "approval" }),
+    )
+    .await
+    .ok();
+    let kinds = |v: &Value| -> Vec<String> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["kind"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // two requests wait: a project and a registration
+    let asked = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &alice_s,
+            json!({ "name": "speech", "description": "speech models" }),
+        )
+        .await
+        .ok()
+        .id();
+    let applied = t
+        .post(&format!("/api/v1/register/{team}"), "", application("carol"))
+        .await
+        .is(201);
+    let request = applied.body["request"]["id"].as_i64().unwrap();
+    let carol = t.login("carol", "carol-password").await;
+    let todo = t.get("/api/v1/me/todo", &rev).await.ok().body;
+    assert_eq!(kinds(&todo), ["registration", "group"]);
+    assert_eq!(todo["items"][1]["by"], "alice");
+    assert_eq!(todo["items"][1]["detail"]["description"], "speech models");
+    assert_eq!(t.get("/api/v1/me/badges", &rev).await.ok().body["todo"], 2);
+    // nothing for those who may not decide
+    assert_eq!(t.get("/api/v1/me/todo", &bob_s).await.ok().body["items"], json!([]));
+
+    // one reviewer decides: gone for everybody; whoever asked is told
+    t.post(
+        &format!("/api/v1/groups/{asked}/reject"),
+        &rev,
+        json!({ "reason": "say more" }),
+    )
+    .await
+    .ok();
+    t.post(
+        &format!("/api/v1/teams/{team}/registrations/{request}"),
+        &t.root,
+        json!({ "action": "approve", "username": "carol", "uid": 5100 }),
+    )
+    .await
+    .ok();
+    assert_eq!(t.get("/api/v1/me/todo", &rev).await.ok().body["items"], json!([]));
+    assert_eq!(t.get("/api/v1/me/todo", &t.root).await.ok().body["items"], json!([]));
+    let mine = t.get("/api/v1/me/notifications", &alice_s).await.ok().body;
+    assert_eq!(
+        (kinds(&mine), mine["unread"].clone()),
+        (vec!["group.rejected".to_string()], json!(1))
+    );
+    assert_eq!(
+        (
+            mine["items"][0]["data"]["reason"].clone(),
+            mine["items"][0]["link"].clone()
+        ),
+        (json!("say more"), json!(format!("/groups/{asked}")))
+    );
+    let theirs = t.get("/api/v1/me/notifications", &carol).await.ok().body;
+    assert_eq!(kinds(&theirs), ["registration.approved"]);
+    // the reviewer is not told what they did
+    assert_eq!(
+        t.get("/api/v1/me/notifications", &rev).await.ok().body["items"],
+        json!([])
+    );
+
+    // members: those added or taken out hear of it, not who did it
+    let proj = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &t.root,
+            json!({ "name": "proj" }),
+        )
+        .await
+        .ok()
+        .id();
+    let members = format!("/api/v1/groups/{proj}/members");
+    t.put(&members, &t.root, json!({ "users": ["alice", "bob"] }))
+        .await
+        .ok();
+    t.put(&members, &t.root, json!({ "users": ["bob"] })).await.ok();
+    let mine = t.get("/api/v1/me/notifications", &alice_s).await.ok().body;
+    assert_eq!(kinds(&mine), ["member.removed", "member.added", "group.rejected"]);
+    assert_eq!(mine["items"][1]["data"]["by"], "root");
+    assert_eq!(
+        kinds(&t.get("/api/v1/me/notifications", &bob_s).await.ok().body),
+        ["member.added"]
+    );
+
+    // NAS work: whoever asked hears how it ended, once the machine is done
+    let vol = t
+        .volume(&tree.code, &t.root, json!({ "name": "Work", "group": proj }))
+        .await;
+    t.post(
+        &format!("/api/v1/volumes/{vol}/rename"),
+        &t.root,
+        json!({ "name": "Done" }),
+    )
+    .await
+    .is(202);
+
+    let before = t.get("/api/v1/me/notifications", &t.root).await.ok().body;
+    assert!(!kinds(&before).contains(&"job.done".to_string()));
+    t.work(team).await;
+    let theirs = t.get("/api/v1/me/notifications", &t.root).await.ok().body;
+    let done = theirs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "job.done")
+        .unwrap();
+    assert_eq!(
+        (
+            done["data"]["job"].clone(),
+            done["data"]["target"].clone(),
+            done["link"].clone()
+        ),
+        (json!("rename"), json!("Code/Done"), json!(format!("/volumes/{vol}")))
+    );
+
+    // read: one, then all
+    let first = mine["items"][0]["id"].clone();
+    let r = t
+        .post("/api/v1/me/notifications/read", &alice_s, json!({ "ids": [first] }))
+        .await
+        .ok();
+    assert_eq!(r.body["unread"], 2);
+    let r = t.post("/api/v1/me/notifications/read", &alice_s, json!({})).await.ok();
+    assert_eq!(r.body["unread"], 0);
+    assert_eq!(
+        t.get("/api/v1/me/badges", &alice_s).await.ok().body,
+        json!({ "unread": 0, "todo": 0 })
+    );
+    // nobody reads another's
+    t.post("/api/v1/me/notifications/read", &bob_s, json!({ "ids": [first] }))
+        .await
+        .ok();
+    assert_eq!(t.get("/api/v1/me/badges", &bob_s).await.ok().body["unread"], 1);
+    let _ = (tree.storage, tree.lab, tree.dataset, tree.audio);
+}
+
 /// What a node being installed fetches, without a session (DESIGN §6.1).
 #[tokio::test]
 async fn node_install_files() {

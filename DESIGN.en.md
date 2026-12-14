@@ -5,7 +5,7 @@ orgs / teams / groups / users, and a Linux client periodically pulls its team's
 snapshot and merges it into the local `passwd` / `shadow` / `group` /
 `authorized_keys` files.
 
-> English version of `DESIGN.md` (v0.21). The Chinese document is authoritative
+> English version of `DESIGN.md` (v0.22). The Chinese document is authoritative
 > when the two diverge.
 
 ---
@@ -238,6 +238,23 @@ DELETE /groups/{g}                               # whoever asked may withdraw th
 - **More than 1 TiB, or no limit, takes somebody's yes**: an admin creating the group may give it; in a team that reviews, a user may ask for any number and whoever approves may give another (`POST /groups/{g}/approve` with `{quota}`); in a team that does not, what a user creates gets 100 GiB at most and a team admin raises it later. Once it exists only a team admin changes the quota.
 - **When rejected**: `status_reason` comes back to whoever asked on the group's page, under "my projects" on the overview and in the list of groups.
 - How the number reaches the NAS is in §10.11: it is the project's default limit on every mount point.
+
+### 2.10 To do and notifications
+
+The sidebar has "To do" and "Notifications", each with a count, refreshed on every page and once a minute.
+
+- **To do** (only for those who may decide: team admins, reviewers): registrations and project groups waiting for a decision. It is not stored but worked out from the requests each time, so once any reviewer decided it is gone for all of them. Project groups can be approved (with another quota if wanted) or rejected right on the to-do page; registrations link to the team's Registrations tab, where the username and uid can be changed.
+- **Notifications** (per portal account, kept in `notifications`): my registration approved or rejected (with the reason); a project group I asked for approved (saying so if the quota was changed) or rejected (with the reason); I was added to or removed from a project group (saying by whom); NAS work I asked for (rename, remove, archive, restore, purge, import, repair) done, failed or cancelled. The automatic measuring is not reported.
+- **Nobody is told what they did themselves**: a reviewer does not hear of their own rejection, for one.
+- Each is read or unread; opening one marks it read and goes to the page it is about; all can be marked read at once. The newest 200 of an account are kept.
+- Notifications are in the web interface only; no email yet (accounts have an email field, so it can be added later).
+
+```
+GET  /me/badges                                   # {unread, todo}: the sidebar's two numbers
+GET  /me/todo                                     # {items: [{kind: registration|group, team, id, name, by, at, detail, link}]}
+GET  /me/notifications?limit=50&before=<id>      # {unread, items: [{id, kind, data, link, created_at, read}]}, newest first
+POST /me/notifications/read                       # {ids?}: without ids, all of them; answers {unread}
+```
 
 ---
 

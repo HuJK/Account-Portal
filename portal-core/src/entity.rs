@@ -458,3 +458,15 @@ pub struct QuotaOverride {
     /// `None`: no limit for this one.
     pub bytes: Option<u64>,
 }
+
+/// One thing a person was told (DESIGN §2.10).
+#[derive(Debug, Clone)]
+pub struct Notification {
+    pub id: i64,
+    pub team_id: Option<TeamId>,
+    pub kind: String,
+    pub data: serde_json::Value,
+    pub link: String,
+    pub created_at: i64,
+    pub read_at: Option<i64>,
+}

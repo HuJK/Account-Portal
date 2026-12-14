@@ -8,6 +8,7 @@
 mod admin;
 mod files;
 mod install;
+mod notices;
 mod onboarding;
 mod people;
 mod quota;
@@ -310,6 +311,10 @@ fn management() -> Router<AppRef> {
         .route("/me/ssh-keys", get(admin::me_keys).post(admin::me_key_add))
         .route("/me/ssh-keys/{key}", axum::routing::delete(admin::me_key_delete))
         .route("/me/volumes", get(storage::my_volumes))
+        .route("/me/notifications", get(notices::list))
+        .route("/me/notifications/read", post(notices::read))
+        .route("/me/todo", get(notices::todo))
+        .route("/me/badges", get(notices::badges))
         // accounts (system admin)
         .route("/accounts", get(admin::accounts).post(admin::account_create))
         .route(

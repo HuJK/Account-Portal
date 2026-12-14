@@ -13,6 +13,7 @@ use crate::entity::*;
 use crate::error::{conflict, invalid, DomainError, Result};
 use crate::vo::{check_password, check_text, normalize_login, CryptHash, Username};
 
+use super::notice::{Notice, NoticeService};
 use super::user::{apply_profile, check_student_id, AccountLink, NewUser, ProfilePatch, UserService};
 use super::{AuditScope, Cx};
 
@@ -343,6 +344,17 @@ impl RegistrationService {
             format!("team:{}/user:{}", team.name, user.username.as_str()),
             json!({ "request": id.0, "uid": user.uid.0, "account": account.login }),
         )?;
+        NoticeService::send(
+            cx,
+            Some(actor),
+            Some(request.account_id),
+            Notice {
+                kind: "registration.approved",
+                team: Some(team.id),
+                data: json!({ "team": team.name, "username": user.username.as_str(), "uid": user.uid.0 }),
+                link: "/".into(),
+            },
+        )?;
         Ok(user)
     }
 
@@ -367,6 +379,17 @@ impl RegistrationService {
             "registration.reject",
             format!("team:{}/user:{}", team.name, request.username),
             json!({ "request": id.0, "reason": reason.trim() }),
+        )?;
+        NoticeService::send(
+            cx,
+            Some(actor),
+            Some(request.account_id),
+            Notice {
+                kind: "registration.rejected",
+                team: Some(team.id),
+                data: json!({ "team": team.name, "username": request.username, "reason": reason.trim() }),
+                link: "/".into(),
+            },
         )
     }
 }

@@ -277,6 +277,23 @@ pub trait Store {
     /// A new name and path, and the live volumes below it follow.
     fn volume_move(&mut self, id: VolumeId, name: &str, path: &str) -> Result<()>;
     fn volume_set_trash_bytes(&mut self, id: VolumeId, bytes: u64) -> Result<()>;
+    /// Keeps only the newest `keep` of the account.
+    #[allow(clippy::too_many_arguments)]
+    fn notification_insert(
+        &mut self,
+        account: AccountId,
+        team: Option<TeamId>,
+        kind: &str,
+        data: &serde_json::Value,
+        link: &str,
+        now: i64,
+        keep: usize,
+    ) -> Result<()>;
+    /// Newest first; `before`: only those with a smaller id.
+    fn notifications(&self, account: AccountId, limit: usize, before: Option<i64>) -> Result<Vec<Notification>>;
+    fn notifications_unread(&self, account: AccountId) -> Result<u64>;
+    /// `None`: all of them.
+    fn notifications_read(&mut self, account: AccountId, ids: Option<&[i64]>, now: i64) -> Result<()>;
     /// The group an archived volume comes back to.
     fn volume_set_archived_group(&mut self, id: VolumeId, group: GroupId) -> Result<()>;
     /// Whether `path` of the storage is a live volume's, or an open job is about to put a

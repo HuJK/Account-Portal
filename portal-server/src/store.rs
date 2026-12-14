@@ -1230,6 +1230,74 @@ impl Store for SqliteStore<'_> {
             id.0,
         )
     }
+    fn notification_insert(
+        &mut self,
+        account: AccountId,
+        team: Option<TeamId>,
+        kind: &str,
+        data: &serde_json::Value,
+        link: &str,
+        now: i64,
+        keep: usize,
+    ) -> Result<()> {
+        self.exec(
+            "INSERT INTO notifications (account_id, team_id, kind, data, link, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![account.0, team.map(|t| t.0), kind, data.to_string(), link, now],
+        )?;
+        self.exec(
+            "DELETE FROM notifications WHERE account_id = ?1 AND id NOT IN \
+             (SELECT id FROM notifications WHERE account_id = ?1 ORDER BY id DESC LIMIT ?2)",
+            params![account.0, keep as i64],
+        )?;
+        Ok(())
+    }
+    fn notifications(&self, account: AccountId, limit: usize, before: Option<i64>) -> Result<Vec<Notification>> {
+        self.rows(
+            "SELECT id, team_id, kind, data, link, created_at, read_at FROM notifications \
+             WHERE account_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
+            params![account.0, before.unwrap_or(i64::MAX), limit as i64],
+            |r| {
+                let data: String = r.get(3)?;
+                Ok(Notification {
+                    id: r.get(0)?,
+                    team_id: r.get::<_, Option<i64>>(1)?.map(TeamId),
+                    kind: r.get(2)?,
+                    data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+                    link: r.get(4)?,
+                    created_at: r.get(5)?,
+                    read_at: r.get(6)?,
+                })
+            },
+        )
+    }
+    fn notifications_unread(&self, account: AccountId) -> Result<u64> {
+        self.conn
+            .query_row(
+                "SELECT count(*) FROM notifications WHERE account_id = ?1 AND read_at IS NULL",
+                [account.0],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as u64)
+            .map_err(db)
+    }
+    fn notifications_read(&mut self, account: AccountId, ids: Option<&[i64]>, now: i64) -> Result<()> {
+        match ids {
+            None => self.exec(
+                "UPDATE notifications SET read_at = ?2 WHERE account_id = ?1 AND read_at IS NULL",
+                params![account.0, now],
+            )?,
+            Some(ids) => {
+                for id in ids {
+                    self.exec(
+                        "UPDATE notifications SET read_at = ?3 WHERE account_id = ?1 AND id = ?2 AND read_at IS NULL",
+                        params![account.0, id, now],
+                    )?;
+                }
+                0
+            }
+        };
+        Ok(())
+    }
     fn volume_set_trash_bytes(&mut self, id: VolumeId, bytes: u64) -> Result<()> {
         self.exec_one(
             "UPDATE volumes SET trash_bytes = ?2 WHERE id = ?1",

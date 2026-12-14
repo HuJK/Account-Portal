@@ -9,6 +9,7 @@ use crate::error::{conflict, invalid, DomainError, Result};
 use crate::vo::{check_text, Gid, GroupName};
 use portal_types::storage::Visibility;
 
+use super::notice::{Notice, NoticeService};
 use super::user::UserService;
 use super::volume::VolumeService;
 use super::{AuditScope, Cx};
@@ -416,6 +417,37 @@ impl GroupService {
         };
         let added = names(&|u| !before.contains(u))?;
         let removed = names(&|u| !ids.contains(u))?;
+        // Those added or taken out hear of it, not the one who did it.
+        let changes: Vec<(UserId, &'static str)> = ids
+            .iter()
+            .filter(|u| !before.contains(u))
+            .map(|u| (*u, "member.added"))
+            .chain(
+                before
+                    .iter()
+                    .filter(|u| !ids.contains(u))
+                    .map(|u| (*u, "member.removed")),
+            )
+            .collect();
+        let by = match actor.account_id {
+            Some(a) => cx.store.account_get(a).map(|a| a.login).unwrap_or_default(),
+            None => String::new(),
+        };
+        for (user, kind) in changes {
+            let to = NoticeService::account_of(cx, user)?;
+            NoticeService::send(
+                cx,
+                Some(actor),
+                to,
+                Notice {
+                    kind,
+                    team: Some(team.id),
+                    data: json!({ "team": team.name, "group": group.name.as_str(), "label": Self::label(&group),
+                                  "by": by }),
+                    link: format!("/groups/{}", id.0),
+                },
+            )?;
+        }
         cx.audit(
             actor,
             AuditScope::Team(scope),
@@ -461,7 +493,32 @@ impl GroupService {
             Self::target(&team, group.name.as_str()),
             json!({ "reason": reason, "quota": grant }),
         )?;
-        cx.store.group_get(id)
+        let now = cx.store.group_get(id)?;
+        // Whoever asked for it hears how it went.
+        if let GroupKind::Normal { owner: Some(owner) } = now.kind {
+            let to = NoticeService::account_of(cx, owner)?;
+            NoticeService::send(
+                cx,
+                Some(actor),
+                to,
+                Notice {
+                    kind: if approve { "group.approved" } else { "group.rejected" },
+                    team: Some(team.id),
+                    data: json!({ "team": team.name, "group": now.name.as_str(), "label": Self::label(&now),
+                                  "reason": reason, "quota": now.quota.unwrap_or(0), "asked": group.quota.unwrap_or(0) }),
+                    link: format!("/groups/{}", id.0),
+                },
+            )?;
+        }
+        Ok(now)
+    }
+
+    fn label(g: &Group) -> String {
+        if g.display_name.is_empty() {
+            g.name.as_str().to_string()
+        } else {
+            g.display_name.clone()
+        }
     }
 
     pub fn delete(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, force: bool) -> Result<()> {

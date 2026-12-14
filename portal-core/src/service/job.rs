@@ -12,6 +12,7 @@ use crate::error::{conflict, invalid, DomainError, Result};
 use crate::ports::NewJob;
 use crate::storage::nfs_target;
 
+use super::notice::{Notice, NoticeService};
 use super::{AuditScope, Cx};
 
 /// A running job whose machine has been silent this long may be taken by another machine,
@@ -286,6 +287,32 @@ impl JobService {
             (false, false) => JobStatus::Failed,
         };
         cx.store.job_finish(id, status, &report, cx.now)?;
+        // Whoever asked hears how it ended; measuring is the portal's own.
+        if job.kind != JobKind::Measure {
+            let volume = cx.store.volume_get(job.volume)?;
+            let gone = status == JobStatus::Done && matches!(job.kind, JobKind::Remove | JobKind::Purge);
+            NoticeService::send(
+                cx,
+                None,
+                job.created_by,
+                Notice {
+                    kind: match status {
+                        JobStatus::Done => "job.done",
+                        JobStatus::Cancelled => "job.cancelled",
+                        _ => "job.failed",
+                    },
+                    team: Some(job.team_id),
+                    data: json!({ "job": job.kind.as_str(), "volume": volume.name, "path": volume.path,
+                                  "target": job.target, "message": report.message, "problems": report.problems.len(),
+                                  "scanned": report.scanned, "changed": report.changed }),
+                    link: if gone {
+                        format!("/browse/{}", volume.storage.0)
+                    } else {
+                        format!("/volumes/{}", job.volume.0)
+                    },
+                },
+            )?;
+        }
         if status != JobStatus::Done {
             return Ok(());
         }

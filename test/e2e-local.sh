@@ -241,7 +241,7 @@ cp -a "$NODE/etc" "$NODE/etc.forged"
 sed -i 's#^alice:x:5000:5000:.*#alice:x:0:0:pwned:/root:/bin/bash#' "$NODE/etc/passwd"
 cp "$NODE/etc/passwd" "$WORK/forged"
 agent sync && bad "the run went on" || ok "the run stops: a line below 1000 is never the agent's to remove"
-has "it names the account" "$WORK/agent.out" 'the local account alice is outside the managed ranges'
+has "it names the account" "$WORK/agent.out" 'the local account alice (uid 0) is outside the managed ranges'
 eq "and leaves the file for a person to look at" "$(cat "$NODE/etc/passwd")" "$(cat "$WORK/forged")"
 cp "$NODE/etc.forged/passwd" "$NODE/etc/passwd"
 agent sync && ok "once it is cleared up, runs succeed again" || bad "run: $(cat "$WORK/agent.out")"

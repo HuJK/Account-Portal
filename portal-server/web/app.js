@@ -468,6 +468,8 @@ async function visibleTeams() {
 const routes = [
   [/^\/$/, pageHome],
   [/^\/me$/, pageMe],
+  [/^\/notifications$/, pageNotifications],
+  [/^\/todo$/, pageTodo],
   [/^\/orgs$/, pageOrgs],
   [/^\/orgs\/(\d+)$/, pageOrg],
   [/^\/teams\/(\d+)\/users\/(\d+)$/, pageUser],
@@ -574,8 +576,129 @@ function showLogin() {
 
 // ---- shell -----------------------------------------------------------------------------
 
+// ---- notifications and to do (DESIGN §2.10) ----------------------------------------------
+
+/** Whether the asker decides on anything: registrations or project groups, in some team. */
+const mayDecide = () => isSys() || me.org_admin_of.length > 0 || me.team_admin_of.length > 0
+  || Object.values(me.team_perms || {}).some((ps) => ps.includes('registrations.decide') || ps.includes('groups.approve'));
+/** The sidebar's two numbers, asked for on every page and once a minute. */
+const badgeCounts = { unread: 0, todo: 0 };
+let badgeTimer = null;
+async function refreshBadges() {
+  try {
+    Object.assign(badgeCounts, await api('GET', '/me/badges'));
+  } catch { return; }
+  for (const el of document.querySelectorAll('[data-badge]')) {
+    const n = badgeCounts[el.dataset.badge] || 0;
+    el.textContent = n > 99 ? '99+' : String(n);
+    el.hidden = n === 0;
+  }
+  clearTimeout(badgeTimer);
+  badgeTimer = setTimeout(refreshBadges, 60000);
+}
+function badgeItem(p, label, key) {
+  const count = h('span', { class: 'count', 'data-badge': key, hidden: !badgeCounts[key] }, String(badgeCounts[key] || ''));
+  const path = location.hash.slice(1) || '/';
+  return h('a', { href: '#' + p, class: path === p ? 'active' : null }, h('span', null, label), count);
+}
+
+const gib = (b) => `${Math.round((b / 1024 ** 3) * 10) / 10} GB`;
+/** What a notification says, in the reader's language. */
+function noticeText(n) {
+  const d = n.data || {};
+  const g = d.label || d.group;
+  const vol = d.target ? d.target.split('/').pop() : d.volume;
+  switch (n.kind) {
+    case 'registration.approved': return tr(`你在 ${d.team} 的註冊申請通過了：帳號 ${d.username}`, `Your registration with ${d.team} was approved: user ${d.username}`);
+    case 'registration.rejected': return tr(`你在 ${d.team} 的註冊申請沒有通過${d.reason ? `：${d.reason}` : ''}`, `Your registration with ${d.team} was not approved${d.reason ? `: ${d.reason}` : ''}`);
+    case 'group.approved': return tr(`專案群組「${g}」通過了${d.quota !== d.asked ? `，容量上限 ${d.quota ? gib(d.quota) : '不限'}（申請 ${d.asked ? gib(d.asked) : '不限'}）` : ''}`,
+      `Project group "${g}" was approved${d.quota !== d.asked ? `, with ${d.quota ? gib(d.quota) : 'no limit'} (asked for ${d.asked ? gib(d.asked) : 'no limit'})` : ''}`);
+    case 'group.rejected': return tr(`專案群組「${g}」沒有通過${d.reason ? `：${d.reason}` : ''}`, `Project group "${g}" was not approved${d.reason ? `: ${d.reason}` : ''}`);
+    case 'member.added': return tr(`${d.by || '管理員'} 把你加進了專案群組「${g}」`, `${d.by || 'An admin'} added you to project group "${g}"`);
+    case 'member.removed': return tr(`${d.by || '管理員'} 把你移出了專案群組「${g}」`, `${d.by || 'An admin'} removed you from project group "${g}"`);
+    case 'job.done': case 'job.failed': case 'job.cancelled': {
+      const what = `${JOB_KIND[d.job] || d.job}「${d.job === 'rename' || d.job === 'restore' ? vol : d.volume}」`;
+      const how = n.kind === 'job.done' ? tr('完成了', 'is done') : n.kind === 'job.cancelled' ? tr('已取消', 'was cancelled') : tr('沒有完成', 'did not finish');
+      const more = n.kind === 'job.failed' && (d.message || d.problems) ? `：${d.message || tr(`${d.problems} 個問題`, `${d.problems} problems`)}` : '';
+      return `${what} ${how}${more}`;
+    }
+    default: return n.kind;
+  }
+}
+const noticeTone = (n) => (/rejected|failed|removed/.test(n.kind) ? 'danger' : /approved|done|added/.test(n.kind) ? 'ok' : '');
+
+async function pageNotifications() {
+  const box = h('div', { class: 'stack' });
+  let items = [];
+  let more = true;
+  const open = async (n) => {
+    if (!n.read) await api('POST', '/me/notifications/read', { ids: [n.id] }).catch(() => null);
+    refreshBadges();
+    go(n.link || '/');
+  };
+  const draw = () => {
+    box.replaceChildren(items.length
+      ? h('div', { class: 'notices' }, items.map((n) => h('a', { href: '#' + (n.link || '/'), class: 'notice-row' + (n.read ? '' : ' unread'),
+        onclick: (e) => { e.preventDefault(); open(n); } },
+        h('span', { class: 'dot ' + noticeTone(n) }),
+        h('span', { class: 'notice-text' }, noticeText(n)),
+        h('span', { class: 'muted small nowrap' }, fmtTime(n.created_at)))))
+      : h('p', { class: 'muted' }, tr('還沒有通知。', 'No notifications yet.')),
+    ...(more && items.length ? [h('button', { type: 'button', onclick: load }, tr('更早的', 'Older'))] : []));
+  };
+  async function load() {
+    const before = items.length ? `&before=${items[items.length - 1].id}` : '';
+    const r = await api('GET', `/me/notifications?limit=50${before}`);
+    items = items.concat(r.items);
+    more = r.items.length === 50;
+    draw();
+  }
+  await load();
+  const readAll = h('button', { type: 'button', onclick: () => act(async () => {
+    await api('POST', '/me/notifications/read', {});
+    items = items.map((n) => ({ ...n, read: true }));
+    draw();
+    refreshBadges();
+  }, tr('全部標為已讀', 'All marked read')) }, tr('全部標為已讀', 'Mark all read'));
+  return h('div', { class: 'page' },
+    pageHead(tr('通知', 'Notifications'), { sub: tr('你申請的事情的結果、和你有關的變動、你要求的 NAS 工作；保留最近 200 則', 'Results of what you asked for, changes that concern you, NAS work you asked for; the last 200 are kept'), actions: [readAll] }),
+    box);
+}
+
+async function pageTodo() {
+  const { items } = await api('GET', '/me/todo');
+  refreshBadges();
+  const regs = items.filter((x) => x.kind === 'registration');
+  const groups = items.filter((x) => x.kind === 'group');
+  const asGroup = (x) => ({ id: x.id, name: x.name, display_name: x.name, description: x.detail.description, quota: x.detail.quota });
+  return h('div', { class: 'page' },
+    pageHead(tr('待辦', 'To do'), { sub: tr('等你決定的事；任何一位審核的人處理之後就會從這裡消失', 'What waits for your decision; it goes from here once any reviewer has decided') }),
+    items.length ? null : h('p', { class: 'muted' }, tr('沒有等你決定的事。', 'Nothing waits for you.')),
+    groups.length ? panel(tr('等待審核的專案群組', 'Project groups waiting for approval'), { flush: true },
+      table(['Team', tr('專案群組', 'Project group'), tr('申請人', 'Asked by'), tr('用途說明', 'What it is for'), { label: tr('容量上限', 'Quota'), class: 'num' }, ''],
+        groups.map((x) => h('tr', null,
+          h('td', null, x.team),
+          h('td', null, link(`/groups/${x.id}`, x.name), h('div', { class: 'muted small' }, `gid ${x.detail.gid}`)),
+          h('td', null, x.by || '—'),
+          h('td', { class: 'pre-wrap' }, x.detail.description || h('span', { class: 'faint' }, tr('（沒有填）', '(none given)'))),
+          h('td', { class: 'num' }, quotaText(x.detail.quota)),
+          h('td', { class: 'actions' },
+            h('button', { class: 'small primary', type: 'button', onclick: () => approveDialog(asGroup(x)) }, tr('同意', 'Approve')),
+            h('button', { class: 'small danger', type: 'button', onclick: () => formDialog({
+              title: tr(`退回 ${x.name}？`, `Reject ${x.name}?`), columns: 1, submitText: tr('退回', 'Reject'), danger: true,
+              fields: [{ name: 'reason', label: tr('原因（申請人看得到）', 'Reason (shown to whoever asked)'), wide: true }],
+              onSubmit: async (f) => { await api('POST', `/groups/${x.id}/reject`, { reason: f.reason }); toast(tr('已退回', 'Rejected')); await refresh(); },
+            }) }, tr('退回', 'Reject'))))))) : null,
+    regs.length ? panel(tr('註冊申請', 'Registrations'), { flush: true, sub: tr('在 team 的「註冊審核」分頁決定：那裡可以改帳號名稱與 uid', 'Decide on the team\'s Registrations tab, where the username and uid can be changed') },
+      table(['Team', 'Username', tr('姓名', 'Name'), tr('送出時間', 'Submitted'), ''],
+        regs.map((x) => rowLink(x.link,
+          h('td', null, x.team), h('td', null, mono(x.name)), h('td', null, x.detail.full_name || '—'),
+          h('td', null, fmtTime(x.at)), h('td', { class: 'actions' }, link(x.link, tr('去審核', 'Review'))))))) : null);
+}
+
 async function sidebar(path) {
   const active = (p, exact) => (exact ? path === p : path === p || path.startsWith(p + '/'));
+  refreshBadges();
   const item = (p, label, hint, exact = false) =>
     h('a', { href: '#' + p, class: active(p, exact) ? 'active' : null }, h('span', null, label), hint ? h('span', { class: 'hint' }, hint) : null);
 
@@ -598,6 +721,8 @@ async function sidebar(path) {
         item('/', tr('總覽', 'Overview'), null, true),
         h('a', { href: '#/browse', class: path === '/browse' || path.startsWith('/browse/') || path.startsWith('/volumes/') ? 'active' : null }, h('span', null, tr('存放區', 'Volumes'))),
         item('/files', tr('檔案', 'Files')),
+        badgeItem('/notifications', tr('通知', 'Notifications'), 'unread'),
+        mayDecide() ? badgeItem('/todo', tr('待辦', 'To do'), 'todo') : null,
         item('/me', tr('個人設定', 'My settings'))),
       teamLinks.length ? h('nav', { class: 'nav nav-group' }, h('div', { class: 'nav-label' }, 'Team'), teamLinks) : null,
       admin.length ? h('nav', { class: 'nav nav-group' }, h('div', { class: 'nav-label' }, tr('管理', 'Admin')), admin) : null,
