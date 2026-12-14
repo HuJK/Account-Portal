@@ -83,9 +83,7 @@ impl QuotaService {
             authorize(actor, Action::ManageMountPoints)?;
             let dataset = dataset.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
             if dataset.as_deref().is_some_and(|d| !dataset_ok(d)) {
-                return invalid(
-                    "a ZFS dataset is named like MainPool/DS: letters, digits and _ . : - between slashes",
-                );
+                return invalid("a ZFS dataset is named like MainPool/DS: letters, digits and _ . : - between slashes");
             }
             mount.dataset = dataset;
         }
