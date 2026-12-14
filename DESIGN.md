@@ -88,7 +88,7 @@ Storage ──< Volume ──< Volume ──< …       一棵樹；每個 Volum
 | 刪 org | 有 team 時拒絕（RESTRICT）；resource.org_id → NULL |
 | 刪 team | CASCADE 刪 users/groups/ranges/machine tokens；resource.team_id → NULL（group_id 隨 group 刪除一併 NULL）。UI 要求輸入 team 名確認 |
 | 刪 user | CASCADE 刪 user group、ssh keys、group memberships；group.owner → NULL；Account 不動 |
-| 刪 group | 見不變量 7；memberships CASCADE；resource.group_id → NULL |
+| 刪 group | 見不變量 7；memberships CASCADE；resource.group_id → NULL。名下還有未封存的存放區時拒絕（§10.6）；**NAS 上還有這個 gid 的檔案時也拒絕**（v0.26）：gid 刪掉後會再分配給新專案（取範圍內最小的空號），新專案會接手那些檔案。依據是掛載點最近一次回報的群組用量（§10.11，約每 5 分鐘一次），只看有統計專案群組的掛載點；封存的存放區在垃圾桶裡、誰都進不去，量到的大小（`trash_bytes`）從用量中扣掉，還沒量好的那個掛載點這次不檢查。錯誤訊息列出每個掛載點的用量與多久前讀的 |
 | 刪 account | posix users 的 account_id → SET NULL（posix 帳號不消失，回到未認領狀態） |
 
 ### 2.6 User 欄位

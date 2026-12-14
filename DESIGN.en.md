@@ -5,7 +5,7 @@ orgs / teams / groups / users, and a Linux client periodically pulls its team's
 snapshot and merges it into the local `passwd` / `shadow` / `group` /
 `authorized_keys` files.
 
-> English version of `DESIGN.md` (v0.25). The Chinese document is authoritative
+> English version of `DESIGN.md` (v0.26). The Chinese document is authoritative
 > when the two diverge.
 
 ---
@@ -115,7 +115,7 @@ line, the DB is the backstop:
 | Delete org | Rejected while it has teams (RESTRICT); resource.org_id → NULL |
 | Delete team | CASCADE deletes users/groups/ranges/machine tokens; resource.team_id → NULL (group_id nulled via group deletion). UI requires typing the team name to confirm |
 | Delete user | CASCADE deletes the user group, ssh keys, group memberships; group.owner → NULL; the Account is untouched |
-| Delete group | See invariant 7; memberships CASCADE; resource.group_id → NULL |
+| Delete group | See invariant 7; memberships CASCADE; resource.group_id → NULL. Refused while it owns volumes that are not archived (§10.6); **also refused while files on the NAS still have its gid** (v0.26): a deleted gid is given to a new project later (the lowest free one in the range), which would take those files over. It goes by the group usage each mount point last reported (§10.11, about every 5 minutes), on the mount points that measure projects; archived volumes are in the trash, out of everybody's reach, so their measured size (`trash_bytes`) is taken off, and a mount point whose archived volumes are not measured yet is not checked this time. The error lists the usage on each mount point and how long ago it was read |
 | Delete account | posix users' account_id → SET NULL (the posix account survives, back to unclaimed) |
 
 ### 2.6 User fields

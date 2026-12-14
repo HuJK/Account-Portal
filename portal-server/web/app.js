@@ -2057,10 +2057,12 @@ async function pageGroup(id) {
         },
       }),
       h('div', { class: 'spread' },
-        h('p', { class: 'muted' }, tr('名下還有未封存的存放區時不能刪除。', 'Cannot be deleted while it owns volumes that are not archived.')),
+        h('p', { class: 'muted' }, tr('名下還有未封存的存放區，或 NAS 上還有屬於它的檔案時，不能刪除。',
+          'Cannot be deleted while it owns volumes that are not archived, or while files on the NAS still belong to it.')),
         h('button', { class: 'danger', type: 'button', onclick: () => formDialog({
           title: tr(`刪除專案群組 ${g.name}？`, `Delete project group ${g.name}?`),
-          intro: tr('節點下一次同步時群組會消失；NAS 上檔案的 gid 不變。', 'The group disappears at the next sync of the nodes; the gid of files on the NAS does not change.'),
+          intro: tr('節點下一次同步時群組會消失，它的 gid 之後會再分配給新專案，所以 NAS 上還有屬於它的檔案時會拒絕刪除（用量每 5 分鐘左右讀一次）。封存的存放區不算。',
+            'The group disappears at the next sync of the nodes, and its gid will be given to a new project later, so it is refused while files on the NAS still belong to it (usage is read about every 5 minutes). Archived volumes do not count.'),
           columns: 1, danger: true, submitText: tr('刪除', 'Delete'),
           fields: [
             { name: 'typed', label: tr(`輸入「${g.name}」確認`, `Type "${g.name}" to confirm`) },

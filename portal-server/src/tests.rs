@@ -4314,6 +4314,69 @@ async fn private_groups_and_usage() {
     t.get(&usage, &outsider).await.is(403);
 }
 
+/// A group whose gid files on the NAS still have is not deleted (§2.5): the gid would be
+/// free again, and the next project given it would own them. What its archived volumes
+/// hold is out of reach in the trash and does not count.
+#[tokio::test]
+async fn group_delete_checks_nas_usage() {
+    const GIB: u64 = 1 << 30;
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let tree = t.tree(team).await;
+    let machine = t.machine_token(team, "portal").await;
+    let m = t
+        .post(
+            &format!("/api/v1/teams/{team}/mounts"),
+            &t.root,
+            json!({ "nfs_host": "10.0.0.7", "nfs_path": "/mnt" }),
+        )
+        .await
+        .is(201)
+        .id();
+    t.patch(
+        &format!("/api/v1/mounts/{m}/quotas"),
+        &t.root,
+        json!({ "dataset": "tank/DS" }),
+    )
+    .await
+    .ok();
+    let groups = format!("/api/v1/teams/{team}/groups");
+    let report = |gid: &Value, used: u64| json!({ "rows": [{ "kind": "group", "id": gid, "used": used, "quota": 0 }] });
+    let quotas = format!("/sync/v1/quotas/{m}");
+
+    // files left with its gid: refused, saying where and how much
+    let g = t.post(&groups, &t.root, json!({ "name": "gone" })).await.ok();
+    let (gone, gid) = (g.id(), g.body["gid"].clone());
+    t.post(&quotas, &machine, report(&gid, 5 * GIB)).await.is(204);
+    let r = t.delete(&format!("/api/v1/groups/{gone}"), &t.root).await.is(409);
+    let error = r.body["error"].as_str().unwrap();
+    assert!(error.contains("5.0 GB on 10.0.0.7:/mnt"), "{error}");
+    // once the NAS no longer counts any, it goes
+    t.post(&quotas, &machine, report(&gid, 0)).await.is(204);
+    t.delete(&format!("/api/v1/groups/{gone}"), &t.root).await.is(204);
+
+    // an archived volume's files do not hold it up; anything beyond them does
+    let g = t.post(&groups, &t.root, json!({ "name": "kept" })).await.ok();
+    let (kept, gid) = (g.id(), g.body["gid"].clone());
+    let v = t
+        .volume(
+            &format!("/api/v1/storages/{}/volumes", tree.storage),
+            &t.root,
+            json!({ "name": "kept", "group": kept }),
+        )
+        .await;
+    t.delete(&format!("/api/v1/volumes/{v}"), &t.root).await.is(202);
+    t.work(team).await; // archived, and measured at 4096 bytes
+    t.post(&quotas, &machine, report(&gid, 5 * GIB)).await.is(204);
+    let r = t.delete(&format!("/api/v1/groups/{kept}"), &t.root).await.is(409);
+    assert!(r.body["error"]
+        .as_str()
+        .unwrap()
+        .contains("4.0 KB of it in its archived volumes"));
+    t.post(&quotas, &machine, report(&gid, 4096 + 512)).await.is(204);
+    t.delete(&format!("/api/v1/groups/{kept}"), &t.root).await.is(204);
+}
+
 /// What a team tells its people about projects (§2.9): Markdown per language, written by
 /// whoever looks after the team's groups, read by everybody in the team.
 #[tokio::test]
