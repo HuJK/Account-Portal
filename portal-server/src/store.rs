@@ -76,7 +76,7 @@ fn placeholders(n: usize) -> String {
 // ---- row mappers ------------------------------------------------------------------------
 
 const TEAM: &str = "id, org_id, name, serial, home_pattern, default_shell, registration_mode, registration_code, \
-                    max_owned_groups, max_groups_per_user";
+                    max_owned_groups, max_groups_per_user, group_approval";
 
 fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
     let mode: String = r.get(6)?;
@@ -96,6 +96,7 @@ fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
         registration_code: r.get(7)?,
         max_owned_groups: r.get(8)?,
         max_groups_per_user: r.get(9)?,
+        group_approval: r.get(10)?,
     })
 }
 
@@ -149,7 +150,8 @@ fn user(r: &Row<'_>) -> rusqlite::Result<User> {
     })
 }
 
-const GROUP: &str = "id, team_id, name, gid, kind, user_id, owner_user_id, display_name, visibility";
+const GROUP: &str = "id, team_id, name, gid, kind, user_id, owner_user_id, display_name, visibility, status, \
+                     status_reason";
 
 fn group(r: &Row<'_>) -> rusqlite::Result<Group> {
     let kind: String = r.get(4)?;
@@ -167,6 +169,13 @@ fn group(r: &Row<'_>) -> rusqlite::Result<Group> {
             },
             _ => return Err(corrupt("group kind")),
         },
+        status: match r.get::<_, String>(9)?.as_str() {
+            "active" => GroupStatus::Active,
+            "pending" => GroupStatus::Pending,
+            "rejected" => GroupStatus::Rejected,
+            _ => return Err(corrupt("group status")),
+        },
+        status_reason: r.get(10)?,
     })
 }
 
@@ -497,7 +506,7 @@ impl Store for SqliteStore<'_> {
         };
         self.exec_one(
             "UPDATE teams SET name = ?2, home_pattern = ?3, default_shell = ?4, registration_mode = ?5, \
-             registration_code = ?6, max_owned_groups = ?7, max_groups_per_user = ?8 WHERE id = ?1",
+             registration_code = ?6, max_owned_groups = ?7, max_groups_per_user = ?8, group_approval = ?9 WHERE id = ?1",
             params![
                 t.id.0,
                 t.name,
@@ -506,7 +515,8 @@ impl Store for SqliteStore<'_> {
                 mode,
                 t.registration_code,
                 t.max_owned_groups,
-                t.max_groups_per_user
+                t.max_groups_per_user,
+                t.group_approval
             ],
             "team",
             t.id.0,
@@ -936,7 +946,7 @@ impl Store for SqliteStore<'_> {
     }
     fn groups_owned_count(&self, user: UserId) -> Result<u32> {
         self.one(
-            "SELECT count(*) FROM groups WHERE owner_user_id = ?1 AND kind = 'normal'",
+            "SELECT count(*) FROM groups WHERE owner_user_id = ?1 AND kind = 'normal' AND status <> 'rejected'",
             [user.0],
             |r| r.get(0),
         )
@@ -1307,6 +1317,77 @@ impl Store for SqliteStore<'_> {
             [account.0],
         )?;
         Ok(ids.into_iter().map(VolumeId).collect())
+    }
+
+    // ---- roles --------------------------------------------------------------------------
+    fn role_list(&self) -> Result<Vec<Role>> {
+        self.rows(
+            "SELECT key, name, description, permissions, builtin FROM roles ORDER BY builtin DESC, key",
+            [],
+            |r| {
+                let names: Vec<String> =
+                    serde_json::from_str(&r.get::<_, String>(3)?).map_err(|_| corrupt("role permissions"))?;
+                Ok(Role {
+                    key: r.get(0)?,
+                    name: r.get(1)?,
+                    description: r.get(2)?,
+                    // A permission this version does not know grants nothing.
+                    permissions: names
+                        .iter()
+                        .filter_map(|n| portal_core::authz::Permission::parse(n))
+                        .collect(),
+                    builtin: r.get(4)?,
+                })
+            },
+        )
+    }
+    fn account_permissions(&self, account: AccountId) -> Result<Vec<(TeamId, portal_core::authz::Permission)>> {
+        let rows: Vec<(i64, String)> = self.rows(
+            "SELECT b.team_id, r.permissions FROM role_bindings b JOIN roles r ON r.key = b.role_key WHERE b.account_id = ?1",
+            [account.0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut out = Vec::new();
+        for (team, names) in rows {
+            let names: Vec<String> = serde_json::from_str(&names).unwrap_or_default();
+            out.extend(
+                names
+                    .iter()
+                    .filter_map(|n| portal_core::authz::Permission::parse(n))
+                    .map(|p| (TeamId(team), p)),
+            );
+        }
+        Ok(out)
+    }
+    fn role_bindings(&self, team: TeamId) -> Result<Vec<(String, AccountId, String)>> {
+        self.rows(
+            "SELECT b.role_key, a.id, a.login FROM role_bindings b JOIN accounts a ON a.id = b.account_id \
+             WHERE b.team_id = ?1 ORDER BY b.role_key, a.login",
+            [team.0],
+            |r| Ok((r.get(0)?, AccountId(r.get(1)?), r.get(2)?)),
+        )
+    }
+    fn role_bind(&mut self, role: &str, account: AccountId, team: TeamId, now: i64) -> Result<()> {
+        self.exec(
+            "INSERT OR IGNORE INTO role_bindings (role_key, account_id, team_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![role, account.0, team.0, now],
+        )
+        .map(drop)
+    }
+    fn role_unbind(&mut self, role: &str, account: AccountId, team: TeamId) -> Result<()> {
+        self.exec(
+            "DELETE FROM role_bindings WHERE role_key = ?1 AND account_id = ?2 AND team_id = ?3",
+            params![role, account.0, team.0],
+        )
+        .map(drop)
+    }
+    fn group_set_status(&mut self, id: GroupId, status: GroupStatus, reason: &str) -> Result<()> {
+        self.exec_one(
+            "UPDATE groups SET status = ?2, status_reason = ?3 WHERE id = ?1 AND kind = 'normal'",
+            params![id.0, status.as_str(), reason],
+            "group",
+            id.0,
+        )
     }
 
     // ---- mount points -------------------------------------------------------------------

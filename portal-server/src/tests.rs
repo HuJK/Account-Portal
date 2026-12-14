@@ -1399,7 +1399,7 @@ async fn storages_volumes_and_the_node_list() {
     assert_eq!(names(&t.get(&storages, &alice_s).await.ok().body, "name"), ["nas07"]);
 
     let tpl = t.get("/api/v1/volume-templates", &alice_s).await.ok();
-    assert_eq!(names(&tpl.body, "key"), ["dataset", "model-weight"]);
+    assert_eq!(names(&tpl.body, "key"), ["dataset", "models"]);
 
     // directly in the storage: team admins, until it is opened; every volume has a group
     let groups = format!("/api/v1/teams/{team}/groups");
@@ -1549,7 +1549,7 @@ async fn storages_volumes_and_the_node_list() {
         .post(
             &code_below,
             &bob_s,
-            json!({ "name": "w", "group": vision, "template": "model-weight" }),
+            json!({ "name": "w", "group": vision, "template": "models" }),
         )
         .await
         .is(201);
@@ -1927,7 +1927,7 @@ async fn templates_are_rows() {
             .is(422);
     }
     let list = t.get("/api/v1/volume-templates", &alice_s).await.ok();
-    assert_eq!(names(&list.body, "key"), ["dataset", "model-weight", "checkpoint"]);
+    assert_eq!(names(&list.body, "key"), ["dataset", "models", "checkpoint"]);
     // nested volumes come with it, each inside the one above
     let tree = t.tree(team).await;
     let proj = t
@@ -3162,7 +3162,7 @@ async fn projects_on_the_spot_admins_restore_and_forget() {
     // alice starts a project right where she creates its volume, and owns it
     let new = json!({ "name": "Llama 3.1",
                       "new_group": { "name": "llama-3-1", "display_name": "Llama 3.1", "visibility": "public_read" },
-                      "template": "model-weight" });
+                      "template": "models" });
     let made = t.post(&tree.code, &alice_s, new.clone()).await.is(201);
     assert_eq!(names(&made.body, "path"), ["Code/Llama 3.1", "Code/Llama 3.1/adapters"]);
     let llama = made.body[0]["group_id"].as_i64().unwrap();
@@ -4060,6 +4060,171 @@ async fn quotas() {
     t.patch(&q, &team_admin, json!({ "mode": "off" })).await.ok();
     assert_eq!(t.get(orders, &machine).await.ok().body, json!([]));
     let _ = (alice, tree.storage, tree.lab, tree.dataset, tree.audio, tree.code);
+}
+
+/// Roles and project groups that wait for approval (§2.9, §3.1): a reviewer decides without
+/// being a team admin; a group that was not approved is not on the machines and gets no
+/// volumes.
+#[tokio::test]
+async fn roles_and_group_approval() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let (_, bob_s) = t.member(team, "bob").await;
+    let tree = t.tree(team).await;
+    let machine = t.machine_token(team, "node01").await;
+    let rev = t.account("rev").await;
+    let groups = format!("/api/v1/teams/{team}/groups");
+
+    // the roles there are; who holds them is the team admin's to say
+    let roles = t.get("/api/v1/roles", &alice_s).await.ok().body;
+    assert_eq!(names(&roles["roles"], "key"), ["auditor", "reviewer"]);
+    assert_eq!(
+        roles["roles"][1]["permissions"],
+        json!(["registrations.decide", "groups.approve"])
+    );
+    assert!(roles["permissions"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("users.manage")));
+    let held = format!("/api/v1/teams/{team}/roles");
+    t.get(&held, &alice_s).await.is(403);
+    t.put(&format!("{held}/reviewer"), &alice_s, json!({ "accounts": ["alice"] }))
+        .await
+        .is(403);
+    t.put(&format!("{held}/nope"), &t.root, json!({ "accounts": ["rev"] }))
+        .await
+        .is(404);
+    t.put(&format!("{held}/reviewer"), &t.root, json!({ "accounts": ["ghost"] }))
+        .await
+        .is(404);
+    // an account that is nobody in the team sees nothing of it, until it has a role there
+    t.get(&groups, &rev).await.is(403);
+    t.put(
+        &format!("{held}/reviewer"),
+        &t.root,
+        json!({ "accounts": ["rev", "rev"] }),
+    )
+    .await
+    .ok();
+    assert_eq!(
+        t.get(&held, &t.root).await.ok().body,
+        json!({ "auditor": [], "reviewer": ["rev"] })
+    );
+    let me = t.get("/api/v1/me", &rev).await.ok().body;
+    assert_eq!(
+        me["team_perms"][team.to_string()],
+        json!(["groups.approve", "registrations.decide"])
+    );
+    t.get(&groups, &rev).await.ok();
+    // and that is all a reviewer may do
+    t.post(&groups, &rev, json!({ "name": "revs" })).await.is(403);
+    t.post(
+        &format!("/api/v1/teams/{team}/users"),
+        &rev,
+        json!({ "username": "sneak" }),
+    )
+    .await
+    .is(403);
+    t.put(&format!("{held}/auditor"), &rev, json!({ "accounts": ["rev"] }))
+        .await
+        .is(403);
+
+    // without the switch a project is there at once
+    let free = t.post(&groups, &alice_s, json!({ "name": "free" })).await.ok();
+    assert_eq!(free.body["status"], "active");
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &alice_s,
+        json!({ "group_approval": true }),
+    )
+    .await
+    .is(403);
+    let r = t
+        .patch(
+            &format!("/api/v1/teams/{team}"),
+            &t.root,
+            json!({ "group_approval": true }),
+        )
+        .await
+        .ok();
+    assert_eq!(r.body["group_approval"], true);
+
+    // with it, somebody's own project waits; an admin's does not
+    let asked = t.post(&groups, &alice_s, json!({ "name": "asked" })).await.ok();
+    assert_eq!(asked.body["status"], "pending");
+    let asked = asked.id();
+    assert_eq!(
+        t.post(&groups, &t.root, json!({ "name": "made" })).await.ok().body["status"],
+        "active"
+    );
+    // it holds its name and gid, but is not on the machines and gets no volumes
+    t.post(&groups, &bob_s, json!({ "name": "asked" })).await.is(409);
+    let snap = t.snapshot(&machine).await;
+    assert!(snap.groups.iter().any(|g| g.name == "free"));
+    assert!(!snap.groups.iter().any(|g| g.name == "asked"));
+    let r = t
+        .post(&tree.code, &alice_s, json!({ "name": "early", "group": asked }))
+        .await
+        .is(409);
+    assert!(r.body["error"].as_str().unwrap().contains("waiting for approval"));
+    // nor a project made on the spot: nothing is left behind, and the message says what to do
+    let r = t
+        .post(
+            &tree.code,
+            &alice_s,
+            json!({ "name": "spot", "new_group": { "name": "spot" } }),
+        )
+        .await
+        .is(409);
+    assert!(r.body["error"]
+        .as_str()
+        .unwrap()
+        .contains("create the project group first"));
+    assert!(!names(&t.get(&groups, &alice_s).await.ok().body, "name").contains(&"spot".to_string()));
+
+    // deciding: the reviewer or a team admin, not the owner and not a member
+    let approve = format!("/api/v1/groups/{asked}/approve");
+    t.post(&approve, &alice_s, json!({})).await.is(403);
+    t.post(&approve, &bob_s, json!({})).await.is(403);
+    let r = t.post(&approve, &rev, json!({})).await.ok();
+    assert_eq!(r.body["status"], "active");
+    t.post(&approve, &rev, json!({})).await.is(409);
+    assert!(t.snapshot(&machine).await.groups.iter().any(|g| g.name == "asked"));
+    t.post(&tree.code, &alice_s, json!({ "name": "early", "group": asked }))
+        .await
+        .is(201);
+
+    // rejected with a reason; the owner sees it, may withdraw the request, and it no longer
+    // counts against what they may own
+    let no = t.post(&groups, &bob_s, json!({ "name": "no-thanks" })).await.ok().id();
+    let r = t
+        .post(
+            &format!("/api/v1/groups/{no}/reject"),
+            &rev,
+            json!({ "reason": "  use   speech instead " }),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        (r.body["status"].clone(), r.body["status_reason"].clone()),
+        (json!("rejected"), json!("use speech instead"))
+    );
+    assert_eq!(
+        t.get(&format!("/api/v1/groups/{no}"), &bob_s).await.ok().body["status_reason"],
+        "use speech instead"
+    );
+    t.delete(&format!("/api/v1/groups/{no}"), &alice_s).await.is(403);
+    t.delete(&format!("/api/v1/groups/{no}"), &bob_s).await.is(204);
+    // an active project is not its owner's to delete, as before
+    t.delete(&format!("/api/v1/groups/{asked}"), &alice_s).await.is(403);
+
+    // taking the role away takes the rights away
+    t.put(&format!("{held}/reviewer"), &t.root, json!({ "accounts": [] }))
+        .await
+        .ok();
+    t.get(&groups, &rev).await.is(403);
+    let _ = (tree.storage, tree.lab, tree.dataset, tree.audio);
 }
 
 /// What a node being installed fetches, without a session (DESIGN §6.1).

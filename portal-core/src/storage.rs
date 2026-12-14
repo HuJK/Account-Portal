@@ -172,10 +172,7 @@ mod tests {
     fn volume_paths() {
         assert_eq!(volume_path("", "Dataset").unwrap(), "Dataset");
         assert_eq!(volume_path("Dataset", "Audio").unwrap(), "Dataset/Audio");
-        assert_eq!(
-            volume_path("ModelWeight/LLM", "llama 3.1").unwrap(),
-            "ModelWeight/LLM/llama 3.1"
-        );
+        assert_eq!(volume_path("Models/LLM", "llama 3.1").unwrap(), "Models/LLM/llama 3.1");
         assert_eq!(volume_path("Dataset", "語音").unwrap(), "Dataset/語音");
         for bad in ["", ".", "..", ".hidden", "a/b", "/a", " a", "a ", "a\nb", "a\tb"] {
             assert!(volume_path("Dataset", bad).is_err(), "{bad:?}");
@@ -205,7 +202,7 @@ mod tests {
                 rule("Dataset/Video", 6502, Rw::Rw, OtherMode::Ro),
                 rule(&text, 6501, Rw::Rw, OtherMode::Ro),
                 rule(&raw, 6501, Rw::Ro, OtherMode::Ro),
-                rule("ModelWeight/llama", 6503, Rw::Rw, OtherMode::None),
+                rule("Models/llama", 6503, Rw::Rw, OtherMode::None),
                 rule("Code/trainer", 6504, Rw::Ro, OtherMode::None),
             ],
         )
@@ -216,7 +213,7 @@ mod tests {
              6502 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Video\n\
              6501 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Text\n\
              6501 ro ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Text/raw\n\
-             6503 rw none 10.0.0.7:/mnt/MainPool/Storage/ModelWeight/llama\n\
+             6503 rw none 10.0.0.7:/mnt/MainPool/Storage/Models/llama\n\
              6504 ro none 10.0.0.7:/mnt/MainPool/Storage/Code/trainer\n\
              commit\n"
         );

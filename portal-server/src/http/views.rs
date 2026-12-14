@@ -31,6 +31,7 @@ pub fn team(t: &Team, ranges: Option<&RangeSet>, admin: bool) -> Value {
         "home_pattern": t.home_pattern, "default_shell": t.default_shell,
         "registration_mode": format!("{:?}", t.registration_mode).to_lowercase(),
         "max_owned_groups": t.max_owned_groups, "max_groups_per_user": t.max_groups_per_user,
+        "group_approval": t.group_approval,
     });
     if let Some(r) = ranges {
         v["uid_ranges"] = json!(pairs(r.uid_ranges()));
@@ -84,7 +85,8 @@ pub fn group(g: &Group) -> Value {
     };
     json!({ "id": g.id.0, "team_id": g.team_id.0, "name": g.name.as_str(), "display_name": g.display_name,
             "visibility": g.visibility.as_str(),
-            "gid": g.gid.0, "kind": kind, "owner_user_id": owner })
+            "gid": g.gid.0, "kind": kind, "owner_user_id": owner,
+            "status": g.status.as_str(), "status_reason": g.status_reason })
 }
 
 pub fn group_detail(d: &GroupDetail) -> Value {

@@ -104,6 +104,10 @@ pub async fn me(State(app): State<AppRef>, headers: HeaderMap) -> Api {
             "owner_of": who.actor.owner_of.iter().map(|g| g.0).collect::<Vec<_>>(),
             "admin_of": who.actor.admin_of.iter().map(|g| g.0).collect::<Vec<_>>(),
             "member_of": who.actor.member_of.iter().map(|g| g.0).collect::<Vec<_>>(),
+            // What the account's roles let it do, per team id (DESIGN §3.1).
+            "team_perms": who.actor.team_perms.iter()
+                .map(|(t, ps)| (t.0.to_string(), ps.iter().map(|p| p.as_str()).collect::<Vec<_>>()))
+                .collect::<std::collections::BTreeMap<_, _>>(),
         })))
     })
     .await
@@ -476,6 +480,8 @@ pub struct TeamPatchReq {
     max_owned_groups: Option<u32>,
     #[serde(default, deserialize_with = "nullable")]
     max_groups_per_user: Option<Option<u32>>,
+    /// New project groups made by their owners wait for approval.
+    group_approval: Option<bool>,
 }
 
 pub async fn team_update(
@@ -499,6 +505,7 @@ pub async fn team_update(
             registration_code: req.registration_code,
             max_owned_groups: req.max_owned_groups,
             max_groups_per_user: req.max_groups_per_user,
+            group_approval: req.group_approval,
         };
         let team = TeamService::update(cx, &who.actor, TeamId(id), patch)?;
         let ranges = cx.store.team_ranges(team.id)?;

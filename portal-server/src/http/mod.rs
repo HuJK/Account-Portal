@@ -11,6 +11,7 @@ mod install;
 mod onboarding;
 mod people;
 mod quota;
+mod roles;
 mod storage;
 mod sync;
 mod views;
@@ -363,6 +364,11 @@ fn management() -> Router<AppRef> {
                 .patch(people::group_update)
                 .delete(people::group_delete),
         )
+        .route("/groups/{group}/approve", post(roles::group_approve))
+        .route("/groups/{group}/reject", post(roles::group_reject))
+        .route("/roles", get(roles::list))
+        .route("/teams/{team}/roles", get(roles::bindings))
+        .route("/teams/{team}/roles/{role}", put(roles::set))
         .route("/groups/{group}/members", put(people::group_members))
         .route("/groups/{group}/admins", put(people::group_admins))
         .route("/groups/{group}/owner", put(people::group_owner))

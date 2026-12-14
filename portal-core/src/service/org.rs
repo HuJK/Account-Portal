@@ -116,6 +116,8 @@ pub struct TeamPatch {
     pub registration_code: Option<Option<String>>,
     pub max_owned_groups: Option<u32>,
     pub max_groups_per_user: Option<Option<u32>>,
+    /// Whether a project group somebody creates for themselves waits for approval.
+    pub group_approval: Option<bool>,
 }
 
 pub struct TeamService;
@@ -236,6 +238,10 @@ impl TeamService {
         if let Some(n) = patch.max_owned_groups {
             detail.insert("max_owned_groups".into(), json!(n));
             team.max_owned_groups = n;
+        }
+        if let Some(on) = patch.group_approval {
+            detail.insert("group_approval".into(), json!(on));
+            team.group_approval = on;
         }
         if let Some(n) = patch.max_groups_per_user {
             detail.insert("max_groups_per_user".into(), json!(n));

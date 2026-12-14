@@ -20,6 +20,52 @@ pub struct Actor {
     pub owner_of: BTreeSet<GroupId>,
     pub admin_of: BTreeSet<GroupId>,
     pub member_of: BTreeSet<GroupId>,
+    /// What the account's roles let it do, per team (DESIGN §3.1).
+    pub team_perms: std::collections::BTreeMap<TeamId, BTreeSet<Permission>>,
+}
+
+/// One thing that can be done in a team (DESIGN §3.1). Roles are sets of these; a team
+/// admin has them all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Permission {
+    UsersManage,
+    UsersHostGroups,
+    GroupsManage,
+    GroupsApprove,
+    RegistrationsDecide,
+    TokensManage,
+    ImportRun,
+    AuditView,
+}
+
+impl Permission {
+    pub const ALL: [Permission; 8] = [
+        Permission::UsersManage,
+        Permission::UsersHostGroups,
+        Permission::GroupsManage,
+        Permission::GroupsApprove,
+        Permission::RegistrationsDecide,
+        Permission::TokensManage,
+        Permission::ImportRun,
+        Permission::AuditView,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Permission::UsersManage => "users.manage",
+            Permission::UsersHostGroups => "users.host_groups",
+            Permission::GroupsManage => "groups.manage",
+            Permission::GroupsApprove => "groups.approve",
+            Permission::RegistrationsDecide => "registrations.decide",
+            Permission::TokensManage => "tokens.manage",
+            Permission::ImportRun => "import.run",
+            Permission::AuditView => "audit.view",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == s)
+    }
 }
 
 impl Actor {
@@ -59,6 +105,10 @@ pub enum Action {
     Import(TeamScope),
     DecideRegistration(TeamScope),
     ViewAudit(TeamScope),
+    /// Decide on a project group that waits for approval.
+    ApproveGroups(TeamScope),
+    /// Give roles to accounts in the team: its admins only.
+    ManageRoles(TeamScope),
     // group level
     EditGroupAdmins {
         scope: TeamScope,
@@ -108,6 +158,8 @@ pub fn authorize(actor: &Actor, action: Action) -> Result<()> {
     let team_admin = |s: &TeamScope| org_admin(&s.org) || actor.team_admin_of.contains(&s.team);
     let in_team = |team: &TeamId| actor.posix_users.iter().any(|(t, _)| t == team);
     let owner = |g: &GroupId| actor.owner_of.contains(g);
+    let role = |team: &TeamId, p: Permission| actor.team_perms.get(team).is_some_and(|ps| ps.contains(&p));
+    let may = |s: &TeamScope, p: Permission| team_admin(s) || role(&s.team, p);
 
     let allowed = match action {
         Action::ManageOrgs | Action::ManageAccounts | Action::ManageMountPoints => false,
@@ -115,13 +167,16 @@ pub fn authorize(actor: &Actor, action: Action) -> Result<()> {
         // Templates are global rows: any org admin maintains them (§10.3).
         Action::ManageVolumeTemplates => !actor.org_admin_of.is_empty(),
         Action::SetRanges(s) | Action::RegisterStorage(s) => org_admin(&s.org),
-        Action::ManageUsers(s)
-        | Action::SetHostGroups(s)
-        | Action::ManageGroups(s)
-        | Action::ManageTokens(s)
-        | Action::Import(s)
-        | Action::DecideRegistration(s)
-        | Action::ViewAudit(s) => team_admin(&s),
+        // A team admin may do all of these; so may an account with a role that names it.
+        Action::ManageUsers(s) => may(&s, Permission::UsersManage),
+        Action::SetHostGroups(s) => may(&s, Permission::UsersHostGroups),
+        Action::ManageGroups(s) => may(&s, Permission::GroupsManage),
+        Action::ManageTokens(s) => may(&s, Permission::TokensManage),
+        Action::Import(s) => may(&s, Permission::ImportRun),
+        Action::DecideRegistration(s) => may(&s, Permission::RegistrationsDecide),
+        Action::ViewAudit(s) => may(&s, Permission::AuditView),
+        Action::ApproveGroups(s) => may(&s, Permission::GroupsApprove),
+        Action::ManageRoles(s) => team_admin(&s),
         Action::EditGroupAdmins { scope, group } => team_admin(&scope) || owner(&group),
         Action::EditMembers { scope, group } => team_admin(&scope) || owner(&group) || actor.admin_of.contains(&group),
         Action::ManageVolumes { scope, group } => {
@@ -140,7 +195,8 @@ pub fn authorize(actor: &Actor, action: Action) -> Result<()> {
                 }
         }
         Action::ViewOrg { org } => org_admin(&org),
-        Action::ViewTeam(s) => team_admin(&s) || in_team(&s.team),
+        // Whoever has a role in the team has to see what it is about.
+        Action::ViewTeam(s) => team_admin(&s) || in_team(&s.team) || actor.team_perms.contains_key(&s.team),
         Action::CreateOwnGroup { team } => in_team(&team),
         Action::EditOwnUser { user } => actor.posix_users.iter().any(|(_, u)| *u == user),
     };
@@ -194,6 +250,18 @@ mod tests {
             member_of: [g].into(),
             ..user.clone()
         };
+        let reviewer = Actor {
+            team_perms: [(
+                TeamId(10),
+                [Permission::RegistrationsDecide, Permission::GroupsApprove].into(),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(Permission::parse("groups.approve"), Some(Permission::GroupsApprove));
+        assert!(Permission::ALL
+            .iter()
+            .all(|p| Permission::parse(p.as_str()) == Some(*p)));
         let child = |policy| Action::CreateChildVolume {
             scope,
             group: Some(g),
@@ -269,6 +337,18 @@ mod tests {
             (&group_owner, in_storage(ChildPolicy::Managers), false),
             (&user, in_storage(ChildPolicy::Members), false),
             (&user, in_storage(ChildPolicy::Everyone), true),
+            // roles: a reviewer decides registrations and new groups, and nothing else
+            (&reviewer, Action::DecideRegistration(scope), true),
+            (&reviewer, Action::ApproveGroups(scope), true),
+            (&reviewer, Action::ViewTeam(scope), true),
+            (&reviewer, Action::ManageUsers(scope), false),
+            (&reviewer, Action::ManageGroups(scope), false),
+            (&reviewer, Action::ManageRoles(scope), false),
+            (&reviewer, Action::DecideRegistration(other), false),
+            (&team_admin, Action::ApproveGroups(scope), true),
+            (&team_admin, Action::ManageRoles(scope), true),
+            (&user, Action::ApproveGroups(scope), false),
+            (&group_owner, Action::ApproveGroups(scope), false),
             // reading
             (&user, Action::ViewTeam(scope), true),
             (&user, Action::ViewTeam(other), false),

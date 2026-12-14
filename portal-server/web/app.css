@@ -311,3 +311,4 @@ a.button.small { padding: 3px 10px; font-size: 13px; }
 .usage-fill { height: 100%; width: var(--pct, 0%); background: var(--accent); }
 .usage-fill.near { background: var(--warn); }
 .usage-fill.over { background: var(--danger); }
+td.actions > * + * { margin-left: 6px; }

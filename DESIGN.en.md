@@ -5,7 +5,7 @@ orgs / teams / groups / users, and a Linux client periodically pulls its team's
 snapshot and merges it into the local `passwd` / `shadow` / `group` /
 `authorized_keys` files.
 
-> English version of `DESIGN.md` (v0.17). The Chinese document is authoritative
+> English version of `DESIGN.md` (v0.18). The Chinese document is authoritative
 > when the two diverge.
 
 ---
@@ -214,6 +214,23 @@ matching local group":
 - The attributes are team-wide: once ticked they apply on every node of the team. To exclude a node, turn the attribute off in that node's agent config (§6.1).
 - `docker`, `sudo` and `wheel` are reserved names and cannot be used as a username or group name; otherwise a node's `/etc/group` would end up with two groups of the same name.
 
+### 2.9 Approval of project groups
+
+A team can turn on "new project groups need approval" (`teams.group_approval`, off by default). With it, a project group a user creates for themselves starts out waiting for approval.
+
+- **Status**: `groups.status` is `active`, `pending` or `rejected`. Only an `active` group is synced to the nodes (the account snapshot leaves the other two out), and only it can own volumes. A `pending` group holds its name and gid, and its members can be set up meanwhile.
+- **Who needs no approval**: a group a team admin (or anybody with `groups.manage`) creates is `active` at once. With the switch off, everybody's are.
+- **Who decides**: whoever has the `groups.approve` permission, that is a team admin or the Reviewer role (§3.1). Approved, it becomes `active`; a rejection may carry a reason, which whoever asked sees on the group's page. A rejected group can still be approved.
+- **Whoever asked** may withdraw (delete) their own group while it is not approved; a `rejected` one does not count against the number of groups one may own. Once approved it is a group like any other, for admins to delete.
+- **When creating a volume**: in a team that reviews, a project group cannot be made on the spot together with its volume; the user is told to create the project group first and come back once it is approved. The request is one transaction, so a refusal leaves nothing half-made behind.
+
+```
+PATCH  /teams/{team}                             # {group_approval: true|false}: team admin
+POST   /groups/{g}/approve                       # approve; takes groups.approve
+POST   /groups/{g}/reject                        # {reason?}: reject
+DELETE /groups/{g}                               # whoever asked may withdraw their own group while it is not approved
+```
+
 ---
 
 ## 3. Roles & Permission Matrix
@@ -247,6 +264,31 @@ Role storage: `accounts.is_system_admin` flag + `org_admins(org_id,
 account_id)` + `team_admins(team_id, account_id)`. Group owner/admins reference
 **Users** (they must be team members anyway); their portal permissions take
 effect through the user → account link.
+
+### 3.1 Roles: permissions, roles, bindings
+
+Permissions follow the usual three-part model (the shape of Kubernetes RBAC and of cloud IAM): a **permission** is one thing that can be done; a **role** is a named set of permissions; a **binding** gives a role to a portal account within a scope (a team, for now).
+
+- **Permissions** (fixed in the code, added as features are): `users.manage`, `users.host_groups`, `groups.manage`, `groups.approve`, `registrations.decide`, `tokens.manage`, `import.run`, `audit.view`. Every action that takes management rights maps to one, and the decision still sits in the one `authorize` function.
+- **The admins there were stay as they are**: system, org and team admins are still kept in their own tables and hold every permission within their scope without a binding. The matrix above (§3) holds for them unchanged.
+- **Roles** are rows (`roles`), not a fixed enum. Two are built in: `reviewer` (`registrations.decide`, `groups.approve`) and `auditor` (`audit.view`). A role that may only manage users, or only tokens, is one more row and no change to the code.
+- **Bindings** (`role_bindings`): role, account, team. The team's admins hand roles out; a role cannot hand out roles. The account need not be a user of that team: holding a role there lets it see the team.
+- **Not done yet**: an interface for roles of one's own (the database has to be edited for now); bindings at org scope; splitting `groups.manage` further (volumes, quotas and mount points still come under it or under team admin). The data model has room for all of these.
+
+```
+GET    /roles                                    # {roles: [{key, name, description, permissions, builtin}], permissions: [...]}
+GET    /teams/{team}/roles                       # {role key: [login, …]}; team admin
+PUT    /teams/{team}/roles/{role}                # {accounts: [login, …]}: who holds this role in this team, replacing the list
+GET    /me                                       # also carries team_perms: {team id: [permission, …]}
+
+CREATE TABLE roles (key TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                    permissions TEXT NOT NULL,   -- JSON array
+                    builtin INTEGER NOT NULL DEFAULT 0) STRICT;
+CREATE TABLE role_bindings (role_key TEXT NOT NULL REFERENCES roles(key) ON DELETE CASCADE,
+                            account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                            created_at INTEGER NOT NULL, PRIMARY KEY (role_key, account_id, team_id)) STRICT;
+```
 
 ---
 
@@ -1197,7 +1239,7 @@ simply where in the tree it was created.
 | **Storage** | A `resources` row with `kind='storage'`, registered by its **location on the NAS**: address and path, for example `10.0.0.7` and `/mnt/MainPool/Storage`. Where a compute node mounts it is up to that node and is not recorded. Bound to exactly one team: gid ranges of different teams may overlap, so sharing a NAS would collide. It is the root of the tree and has no group of its own |
 | **Project** | Simply a group (the web UI calls it a "project group", to stress that one project = one group). Plain users may create one and become its owner and first member; the gid is auto-assigned. `teams.max_owned_groups` (default 10) caps how many groups a user may own so the gid range is not exhausted |
 | **Volume** | A node of the tree, that is, a directory on the NAS. Each one belongs to one group and has its own read / write permissions and its own "who may create below it". Its path is the parent's path plus its own name, for example `Dataset/Audio/AVSR` |
-| **Partition, category** | Not another kind of thing, only customary names: a volume an administrator creates at the first level of a storage (`Dataset`, `ModelWeight`, `Code`, `Other`) is called a partition, and one below a partition that is used for sorting (`Audio`, `Image`, `LLM`) a category. They belong to an administrative group (for example `lab-admin`); that group's owner and admins are the people who can change the structure |
+| **Partition, category** | Not another kind of thing, only customary names: a volume an administrator creates at the first level of a storage (`Dataset`, `Models`, `Code`, `Other`) is called a partition, and one below a partition that is used for sorting (`Audio`, `Image`, `LLM`) a category. They belong to an administrative group (for example `lab-admin`); that group's owner and admins are the people who can change the structure |
 | **Template** | A row of `volume_templates`: which volumes below are created along with a new volume. It does not decide where the volume goes. Optional |
 
 Example of use:
@@ -1211,7 +1253,7 @@ Example of use:
 │   │       └── preprocessed/          open for creating below; the creator's own by default
 │   │           └── alice/   alice (user group)
 │   └── Image/  Text/  Other/
-├── ModelWeight/     lab-admin         not open; volumes below default to the model-weight template
+├── Models/     lab-admin         not open; volumes below default to the models template
 │   └── LLM/         lab-admin         others may create below
 │       └── Llama-3.1/   llama-3-1
 │           └── adapters/              open for creating below; the creator's own by default
@@ -1333,7 +1375,7 @@ affect existing volumes:
   Not allowed: an empty name, a leading `.`, `/` or control characters, leading or trailing
   spaces, more than 255 bytes.
 - Templates are maintained by system / org admins; a new one is one more row.
-- Two default templates: `dataset` comes with `raw/` and `preprocessed/`, `model-weight` with
+- Two default templates: `dataset` comes with `raw/` and `preprocessed/`, `models` with
   `adapters/`. **By default anyone in the team may create below `preprocessed/` and `adapters/`,
   and what they create belongs to the creator**: for example everybody can read the Llama
   weights, and each opens a volume of their own under `adapters/` to fine-tune.
@@ -1534,7 +1576,7 @@ ALTER TABLE machine_tokens ADD COLUMN resource_id INTEGER
       REFERENCES resources(id) ON DELETE CASCADE;       -- non-NULL = storage token
 
 CREATE TABLE volume_templates (
-  key  TEXT PRIMARY KEY,                   -- 'dataset' | 'model-weight' | …
+  key  TEXT PRIMARY KEY,                   -- 'dataset' | 'models' | …
   name TEXT NOT NULL,
   spec TEXT NOT NULL                       -- JSON (§10.3)
 ) STRICT;
@@ -1620,7 +1662,7 @@ The module is configured with a list, one line for every level of volume, giving
 6502 rw ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Video
 6501 rw ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Text
 6501 ro ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Text/raw
-6503 rw none 10.0.0.7:/mnt/MainPool/Storage/ModelWeight/llama
+6503 rw none 10.0.0.7:/mnt/MainPool/Storage/Models/llama
 6504 ro none 10.0.0.7:/mnt/MainPool/Storage/Code/trainer
 commit
 ```

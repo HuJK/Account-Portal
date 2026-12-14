@@ -173,6 +173,11 @@ impl GroupService {
         if let Some(me) = join {
             cx.store.group_set_members(id, &[me])?;
         }
+        // Somebody's own project waits for approval where the team asks for that; one an
+        // admin creates is approved by being created (DESIGN §2.9).
+        if join.is_some() && team.group_approval {
+            cx.store.group_set_status(id, GroupStatus::Pending, "")?;
+        }
         cx.audit(
             actor,
             AuditScope::Team(scope),
@@ -336,9 +341,37 @@ impl GroupService {
     /// A group that is somebody's primary gid is kept unless `force`, which first moves
     /// those users back to their own group (invariant 7). Live volumes always block
     /// (§10.6 invariant 2).
+    /// Approves or rejects a project group that waits for approval (DESIGN §2.9). A
+    /// rejected one can still be approved; an active one is not taken back this way.
+    pub fn decide(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, approve: bool, reason: &str) -> Result<Group> {
+        let (group, team, scope) = Self::load(cx, id)?;
+        authorize(actor, Action::ApproveGroups(scope))?;
+        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        check_text("reason", &reason, 500)?;
+        match (group.status, approve) {
+            (GroupStatus::Pending | GroupStatus::Rejected, true) => {
+                cx.store.group_set_status(id, GroupStatus::Active, "")?
+            }
+            (GroupStatus::Pending, false) => cx.store.group_set_status(id, GroupStatus::Rejected, &reason)?,
+            _ => return conflict(format!("the group is {}", group.status.as_str())),
+        }
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            if approve { "group.approve" } else { "group.reject" },
+            Self::target(&team, group.name.as_str()),
+            json!({ "reason": reason }),
+        )?;
+        cx.store.group_get(id)
+    }
+
     pub fn delete(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, force: bool) -> Result<()> {
         let (group, team, scope) = Self::load(cx, id)?;
-        authorize(actor, Action::ManageGroups(scope))?;
+        // Its owner may withdraw a project that was never approved.
+        let withdrawn = group.status != GroupStatus::Active && actor.owner_of.contains(&id);
+        if !withdrawn {
+            authorize(actor, Action::ManageGroups(scope))?;
+        }
         if matches!(group.kind, GroupKind::User { .. }) {
             return invalid("a user group goes away with its user");
         }

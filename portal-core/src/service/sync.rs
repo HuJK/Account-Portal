@@ -45,7 +45,9 @@ impl SyncService {
                 members.entry(group).or_default().push(name.clone());
             }
         }
+        // A project group that waits for approval, or did not get it, is not on the machines.
         let mut groups = store.group_list(team.id)?;
+        groups.retain(|g| g.status == GroupStatus::Active);
         groups.sort_by_key(|g| g.gid);
 
         Ok(Snapshot {

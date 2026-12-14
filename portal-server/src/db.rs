@@ -29,6 +29,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0011_browse", include_str!("../migrations/0011_browse.sql")),
     ("0012_then_repair", include_str!("../migrations/0012_then_repair.sql")),
     ("0013_quotas", include_str!("../migrations/0013_quotas.sql")),
+    (
+        "0014_roles_and_group_approval",
+        include_str!("../migrations/0014_roles_and_group_approval.sql"),
+    ),
 ];
 
 /// Read connections kept around; more are opened on demand and dropped afterwards.
@@ -198,7 +202,7 @@ mod tests {
         use portal_core::storage::TemplateSpec;
         let conn = db();
         let mut open = Vec::new();
-        for key in ["dataset", "model-weight"] {
+        for key in ["dataset", "models"] {
             let spec: String = conn
                 .query_row("SELECT spec FROM volume_templates WHERE key = ?1", [key], |r| r.get(0))
                 .unwrap();

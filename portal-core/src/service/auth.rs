@@ -1,7 +1,7 @@
 //! Login, sessions and the Actor of a request (DESIGN §4.1, §8).
 
 use crate::authz::Actor;
-use crate::entity::{Account, AccountId};
+use crate::entity::{Account, AccountId, TeamId};
 use crate::error::{DomainError, Result};
 use crate::password::VerifyResult;
 use crate::ports::Store;
@@ -65,6 +65,10 @@ impl AuthService {
         let (org_admin_of, team_admin_of) = store.account_roles(account.id)?;
         let users = store.users_of_account(account.id)?;
         let roles = store.group_roles(&users.iter().map(|u| u.id).collect::<Vec<_>>())?;
+        let mut team_perms = std::collections::BTreeMap::<TeamId, std::collections::BTreeSet<_>>::new();
+        for (team, permission) in store.account_permissions(account.id)? {
+            team_perms.entry(team).or_default().insert(permission);
+        }
         Ok(Actor {
             account_id: Some(account.id),
             is_system_admin: account.is_system_admin,
@@ -74,6 +78,7 @@ impl AuthService {
             owner_of: roles.owner_of,
             admin_of: roles.admin_of,
             member_of: roles.member_of,
+            team_perms,
         })
     }
 

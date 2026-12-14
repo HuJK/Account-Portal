@@ -42,7 +42,7 @@ nodes() {
 20050 rw none $1:/srv/exp/$2/Dataset/Audio
 20060 rw ro $1:/srv/exp/$2/Dataset/Video
 20050 ro none $1:/srv/exp/$2/Dataset/Text
-20050 rw none $1:/srv/exp/$2/ModelWeight
+20050 rw none $1:/srv/exp/$2/Models
 20001 rw none $1:/srv/exp/$2/Code
 20060 rw rw $1:/srv/exp/$2/Other
 N
@@ -69,18 +69,18 @@ rpc.nfsd 8
 rpc.mountd
 sleep 11 # let the NFSv4 grace period run out
 
-# One storage: Dataset, ModelWeight, Code and Other at the top, Audio, Video and Text inside
+# One storage: Dataset, Models, Code and Other at the top, Audio, Video and Text inside
 # Dataset. Each run gets its own, so the runs do not see each other's files.
 tree() {
 	b=/srv/exp/$1
-	mkdir -p $b/Dataset/Audio/legacy $b/Dataset/Video $b/Dataset/Text $b/ModelWeight $b/Code $b/Other \
+	mkdir -p $b/Dataset/Audio/legacy $b/Dataset/Video $b/Dataset/Text $b/Models $b/Code $b/Other \
 		$b/Home/alice $b/Home/shared $b/plain
 	chmod 755 $b $b/Home
 	chown 0:20001 $b/Dataset;          chmod 2775 $b/Dataset
 	chown 0:20050 $b/Dataset/Audio;    chmod 2770 $b/Dataset/Audio # members only, group beyond the 16
 	chown 0:20060 $b/Dataset/Video;    chmod 2775 $b/Dataset/Video # others may read, group beyond the 16
 	chown 30001:20050 $b/Dataset/Text; chmod 2750 $b/Dataset/Text  # the group may only read
-	chown 0:20050 $b/ModelWeight;      chmod 2770 $b/ModelWeight
+	chown 0:20050 $b/Models;      chmod 2770 $b/Models
 	chown 0:20001 $b/Code;             chmod 2770 $b/Code          # group within the 16
 	chown 0:20060 $b/Other;            chmod 2777 $b/Other         # anybody may write
 	# Left behind inside Audio with another group and mode, as old data would be.

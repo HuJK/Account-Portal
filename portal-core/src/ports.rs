@@ -281,6 +281,16 @@ pub trait Store {
     /// Oldest first.
     fn pins_of(&self, account: AccountId) -> Result<Vec<VolumeId>>;
 
+    // ---- roles (DESIGN §3.1) ------------------------------------------------------------
+    fn role_list(&self) -> Result<Vec<Role>>;
+    /// The permissions an account's roles give it, per team.
+    fn account_permissions(&self, account: AccountId) -> Result<Vec<(TeamId, crate::authz::Permission)>>;
+    /// (role key, account, login) of a team, by role then login.
+    fn role_bindings(&self, team: TeamId) -> Result<Vec<(String, AccountId, String)>>;
+    fn role_bind(&mut self, role: &str, account: AccountId, team: TeamId, now: i64) -> Result<()>;
+    fn role_unbind(&mut self, role: &str, account: AccountId, team: TeamId) -> Result<()>;
+    fn group_set_status(&mut self, id: GroupId, status: GroupStatus, reason: &str) -> Result<()>;
+
     // ---- mount points (DESIGN §10.8) ----------------------------------------------------
     fn mount_list(&self, team: TeamId) -> Result<Vec<MountPoint>>;
     fn mount_get(&self, id: MountId) -> Result<MountPoint>;

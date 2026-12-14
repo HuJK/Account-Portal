@@ -522,6 +522,15 @@ impl VolumeService {
         invalid("below a volume with other_mode none, a volume must use the same group or the user group of one of its members")
     }
 
+    /// Only an approved group exists on the machines, so only that can be given volumes.
+    fn check_active(g: &Group) -> Result<()> {
+        match g.status {
+            GroupStatus::Active => Ok(()),
+            GroupStatus::Pending => conflict(format!("project group {} is waiting for approval", g.name.as_str())),
+            GroupStatus::Rejected => conflict(format!("project group {} was not approved", g.name.as_str())),
+        }
+    }
+
     /// The most `other_mode` a volume of this group may have. User groups have no ceiling.
     fn ceiling(g: &Group) -> OtherMode {
         match g.kind {
@@ -614,7 +623,16 @@ impl VolumeService {
         )?;
         let me = actor.user_in(scope.team);
         let group = match new.group {
-            GroupChoice::New(g) => GroupService::create(cx, actor, scope.team, g)?.id,
+            GroupChoice::New(g) => {
+                let made = GroupService::create(cx, actor, scope.team, g)?;
+                if made.status != GroupStatus::Active {
+                    // Refusing takes the group back with it: the request is one transaction.
+                    return conflict(
+                        "this team reviews new project groups: create the project group first, and its volumes once it is approved",
+                    );
+                }
+                made.id
+            }
             GroupChoice::Existing(g) => {
                 if cx.store.group_get(g)?.team_id != scope.team {
                     return Err(DomainError::NotFound(format!("group {}", g.0)));
@@ -634,6 +652,7 @@ impl VolumeService {
             }
         };
         let g = cx.store.group_get(group)?;
+        Self::check_active(&g)?;
         let template = match new.template {
             TemplateChoice::None => None,
             TemplateChoice::Key(key) => Some(cx.store.template_get(&key)?),
@@ -754,6 +773,7 @@ impl VolumeService {
                 },
             )?;
             authorize(actor, Action::TransferVolume { scope, group })?;
+            Self::check_active(&cx.store.group_get(group)?)?;
         }
         let group_mode = patch.group_mode.unwrap_or(volume.group_mode);
         let other_mode = patch.other_mode.unwrap_or(volume.other_mode);

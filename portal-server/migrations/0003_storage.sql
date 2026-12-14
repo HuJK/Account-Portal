@@ -71,4 +71,4 @@ CREATE TRIGGER volumes_serial_d AFTER DELETE ON volumes BEGIN
 -- volume of their own (their user group) for their own preprocessing or fine-tuning.
 INSERT INTO volume_templates (key, name, spec) VALUES
 ('dataset', 'Dataset', '{"key":"dataset","name":"Dataset","group_mode":"rw","subs":[{"name":"raw","group_mode":"rw"},{"name":"preprocessed","group_mode":"rw","children":{"create":"everyone","owner":"creator"}}]}'),
-('model-weight', 'ModelWeight', '{"key":"model-weight","name":"ModelWeight","group_mode":"rw","subs":[{"name":"adapters","group_mode":"rw","children":{"create":"everyone","owner":"creator"}}]}');
+('models', 'Models', '{"key":"models","name":"Models","group_mode":"rw","subs":[{"name":"adapters","group_mode":"rw","children":{"create":"everyone","owner":"creator"}}]}');

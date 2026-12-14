@@ -407,6 +407,15 @@ const orgAdmin = (orgId) => isSys() || me.org_admin_of.includes(orgId);
 const teamAdmin = (team) => orgAdmin(team.org_id) || me.team_admin_of.includes(team.id);
 const anyAdmin = () => isSys() || me.org_admin_of.length > 0 || me.team_admin_of.length > 0;
 const myUserIn = (teamId) => me.users.find((u) => u.team_id === teamId);
+// A team admin may do everything in the team; a role gives single permissions (DESIGN §3.1).
+const can = (team, permission) => teamAdmin(team) || ((me.team_perms || {})[team.id] || []).includes(permission);
+const GROUP_STATUS = { pending: [tr('等待審核', 'waiting for approval'), 'warn'], rejected: [tr('未通過', 'not approved'), 'danger'] };
+const statusBadge = (g) => (GROUP_STATUS[g.status] ? badge(GROUP_STATUS[g.status][0], GROUP_STATUS[g.status][1]) : null);
+const ROLE_NAME = { reviewer: tr('審核員', 'Reviewer'), auditor: tr('稽核員', 'Auditor') };
+const ROLE_NOTE = { reviewer: tr('審核註冊申請與新專案群組的申請。', 'Decides registration requests and requests for new project groups.'), auditor: tr('可以看這個 team 的稽核紀錄。', 'Reads the team\'s audit log.') };
+const PERMISSION = { 'users.manage': tr('管理 user', 'manage users'), 'users.host_groups': tr('設定 docker / sudo', 'set docker / sudo'), 'groups.manage': tr('管理專案群組與存放區', 'manage project groups and volumes'),
+  'groups.approve': tr('審核新專案群組', 'approve new project groups'), 'registrations.decide': tr('審核註冊', 'decide registrations'), 'tokens.manage': tr('管理機器 token', 'manage machine tokens'),
+  'import.run': tr('批量匯入', 'bulk import'), 'audit.view': tr('看稽核紀錄', 'read the audit log') };
 
 async function team(id) {
   if (!teamCache.has(id)) teamCache.set(id, await api('GET', `/teams/${id}`));
@@ -665,7 +674,7 @@ async function pageHome() {
         h('td', null, link(`/groups/${g.id}`, groupLabel(g)), g.display_name ? h('div', { class: 'muted small' }, mono(g.name)) : null),
         h('td', { class: 'num' }, g.gid),
         h('td', null, teams.get(teamId)?.name ?? ''),
-        h('td', null, role(g))));
+        h('td', null, role(g), ' ', statusBadge(g))));
     }
   }
 
@@ -724,7 +733,7 @@ function createProject(teamId) {
       const t = Number(v.team || teamId || me.users[0].team_id);
       const g = await api('POST', `/teams/${t}/groups`, { name: v.name, display_name: v.display_name, visibility: v.visibility });
       await loadMe();
-      toast(tr(`已建立專案 ${groupLabel(g)}`, `Created project ${groupLabel(g)}`));
+      toast(g.status === 'pending' ? tr(`已送出 ${groupLabel(g)}，等待審核`, `${groupLabel(g)} was sent for approval`) : tr(`已建立專案 ${groupLabel(g)}`, `Created project ${groupLabel(g)}`));
       go(`/groups/${g.id}`);
     },
   });
@@ -919,8 +928,12 @@ async function pageTeam(id, tab = 'users') {
   const orgName = (await orgs().catch(() => [])).find((o) => o.id === t.org_id)?.name;
 
   const tabs = [['users', 'User'], ['groups', tr('專案群組', 'Project groups')], ['storages', 'Storage']];
-  if (admin) tabs.push(['import', tr('匯入', 'Import')], ['registrations', tr('註冊審核', 'Registrations')], ['tokens', tr('機器 token', 'Machine tokens')],
-    ['settings', tr('設定', 'Settings')], ['audit', tr('稽核', 'Audit')]);
+  // Each tab for whoever may do what is on it: a team admin all of them, a role its own.
+  if (can(t, 'import.run')) tabs.push(['import', tr('匯入', 'Import')]);
+  if (can(t, 'registrations.decide')) tabs.push(['registrations', tr('註冊審核', 'Registrations')]);
+  if (can(t, 'tokens.manage')) tabs.push(['tokens', tr('機器 token', 'Machine tokens')]);
+  if (admin) tabs.push(['settings', tr('設定', 'Settings')]);
+  if (can(t, 'audit.view')) tabs.push(['audit', tr('稽核', 'Audit')]);
   const tabBar = h('nav', { class: 'tabs' }, tabs.map(([k, label]) => h('a', { href: `#/teams/${id}/${k}`, class: k === tab ? 'active' : null }, label)));
 
   let body;
@@ -1082,7 +1095,7 @@ async function teamGroups(t, admin) {
     const row = rowLink(`/groups/${g.id}`,
       h('td', null, g.display_name ? [link(`/groups/${g.id}`, g.display_name), h('div', { class: 'muted small' }, mono(g.name))] : link(`/groups/${g.id}`, mono(g.name))),
       h('td', { class: 'num' }, g.gid),
-      h('td', null, g.kind === 'user' ? badge('user group') : badge(tr('專案', 'project'), 'accent')),
+      h('td', null, g.kind === 'user' ? badge('user group') : [badge(tr('專案', 'project'), 'accent'), ' ', statusBadge(g)]),
       h('td', null, g.owner_user_id ? names.get(g.owner_user_id) ?? `#${g.owner_user_id}` : h('span', { class: 'faint' }, '—')),
       h('td', null, me.owner_of.includes(g.id) ? badge('owner', 'accent') : me.admin_of.includes(g.id) ? badge('admin', 'accent') : me.member_of.includes(g.id) ? badge(tr('成員', 'member')) : null));
     row.dataset.user = g.kind === 'user' ? '1' : '';
@@ -1116,8 +1129,24 @@ async function teamGroups(t, admin) {
   } else if (myUserIn(t.id)) {
     create = h('button', { class: 'primary', type: 'button', onclick: () => createProject(t.id) }, tr('建立專案', 'Create project'));
   }
+  // Projects that wait for somebody to decide, for whoever may (DESIGN §2.9).
+  const waiting = groups.filter((g) => g.status === 'pending');
+  const decide = can(t, 'groups.approve') && waiting.length ? panel(tr('等待審核的專案群組', 'Project groups waiting for approval'), { flush: true,
+    sub: tr('同意之後才會同步到節點，也才能建立存放區', 'Only once approved are they synced to the nodes and able to get volumes') },
+    table([tr('專案群組', 'Project group'), 'gid', tr('申請人', 'Asked by'), ''], waiting.map((g) => h('tr', null,
+      h('td', null, link(`/groups/${g.id}`, groupLabel(g)), g.display_name ? h('div', { class: 'muted small' }, mono(g.name)) : null),
+      h('td', { class: 'num' }, g.gid),
+      h('td', null, names.get(g.owner_user_id) ?? '—'),
+      h('td', { class: 'actions' },
+        h('button', { class: 'small primary', type: 'button', onclick: () => act(() => api('POST', `/groups/${g.id}/approve`, {}), tr(`已同意 ${groupLabel(g)}`, `Approved ${groupLabel(g)}`)) }, tr('同意', 'Approve')),
+        h('button', { class: 'small danger', type: 'button', onclick: () => formDialog({
+          title: tr(`退回 ${groupLabel(g)}？`, `Reject ${groupLabel(g)}?`), columns: 1, submitText: tr('退回', 'Reject'), danger: true,
+          fields: [{ name: 'reason', label: tr('原因（申請人看得到）', 'Reason (shown to whoever asked)'), wide: true }],
+          onSubmit: async (f) => { await api('POST', `/groups/${g.id}/reject`, { reason: f.reason }); toast(tr('已退回', 'Rejected')); await refresh(); },
+        }) }, tr('退回', 'Reject'))))))) : null;
   return h('div', { class: 'stack' },
     h('datalist', { id: 'dl-users-' + t.id }, users.map((u) => h('option', { value: u.username }))),
+    decide,
     panel(null, { flush: true },
       h('div', { class: 'panel-head' },
         h('label', { class: 'check' }, showUserGroups, h('span', null, tr(`也顯示 user group（每個 user 一個，共 ${groups.length - projects} 個）`,
@@ -1264,6 +1293,7 @@ async function installPanel() {
 async function teamSettings(t) {
   const orgLevel = orgAdmin(t.org_id);
   const admins = await api('GET', `/teams/${t.id}/admins`).catch(() => []);
+  const [roles, held] = await Promise.all([api('GET', '/roles').catch(() => ({ roles: [] })), api('GET', `/teams/${t.id}/roles`).catch(() => ({}))]);
   const fields = [
     { name: 'name', label: tr('名稱', 'Name'), value: t.name, readonly: !orgLevel },
     { name: 'default_shell', label: tr('預設 shell', 'Default shell'), value: t.default_shell },
@@ -1272,6 +1302,8 @@ async function teamSettings(t) {
     { name: 'gid', label: tr('專案群組的 gid 範圍', 'gid ranges for project groups'), value: showRanges(t.gid_ranges), readonly: !orgLevel, hint: tr('不能與 uid 範圍重疊', 'May not overlap the uid ranges') },
     { name: 'home_pattern', label: tr('Home 目錄', 'Home directory'), value: t.home_pattern, hint: tr('{username} 會換成 user 名稱', '{username} is replaced with the user name'), wide: true },
     { name: 'max_owned_groups', label: tr('每人可擁有的專案數', 'Projects each user may own'), type: 'number', value: t.max_owned_groups },
+    { name: 'group_approval', label: tr('建立專案群組需要審核', 'New project groups need approval'), type: 'checkbox', value: t.group_approval, wide: true,
+      hint: tr('開啟後，使用者自己建立的專案群組先是「等待審核」：不會同步到節點、不能建存放區，要 team admin 或審核員同意。管理員建立的不受影響', 'When on, a project group a user creates for themselves starts as "waiting for approval": it is not synced to the nodes and cannot get volumes until a team admin or a reviewer approves it. Those an admin creates are not affected') },
     { name: 'max_groups_per_user', label: tr('每人可加入的專案群組數', 'Project groups each user may join'), type: 'number', value: t.max_groups_per_user ?? '', placeholder: tr('不限', 'no limit') },
     { name: 'registration_mode', label: tr('自助註冊', 'Self-registration'), type: 'select', value: t.registration_mode,
       options: Object.entries(REG_MODE), hint: tr('需審核：申請進「註冊審核」頁；開放：送出就開通', 'Needs approval: applications go to the Registrations tab; open: accounts are created on submission') },
@@ -1287,6 +1319,7 @@ async function teamSettings(t) {
       if (v.uid !== showRanges(t.uid_ranges)) patch.uid_ranges = parseRanges(v.uid);
       if (v.gid !== showRanges(t.gid_ranges)) patch.gid_ranges = parseRanges(v.gid);
       if (v.max_owned_groups !== t.max_owned_groups) patch.max_owned_groups = v.max_owned_groups;
+      if (v.group_approval !== t.group_approval) patch.group_approval = v.group_approval;
       if (v.max_groups_per_user !== (t.max_groups_per_user ?? null)) patch.max_groups_per_user = v.max_groups_per_user;
       if (v.registration_mode !== t.registration_mode) patch.registration_mode = v.registration_mode;
       if (v.registration_code !== (t.registration_code ?? '')) patch.registration_code = v.registration_code || null;
@@ -1306,7 +1339,13 @@ async function teamSettings(t) {
   const out = [panel(tr('Team 設定', 'Team settings'), { sub: tr(`serial ${t.serial}：每次異動加一，節點用它判斷要不要重新同步`,
     `serial ${t.serial}: incremented on every change; the nodes use it to decide whether to sync again`) }, form), regPanel,
     panel('team admin', { sub: tr('可以管理 user、專案群組、token，並審核註冊。', 'Can manage users, project groups and tokens, and review registrations.') },
-      loginChips(admins.map((a) => a.login), orgLevel, (logins) => api('PUT', `/teams/${t.id}/admins`, { accounts: logins })))];
+      loginChips(admins.map((a) => a.login), orgLevel, (logins) => api('PUT', `/teams/${t.id}/admins`, { accounts: logins }))),
+    // Roles: part of what a team admin may do, for accounts that should not be one.
+    panel(tr('角色', 'Roles'), { sub: tr('把 team admin 的一部分權限交給某個 portal 帳號，不必讓他成為 team admin', 'Hands part of what a team admin may do to a portal account, without making it a team admin') },
+      h('div', { class: 'stack' }, roles.roles.map((r) => h('div', null,
+        h('div', null, h('strong', null, ROLE_NAME[r.key] || r.name), h('span', { class: 'muted small' }, ` ${mono(r.key).textContent} · ${r.permissions.map((x) => PERMISSION[x] || x).join(tr('、', ', '))}`)),
+        h('p', { class: 'muted small' }, ROLE_NOTE[r.key] || r.description),
+        loginChips(held[r.key] || [], true, (logins) => api('PUT', `/teams/${t.id}/roles/${encodeURIComponent(r.key)}`, { accounts: logins }))))))];
   if (orgLevel) {
     out.push(panel(tr('刪除 team', 'Delete team'), null, h('div', { class: 'spread' },
       h('p', { class: 'muted' }, tr('會一併刪除所有 user、專案群組、範圍與機器 token。還有 storage 時不能刪。',
@@ -1490,8 +1529,29 @@ async function pageGroup(id) {
     h('datalist', { id: dl }, users.map((u) => h('option', { value: u.username }, u.full_name || ''))),
     pageHead(groupLabel(g), { crumbs: [link(`/teams/${t.id}`, t.name), link(`/teams/${t.id}/groups`, tr('專案群組', 'Project groups'))],
       sub: g.display_name ? [mono(g.name), ` · gid ${g.gid}`] : `gid ${g.gid}`, actions: [isUserGroup ? badge('user group') : badge(tr('專案', 'project'), 'accent'),
-        owner ? badge(tr('你可以管理', 'you manage it'), 'accent') : manager ? badge(tr('你是 admin', 'you are admin'), 'accent') : null] }),
+        statusBadge(g), owner ? badge(tr('你可以管理', 'you manage it'), 'accent') : manager ? badge(tr('你是 admin', 'you are admin'), 'accent') : null] }),
   ];
+  // Not approved (yet): nothing of it is on the nodes, and it cannot get volumes (DESIGN §2.9).
+  if (g.status !== 'active') {
+    const mine = me.owner_of.includes(g.id);
+    const withdraw = mine || admin ? h('button', { class: 'danger small', type: 'button', onclick: () => confirmAction({
+      title: tr(`撤回 ${groupLabel(g)}？`, `Withdraw ${groupLabel(g)}?`), confirmText: tr('撤回並刪除', 'Withdraw and delete'),
+      message: tr('這個專案群組的申請會被刪除，名稱可以再用。', 'The request for this project group is deleted; its name can be used again.'),
+      onConfirm: async () => { await api('DELETE', `/groups/${g.id}`); await loadMe(); toast(tr('已撤回', 'Withdrawn')); go('/'); },
+    }) }, tr('撤回', 'Withdraw')) : null;
+    const decide = can(t, 'groups.approve') ? [
+      h('button', { class: 'primary small', type: 'button', onclick: () => act(() => api('POST', `/groups/${g.id}/approve`, {}), tr('已同意', 'Approved')) }, tr('同意', 'Approve')),
+      g.status === 'pending' ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
+        title: tr(`退回 ${groupLabel(g)}？`, `Reject ${groupLabel(g)}?`), columns: 1, submitText: tr('退回', 'Reject'), danger: true,
+        fields: [{ name: 'reason', label: tr('原因（申請人看得到）', 'Reason (shown to whoever asked)'), wide: true }],
+        onSubmit: async (f) => { await api('POST', `/groups/${g.id}/reject`, { reason: f.reason }); toast(tr('已退回', 'Rejected')); await refresh(); },
+      }) }, tr('退回', 'Reject')) : null] : [];
+    out.push(h('div', { class: 'notice warn spread' },
+      h('span', null, g.status === 'pending'
+        ? tr('這個專案群組正在等待審核。同意之前不會同步到節點，也不能建立存放區；成員可以先設定好。', 'This project group is waiting for approval. Until then it is not synced to the nodes and cannot get volumes; its members can be set up meanwhile.')
+        : tr(`這個專案群組的申請沒有通過${g.status_reason ? `：${g.status_reason}` : '。'}`, `This project group was not approved${g.status_reason ? `: ${g.status_reason}` : '.'}`)),
+      h('span', { class: 'row nowrap' }, ...decide, withdraw)));
+  }
 
   out.push(h('div', { class: 'grid2' },
     panel(tr('概要', 'Summary'), null, facts),
@@ -1988,16 +2048,22 @@ function createVolumeDialog({ t, places, groups, templates, group, name, onCreat
   const NEW = 'new';
   const mine = myUserIn(t.id);
   const own = mine ? groups.find((x) => x.kind === 'user' && x.owner_user_id === mine.id) : null;
-  const projects = groups.filter((x) => x.kind !== 'user' && managesGroup(t, x.id));
+  const projects = groups.filter((x) => x.kind !== 'user' && x.status === 'active' && managesGroup(t, x.id));
+  // Where new projects are reviewed, one cannot be made and used in the same breath.
+  const reviewed = t.group_approval && !teamAdmin(t);
   const groupOptions = [
     ...(own ? [[own.id, tr(`我自己（${own.name}）`, `Myself (${own.name})`)]] : []),
     ...projects.map((x) => [x.id, groupLabel(x)]),
-    [NEW, tr('＋ 建立新的專案群組…', '+ New project group…')],
+    ...(reviewed ? [] : [[NEW, tr('＋ 建立新的專案群組…', '+ New project group…')]]),
   ];
+  if (!groupOptions.length) {
+    toast(tr('你還沒有通過審核的專案群組：先到總覽「建立專案」，同意之後再來建存放區。', 'You have no approved project group yet: use "Create project" on the overview first, and come back once it is approved.'), 'error');
+    return;
+  }
   const defaultGroup = (place) => {
     if (group) return group.id;
     if (place.volume && place.volume.child_owner === 'creator' && own) return own.id;
-    return projects.length ? projects[0].id : NEW;
+    return projects.length ? projects[0].id : reviewed ? groupOptions[0][0] : NEW;
   };
   const defaultTemplate = (place) => {
     const at = place.volume || place.storage;
@@ -2007,7 +2073,9 @@ function createVolumeDialog({ t, places, groups, templates, group, name, onCreat
   const fields = [
     places.length > 1 ? { name: 'place', label: tr('位置', 'Where'), type: 'select', wide: true, value: 0, options: places.map((x, i) => [i, placeLabel(x)]) } : null,
     { name: 'group', label: tr('專案群組', 'Project group'), type: 'select', wide: true, value: defaultGroup(places[0]), options: groupOptions,
-      hint: tr('每個存放區屬於一個專案群組；成員預設可讀寫，其他人照群組的可見度', 'Every volume belongs to one project group; its members read and write by default, others get what the group\'s visibility gives') },
+      hint: reviewed
+        ? tr('每個存放區屬於一個專案群組。這個 team 的新專案群組要先審核：請到總覽「建立專案」，同意之後才會出現在這裡', 'Every volume belongs to one project group. This team reviews new project groups: use "Create project" on the overview; it shows up here once approved')
+        : tr('每個存放區屬於一個專案群組；成員預設可讀寫，其他人照群組的可見度', 'Every volume belongs to one project group; its members read and write by default, others get what the group\'s visibility gives') },
     { name: 'g_display', label: tr('新專案群組的名稱', 'Name of the new project group'), wide: true, hint: tr('可以有大寫、空白、. 與中文', 'May contain capitals, spaces, . and non-Latin text') },
     { name: 'g_id', label: tr('新專案群組的 id', 'Id of the new project group'), wide: true, hint: tr('節點上的群組名稱：小寫英數、- 與 _。打名稱時自動產生', 'The group name on the nodes: lower-case letters, digits, - and _. Filled in from the name as you type') },
     { name: 'g_vis', label: tr('可見度', 'Visibility'), type: 'select', value: 'public_read', options: VIS_OPTIONS, wide: true },
@@ -2395,8 +2463,8 @@ async function pageStorage(id) {
       actions: h('a', { class: 'button primary', href: `#/browse/${s.id}` }, tr('瀏覽與建立', 'Browse & create')) },
       h('p', { class: 'muted' }, tr('存放區在「存放區」頁一層一層瀏覽、搜尋與建立；這一頁只放 storage 本身的設定。', 'Volumes are browsed, searched and created level by level on the Volumes page; this page holds the settings of the storage itself.')))];
   if (admin) {
-    out.push(panel(tr('第一層', 'The top level'), { sub: tr('誰能直接在這個 storage 底下建立存放區。預設只有 team admin：先建好 Dataset、ModelWeight 這些分區，再在分區或分類上開放',
-      'Who may create volumes directly in this storage. Team admins only by default: lay out partitions such as Dataset and ModelWeight first, then open those or their categories') }, makeForm({
+    out.push(panel(tr('第一層', 'The top level'), { sub: tr('誰能直接在這個 storage 底下建立存放區。預設只有 team admin：先建好 Dataset、Models 這些分區，再在分區或分類上開放',
+      'Who may create volumes directly in this storage. Team admins only by default: lay out partitions such as Dataset and Models first, then open those or their categories') }, makeForm({
       columns: 1,
       fields: [
         { name: 'everyone', label: tr('team 內所有人都可以在第一層建立', 'Everyone in the team may create at the top level'), type: 'checkbox', value: s.child_policy === 'everyone' },

@@ -45,6 +45,8 @@ pub struct Team {
     pub registration_code: Option<String>,
     pub max_owned_groups: u32,
     pub max_groups_per_user: Option<u32>,
+    /// A project group somebody creates for themselves waits for approval (DESIGN §2.9).
+    pub group_approval: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +111,38 @@ pub struct Group {
     pub visibility: portal_types::storage::Visibility,
     pub gid: Gid,
     pub kind: GroupKind,
+    pub status: GroupStatus,
+    /// Why it was rejected.
+    pub status_reason: String,
+}
+
+/// Only an active group exists on the machines and can be given volumes. A pending one
+/// holds its name and gid until somebody decides (DESIGN §2.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupStatus {
+    Active,
+    Pending,
+    Rejected,
+}
+
+impl GroupStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GroupStatus::Active => "active",
+            GroupStatus::Pending => "pending",
+            GroupStatus::Rejected => "rejected",
+        }
+    }
+}
+
+/// A named set of permissions (DESIGN §3.1).
+#[derive(Debug, Clone)]
+pub struct Role {
+    pub key: String,
+    pub name: String,
+    pub description: String,
+    pub permissions: Vec<crate::authz::Permission>,
+    pub builtin: bool,
 }
 
 /// A sum type, not inheritance: the difference between the two is rules, not behaviour.

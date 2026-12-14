@@ -54,7 +54,7 @@ sudo insmod portal_nfs.ko
 6502 rw ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Video
 6501 rw ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Text
 6501 ro ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Text/raw
-6503 rw none 10.0.0.7:/mnt/MainPool/Storage/ModelWeight/llama
+6503 rw none 10.0.0.7:/mnt/MainPool/Storage/Models/llama
 6504 ro none 10.0.0.7:/mnt/MainPool/Storage/Code/trainer
 commit
 ```
@@ -151,7 +151,7 @@ test/run-distro.sh noble           # 完整的 Ubuntu 映像 + HWE 核心，約�
 主機沒裝 NFS 工具時，把 `nfs-common`、`nfs-kernel-server`、`rpcbind` 三個套件用 `dpkg -x`
 解到一個目錄，再用 `NFSUTILS=<目錄>` 指給腳本。
 
-測試用的目錄結構是一個 storage，第一層 `Dataset`、`ModelWeight`、`Code`、`Other`，`Dataset` 底下
+測試用的目錄結構是一個 storage，第一層 `Dataset`、`Models`、`Code`、`Other`，`Dataset` 底下
 `Audio`、`Video`、`Text`，另有不在清單裡的家目錄。內容：
 
 - 未載入時確實被拒絕（重現問題）；載入後的建立、讀寫、改名、刪除、`chmod`、`chgrp`。

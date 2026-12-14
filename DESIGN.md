@@ -169,6 +169,23 @@ team admin 以上可以替 user 勾選兩個屬性：`docker`、`sudo`。它們�
 - 屬性是 team 層級的：勾了就在這個 team 的每台節點生效。個別節點要排除，在該節點的 agent 設定關掉（§6.1）。
 - `docker`、`sudo`、`wheel` 列為保留字，不能當 username 或 group name，否則節點的 `/etc/group` 會出現兩個同名群組。
 
+### 2.9 專案群組的審核
+
+team 可以開啟「建立專案群組需要審核」（`teams.group_approval`，預設關閉）。開啟後，使用者自己建立的專案群組先進入等待審核的狀態。
+
+- **狀態**：`groups.status` 是 `active`、`pending` 或 `rejected`。只有 `active` 的群組會同步到節點（帳號快照不含其他兩種），也只有它能擁有存放區。`pending` 的群組保留名稱與 gid，成員可以先設定。
+- **誰不用審核**：team admin（以及有 `groups.manage` 的人）建立的群組直接是 `active`。關閉審核時所有人建立的都是 `active`。
+- **誰決定**：有 `groups.approve` 權限的人，也就是 team admin 或「審核員」角色（§3.1）。同意後變成 `active`；退回時可以附原因，申請人在群組頁看得到。退回的還可以再同意。
+- **申請人**：可以撤回（刪除）自己還沒通過的群組；`rejected` 的不算進每人可擁有的群組數。通過之後就和一般群組一樣，只有管理員能刪。
+- **建立存放區時**：開了審核的 team 不能在建立存放區的同時當場新建專案群組，系統會請使用者先建立專案群組、等同意後再來。整個請求是一個交易，被拒絕時不會留下半成品。
+
+```
+PATCH  /teams/{team}                             # {group_approval: true|false}：team admin
+POST   /groups/{g}/approve                       # 同意；需要 groups.approve
+POST   /groups/{g}/reject                        # {reason?}：退回
+DELETE /groups/{g}                               # 申請人可以撤回自己還沒通過的群組
+```
+
 ---
 
 ## 3. 角色與權限矩陣
@@ -198,6 +215,31 @@ range 是 org 分配給 team 的資源，讓 team admin 自己改等於沒有隔
 角色儲存：`accounts.is_system_admin` flag + `org_admins(org_id, account_id)` +
 `team_admins(team_id, account_id)`；group owner/admins 參照 **User**（他們本來就得是 team 成員），
 其 portal 權限經由 user → account 連結生效。
+
+### 3.1 角色：權限、角色、綁定
+
+權限系統採用常見的三段式（Kubernetes RBAC、雲端 IAM 都是這個形狀）：**權限**是一件可以做的事；**角色**是一組權限加上名稱；**綁定**把角色交給某個 portal 帳號，並限定在一個範圍內（目前是 team）。
+
+- **權限**（寫死在程式裡，新增功能時新增）：`users.manage`、`users.host_groups`、`groups.manage`、`groups.approve`、`registrations.decide`、`tokens.manage`、`import.run`、`audit.view`。每個需要管理權的動作對應一個權限，判斷仍然集中在 `authorize` 一處。
+- **原有的管理員不變**：system admin、org admin、team admin 仍然記在各自的表裡，等於在自己的範圍內擁有全部權限，不需要綁定。上表（§3）對他們照舊成立。
+- **角色**是資料列（`roles`），不是寫死的 enum。內建兩個：`reviewer`（審核員：`registrations.decide`、`groups.approve`）與 `auditor`（稽核員：`audit.view`）。之後要有「只能管 user」「只能管 token」之類的角色，新增一列就行，程式不用改。
+- **綁定**（`role_bindings`）：角色、帳號、team。由 team admin 指派；角色本身不能指派角色。帳號不必是那個 team 的 user：綁了角色就看得到那個 team。
+- **目前沒做的**：自訂角色的管理介面（現在只能改資料庫）；org 範圍的綁定；把 `groups.manage` 再拆細（存放區、quota、掛載點目前都算在它或 team admin 底下）。資料結構已經容得下這些。
+
+```
+GET    /roles                                    # {roles: [{key, name, description, permissions, builtin}], permissions: [...]}
+GET    /teams/{team}/roles                       # {角色 key: [login, …]}；team admin
+PUT    /teams/{team}/roles/{role}                # {accounts: [login, …]}：這個角色在這個 team 的持有人，整份取代
+GET    /me                                       # 多一個 team_perms：{team id: [權限, …]}
+
+CREATE TABLE roles (key TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                    permissions TEXT NOT NULL,   -- JSON 陣列
+                    builtin INTEGER NOT NULL DEFAULT 0) STRICT;
+CREATE TABLE role_bindings (role_key TEXT NOT NULL REFERENCES roles(key) ON DELETE CASCADE,
+                            account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                            created_at INTEGER NOT NULL, PRIMARY KEY (role_key, account_id, team_id)) STRICT;
+```
 
 ---
 
@@ -1062,7 +1104,7 @@ v0.13 起，storage 底下每一層都是同一種東西。之前是三種：系
 | **Storage** | `resources` 表 `kind='storage'` 的一列，以 **NAS 上的位置**登記：位址加路徑，例：`10.0.0.7` 與 `/mnt/MainPool/Storage`。運算節點把它掛在哪裡由各節點決定，portal 不記錄。必須綁定單一 team：不同 team 的 gid range 可以重疊，共用一台 NAS 會撞號。它是樹的根，自己沒有 group |
 | **專案** | 就是 group（網頁上稱「專案群組」，強調一個專案 = 一個群組）。一般 user 可以自建並成為 owner 與第一個成員，gid 自動配號；每人可擁有的 group 數受 `teams.max_owned_groups` 限制（預設 10），避免耗盡 gid range |
 | **存放區**（volume） | 樹上的一個節點，也就是 NAS 上的一個目錄。每一個都屬於一個 group，有自己的讀寫權限，以及「誰能在它底下建立下層」。路徑是上層的路徑加自己的名稱，例：`Dataset/Audio/AVSR` |
-| **分區、分類** | 不是另一種東西，只是慣用的稱呼：管理員建在 storage 第一層的存放區（`Dataset`、`ModelWeight`、`Code`、`Other`）叫分區，分區底下用來歸類的（`Audio`、`Image`、`LLM`）叫分類。它們屬於一個管理用的 group（例：`lab-admin`），那個 group 的 owner 與 admins 就是能調整結構的人 |
+| **分區、分類** | 不是另一種東西，只是慣用的稱呼：管理員建在 storage 第一層的存放區（`Dataset`、`Models`、`Code`、`Other`）叫分區，分區底下用來歸類的（`Audio`、`Image`、`LLM`）叫分類。它們屬於一個管理用的 group（例：`lab-admin`），那個 group 的 owner 與 admins 就是能調整結構的人 |
 | **模板** | `volume_templates` 的資料列：建立存放區時連同建立哪些下層。它不決定存放區放在哪裡。可以不用 |
 
 使用情境：
@@ -1076,7 +1118,7 @@ v0.13 起，storage 底下每一層都是同一種東西。之前是三種：系
 │   │       └── preprocessed/          開放建立下層，預設歸建立者自己
 │   │           └── alice/   alice（user group）
 │   └── Image/  Text/  Other/
-├── ModelWeight/     lab-admin         不開放；下層預設模板 model-weight
+├── Models/     lab-admin         不開放；下層預設模板 models
 │   └── LLM/         lab-admin         開放其他人建立下層
 │       └── Llama-3.1/   llama-3-1
 │           └── adapters/              開放建立下層，預設歸建立者自己
@@ -1159,7 +1201,7 @@ v0.13 起，storage 底下每一層都是同一種東西。之前是三種：系
 - 名稱是一個目錄名，可以有大寫、中文、中間的空白。不允許：空字串、以 `.` 開頭、
   含 `/` 或控制字元、頭尾有空白、超過 255 位元組。
 - 模板由 system / org admin 維護，新增只要多一列。
-- 兩筆預設模板：`dataset` 帶 `raw/` 與 `preprocessed/`，`model-weight` 帶 `adapters/`。
+- 兩筆預設模板：`dataset` 帶 `raw/` 與 `preprocessed/`，`models` 帶 `adapters/`。
   **`preprocessed/` 與 `adapters/` 預設 team 內所有人都能建立下層，歸建立者自己**：例如大家都能讀 Llama 的權重，各自在 `adapters/` 底下開自己的存放區做微調。
 
 ### 10.4 目錄的建立與維護
@@ -1323,7 +1365,7 @@ ALTER TABLE machine_tokens ADD COLUMN resource_id INTEGER
       REFERENCES resources(id) ON DELETE CASCADE;       -- 非 NULL = storage token
 
 CREATE TABLE volume_templates (
-  key  TEXT PRIMARY KEY,                   -- 'dataset' | 'model-weight' | …
+  key  TEXT PRIMARY KEY,                   -- 'dataset' | 'models' | …
   name TEXT NOT NULL,
   spec TEXT NOT NULL                       -- JSON（§10.3）
 ) STRICT;
@@ -1402,7 +1444,7 @@ NFS 的 AUTH_SYS 每個請求只帶一個主要 gid 和最多 16 個附加群組
 6502 rw ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Video
 6501 rw ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Text
 6501 ro ro   10.0.0.7:/mnt/MainPool/Storage/Dataset/Text/raw
-6503 rw none 10.0.0.7:/mnt/MainPool/Storage/ModelWeight/llama
+6503 rw none 10.0.0.7:/mnt/MainPool/Storage/Models/llama
 6504 ro none 10.0.0.7:/mnt/MainPool/Storage/Code/trainer
 commit
 ```

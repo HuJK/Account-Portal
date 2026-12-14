@@ -170,7 +170,7 @@ M7 的各頁面跟著對應的 API 一起做會比最後一次補齊順。
 | 編號 | 項目 | 設計書 | 驗收 | 狀態 |
 |---|---|---|---|---|
 | STO-01 | storage 註冊（`resources.kind='storage'`，登記 NAS 位址與路徑）與 storage token 的簽發。storage token 對應的端點是 STO-05 | §10.1、§10.6 | 沒有 team 的 storage 建不出來 | ✅ |
-| STO-02 | 模板 CRUD（兩筆預設已在 migration：`dataset`、`model-weight`）。模板只描述連同建立的下層，可巢狀，不決定位置 | §10.3 | 改模板不影響既有存放區；被刪的模板不再是預設 | ✅ |
+| STO-02 | 模板 CRUD（兩筆預設已在 migration：`dataset`、`models`）。模板只描述連同建立的下層，可巢狀，不決定位置 | §10.3 | 改模板不影響既有存放區；被刪的模板不再是預設 | ✅ |
 | STO-03 | `VolumeService`：storage 底下一棵存放區的樹，每一層同一種。`create(Place, NewVolume)` 建在 storage 第一層或另一個存放區底下：位置要允許（`child_policy`），建立者要能代表歸屬的 group（自己、owner / admin 的 group、當場新建）。修改、封存、解除封存、刪除紀錄；上層 `other=none` 時下層須走得到。路徑是上層路徑加名稱（`core::storage::volume_path`），名稱重複回 409 | §10.2、§10.3、§10.6 | 封存後 group 可刪，紀錄失去 group；同一個上層底下另一個 group 用同一個名稱建不出來；權限與路徑函式已有測試 | ✅ |
 | STO-04 | 刪 user / group 前檢查名下未封存的存放區 | §10.6 不變量 2 | 回傳要先處理的清單 | ✅ |
 | STO-05 | `GET /sync/v1/storage`、`POST /sync/v1/storage/status` | §10.4 | 快照不含 hash 與 ssh key | ⬜ |
@@ -298,6 +298,9 @@ C 寫的核心模組，不在 Cargo workspace 內。建置與測試方式見 `km
 | 規模（v0.15） | `volumes(parent_id)`、`volumes(group_id)` 加索引；節點清單的「底下有沒有存放區」改成查集合 | 實測節點清單從 3 千到 1 萬專案時間變 10 倍（平方）；一層一層查會一直用到這兩個欄位 |
 | 檔案瀏覽器（v0.16） | 從掛載點看 NAS 上實際的資料夾與檔案，由 `portal-agent jobs` 的另一條執行緒即時回答（保持開啟的請求）；只列出、不讀內容。看得到的範圍用提問者的 uid / gid 對權限位元判斷，和節點上一致。納管區標出存放區，未納管區可把自己的資料夾匯入既有或新建的存放區，可接著修正權限 | 使用者不知道舊資料在 NAS 上的路徑，原本只能打字；portal 自己沒有掛載也不該有 root，所以交給已經有的那台機器。工作迴圈會被長時間的修正權限佔住，所以列目錄要另一條執行緒 |
 | Quota（v0.17） | 每人 `userquota@uid`、每個專案 `groupquota@gid`，設在掛載點背後的 ZFS dataset 上；預設值每個掛載點各一份，可個別調整。`portal-agent jobs` 用 ssh 加 `zfs allow` 委派的帳號設定並讀回用量，NAS 上不裝東西。預設只讀用量（observe），確認後才套用 | quota 無法透過 NFS 設；TrueNAS Core 的 API key 等同 root，委派帳號只能動 quota；已經超過的人一套用就不能寫，所以先看再套 |
+| 角色（v0.18） | 權限 → 角色 → 綁定（帳號、角色、team）三段式；權限寫死在程式、角色是資料列、原有的 system / org / team admin 不變並視為擁有範圍內全部權限。內建審核員與稽核員 | 之後會有專門的審核員，不該為了審核就給整個 team admin；照主流的 RBAC 形狀做，之後加角色是加資料不是改程式 |
+| 專案群組審核（v0.18） | team 可開啟；開啟後使用者自建的群組是 `pending`，不同步到節點、不能有存放區，要有 `groups.approve` 的人同意。退回附原因，申請人可撤回。管理員建立的不用審核 | 群組會佔 gid 與 NAS 上的目錄，實驗室想先看過再放行 |
+| ModelWeight 改名 Models（v0.18） | 模板 key `models`、名稱 `Models`；正式機的分區與目錄一次性手動改名，程式不留相容碼 | 系統還沒正式上線 |
 | 用語 | 網頁上「群組」改稱「專案群組」；user group、主機群組、匯入時的 posix 群組不改 | 與 user group 區分 |
 | 節點安裝 | portal 提供 `/install/node.sh` 與下載檔（agent、模組原始碼、CA），「機器 token」頁給一行指令；token 在節點終端機輸入，不放進指令；模組走 DKMS、用核心自己的編譯器版本 | 一台一台手動照文件做容易漏；token 放進指令會留在 shell 歷史 |
 | 學號／員工編號 | 必填、數字、在 uid 範圍內、不和別人的學號或 uid／gid 重複；核准與手動新增時 uid 預設等於它；自動配 uid 跳過別人的學號；匯入不檢查 | 實驗室一直拿學號當 uid；匯入的是舊資料，擋下來就搬不過來 |

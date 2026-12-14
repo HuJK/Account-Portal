@@ -14,6 +14,7 @@ mod job;
 mod org;
 mod quota;
 mod registration;
+mod role;
 mod sync;
 mod token;
 mod user;
@@ -27,6 +28,7 @@ pub use job::{JobService, NewJobRequest, STALE_AFTER};
 pub use org::{NewTeam, OrgService, TeamPatch, TeamService};
 pub use quota::{Limit, QuotaRow, QuotaService, QuotaSettings, QuotaView};
 pub use registration::{Application, Approval, RegistrationForm, RegistrationService, Submitted, MAX_PENDING};
+pub use role::RoleService;
 pub use sync::SyncService;
 pub use token::{IssuedToken, TokenService};
 pub use user::{
