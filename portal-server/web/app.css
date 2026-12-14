@@ -299,7 +299,8 @@ dialog .dlg-body > p { color: var(--muted); }
 
 .menu-toggle { display: none; }
 @media (max-width: 860px) {
-  .shell { grid-template-columns: 1fr; }
+  /* The menu bar keeps its own height; a short page leaves the rest to the content. */
+  .shell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   .side { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--line); padding: 12px 16px; gap: 12px; }
   .side .nav-wrap { display: none; flex-direction: column; gap: 16px; }
   .side.open .nav-wrap { display: flex; }

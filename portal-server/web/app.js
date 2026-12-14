@@ -1476,7 +1476,7 @@ async function teamGroups(t, admin) {
       h('div', { class: 'panel-head' },
         h('label', { class: 'check' }, showUserGroups, h('span', null, tr(`也顯示 user group（每個 user 一個，共 ${groups.length - projects} 個）`,
           `Also show user groups (one per user, ${groups.length - projects} in all)`))),
-        create),
+        create ? h('div', { class: 'row nowrap' }, create) : null),
       table([tr('專案群組', 'Project group'), { label: 'gid', class: 'num' }, tr('種類', 'Kind'), 'Owner', tr('你', 'You')], rows, tr('還沒有專案群組。', 'No project groups yet.'))));
 }
 
