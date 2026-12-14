@@ -32,3 +32,11 @@ kmod = "auto"
 # automount = true
 # mount_dir = "/mnt/account-portal"
 # mount_options = "rw,hard,nosuid,nodev,retry=0"
+
+# `portal-agent jobs` only: quotas per user and per project are set on the NAS over ssh, as
+# an account delegated nothing but that (DESIGN §10.11):
+#   zfs allow -u portalquota userquota,groupquota,userused,groupused <dataset>
+# Without this section the machine does not touch quotas.
+# [quota]
+# ssh_user = "portalquota"
+# ssh_key = "/etc/account-agent/quota_key"

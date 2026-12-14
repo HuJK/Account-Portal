@@ -1657,6 +1657,29 @@ POST   /sync/v1/files/claim?wait=25              # 機器等一個要列的資�
 POST   /sync/v1/files/{id}                       # 機器的回答：{entries, total} 或 {code, message}
 ```
 
+### 10.11 Quota：每個人與每個專案的空間上限
+
+每個掛載點背後是一個 ZFS dataset（例：`MainPool/DS`）。portal 記錄每個人、每個專案在這個 dataset 上可以用多少；執行工作的機器把它設到 NAS 上，並把用量讀回來。
+
+- **對應到 ZFS**：每個人是 `userquota@<uid>`（照檔案擁有者算），每個專案是 `groupquota@<gid>`（照檔案的群組算；存放區裡的檔案群組一律是專案群組，所以群組用量就是專案用量）。個人的 user group 不另外設。
+- **範圍是整個 dataset**，不是只有 storage：同一個 dataset 裡 storage 以外的舊資料也算在內。要對某一個資料夾設上限做不到，除非它自己是一個 dataset。
+- **預設值每個掛載點各一份**：每人預設上限、每個專案群組預設上限，`NULL` 是不限；新建的掛載點兩者都不限。例：`/mnt/PoolA/DS` 每人 200 GB，`/mnt/PoolB/DS` 不限、只對個別專案或個人設。個別的人或專案可以有自己的上限（含「不限」），沒有就照預設。新使用者、新專案自動照預設。
+- **三種模式**：`observe`（預設）只讀用量與 NAS 上現有的 quota，不改任何東西；`enforce` 把上限設到 NAS，只改和應有值不同的；`off` 不讀也不設。先用 `observe` 看清楚每個人用多少，再決定上限：已經超過的人一套用就不能寫入，網頁在切換前會提示有幾個人超過。
+- **誰設定**：dataset 名稱由 system admin 填（和掛載點一樣）；模式、預設值、個別上限由 team admin 設。team admin 看得到所有人的用量，其他人只看得到自己和自己所屬專案的，總覽上也有一份。
+- **不在 NAS 上裝東西**：quota 沒辦法透過 NFS 設定。`portal-agent jobs` 用 ssh 連到 NAS，以一個只被委派 quota 權限的帳號執行 `zfs get` 與 `zfs set`：`zfs allow -u <帳號> userquota,groupquota,userused,groupused <dataset>`。TrueNAS Core 的 API key 等同 root，所以不用它。這個帳號做不了別的事；委派存在 pool 裡，升級不會掉，SCALE 也適用。agent 設定檔的 `[quota]` 一節填 `ssh_user` 與 `ssh_key`；沒有這一節的機器不碰 quota。
+- **同步**：每分鐘問一次 portal；設定有變就立刻同步，否則每 5 分鐘讀一次用量。dataset 名稱與 id 在送上命令列前檢查過（只允許英數與 `_ . : -`）。某一輪失敗時保留上一次的數字，並在頁面上顯示原因。
+- **ZFS 的 quota 不是即時的**：每隔幾秒結算，可能超出一點才開始拒絕寫入；使用者在節點上看到的是「超出磁碟配額」。
+
+```
+GET    /mounts/{m}/quotas                        # {mount, all, rows: [{kind: user|group, id, name, label, xid, limit, own, used, on_nas}]}
+                                                 #   team admin：全部；其他人：自己和所屬專案
+PATCH  /mounts/{m}/quotas                        # {dataset?}：system admin；{mode?: off|observe|enforce, user_default?, group_default?}：team admin；位元組，null = 不限
+PUT    /mounts/{m}/quotas                        # {kind, id, limit?}：limit 是位元組，null = 這個不限，不給 = 回到預設；team admin
+GET    /me/quotas                                # 我在每個有 quota 的掛載點上的用量與上限
+GET    /sync/v1/quotas                           # 機器拿應有的狀態：[{mount_id, nfs_host, dataset, enforce, users: [{id, bytes}], groups}]，0 = 不限
+POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind, id, used, quota}], changed, problem}
+```
+
 ---
 
 ## 11. 後續擴充（記錄，不做）

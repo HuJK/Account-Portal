@@ -286,6 +286,20 @@ pub trait Store {
     fn mount_get(&self, id: MountId) -> Result<MountPoint>;
     fn mount_insert(&mut self, team: TeamId, host: &str, path: &str) -> Result<MountId>;
     fn mount_delete(&mut self, id: MountId) -> Result<()>;
+    /// Dataset, mode and default limits.
+    fn mount_set_quota(&mut self, mount: &MountPoint) -> Result<()>;
+    fn quota_overrides(&self, mount: MountId) -> Result<Vec<QuotaOverride>>;
+    /// `keep` false takes the limit of its own away: the default applies again.
+    fn quota_override_set(&mut self, mount: MountId, o: QuotaOverride, keep: bool) -> Result<()>;
+    fn quota_usage(&self, mount: MountId) -> Result<Vec<portal_types::quota::QuotaUsage>>;
+    /// Replaces what was reported before.
+    fn quota_usage_replace(
+        &mut self,
+        mount: MountId,
+        rows: &[portal_types::quota::QuotaUsage],
+        problem: &str,
+        now: i64,
+    ) -> Result<()>;
 
     // ---- jobs (DESIGN §10.8) ------------------------------------------------------------
     fn job_insert(&mut self, job: &NewJob) -> Result<JobId>;

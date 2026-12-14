@@ -514,10 +514,14 @@ pub fn run(config: &Config, once: bool) -> Result<()> {
         log("not running as root: changing groups on the NAS will fail");
     }
     let client = Client::new(config)?;
+    let config_for_quota = config.clone();
     if !once {
         // Looking into directories for the portal's file browser, beside the jobs.
         let config = config.clone();
         std::thread::spawn(move || crate::listing::serve(&config));
+        // And the quotas of the NAS, when this machine was told how to reach it.
+        let config = config_for_quota.clone();
+        std::thread::spawn(move || crate::quota::serve(&config));
     }
     let mut provisioner = Provisioner {
         known: None,

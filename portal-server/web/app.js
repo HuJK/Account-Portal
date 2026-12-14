@@ -450,6 +450,7 @@ const routes = [
   [/^\/teams\/(\d+)\/users\/(\d+)$/, pageUser],
   [/^\/teams\/(\d+)(?:\/(users|groups|storages|tokens|import|registrations|settings|audit))?$/, pageTeam],
   [/^\/groups\/(\d+)$/, pageGroup],
+  [/^\/quotas\/(\d+)$/, pageQuotas],
   [/^\/files$/, pageFilesHome],
   [/^\/files\/(\d+)(?:\/(.*))?$/, pageFiles],
   [/^\/browse$/, pageBrowse],
@@ -634,8 +635,9 @@ function pageNotFound() {
 // ---- 總覽 ------------------------------------------------------------------------------
 
 async function pageHome() {
-  const [volumes, groupsByTeam] = await Promise.all([
+  const [volumes, quotas, groupsByTeam] = await Promise.all([
     api('GET', '/me/volumes').catch(() => []),
+    api('GET', '/me/quotas').catch(() => []),
     Promise.all(me.users.map((u) => api('GET', `/teams/${u.team_id}/groups?mine=1`).then((gs) => [u.team_id, gs]).catch(() => [u.team_id, []]))),
   ]);
   const teams = new Map(await Promise.all(me.users.map(async (u) => [u.team_id, await team(u.team_id).catch(() => null)])));
@@ -695,6 +697,12 @@ async function pageHome() {
     me.users.length || (!managed.length && !regs.length) ? panel(tr('節點上的 user', 'Users on the nodes'), { flush: true, sub: tr('同步到運算節點的 /etc/passwd', 'Synced to /etc/passwd on the compute nodes') }, users) : null,
     me.users.length ? panel(tr('我的專案群組', 'My project groups'), { flush: true, actions: newProject },
       table([tr('專案群組', 'Project group'), 'gid', 'Team', tr('身分', 'Role')], groupRows, tr('還沒有加入任何專案群組。', 'You are not in any project group yet.'))) : null,
+    ...quotas.filter((q) => q.rows.length).map((q) => panel(tr('我的用量', 'My usage'), { flush: true,
+      sub: h('span', null, mono(`${q.mount.nfs_host}:${q.mount.nfs_path}`), q.mount.quota_mode === 'observe' ? tr(' · 上限還沒有套用到 NAS', ' · limits are not enforced on the NAS yet') : null) },
+      table([tr('對象', 'Whose'), tr('用量', 'Used'), tr('上限', 'Limit')], q.rows.map((r) => h('tr', null,
+        h('td', null, r.kind === 'user' ? tr(`我（${r.name}）`, `me (${r.name})`) : tr(`專案 ${r.label}`, `project ${r.label}`)),
+        h('td', null, usageBar(r.used, r.limit)),
+        h('td', null, limitText(r.limit))))))),
     me.users.length ? panel(tr('我的存放區', 'My volumes'), { flush: true, sub: tr('我的專案群組的存放區，加上我釘選的', 'The volumes of my project groups, and the ones I pinned'),
       actions: h('a', { class: 'button', href: '#/browse' }, tr('瀏覽全部存放區', 'Browse all volumes')) },
       table([tr('路徑', 'Path'), tr('專案群組', 'Project group'), tr('我的權限', 'My access'), tr('NAS 位置', 'NAS location')], volRows,
@@ -1128,6 +1136,8 @@ function mountsPanel(t, mounts, storages) {
     return h('tr', null,
       h('td', null, mono(m.nfs_host)),
       h('td', null, mono(m.nfs_path)),
+      h('td', null, m.dataset ? [link(`/quotas/${m.id}`, tr('用量與 quota', 'Usage & quotas')), h('div', { class: 'muted small' }, mono(m.dataset), ` · ${QUOTA_MODE[m.quota_mode]}`)]
+        : admin ? link(`/quotas/${m.id}`, tr('設定 dataset…', 'Set the dataset…')) : h('span', { class: 'muted' }, '—')),
       h('td', null, covered.length ? covered.map((x, i) => [i ? '、' : null, link(`/storages/${x.id}`, x.name)])
         : h('span', { class: 'muted' }, tr('目前沒有 storage 在它底下', 'No storage is below it yet'))),
       h('td', { class: 'actions' }, admin ? h('button', { class: 'small danger', type: 'button', onclick: () => confirmAction({
@@ -1154,7 +1164,7 @@ function mountsPanel(t, mounts, storages) {
   return panel(tr('掛載點', 'Mount points'), { flush: true, actions: add,
     sub: tr('涵蓋 storage 的 NFS 分享，只有 system admin 能新增或移除。有掛載點涵蓋的 storage，存放區的管理者可以把同一個掛載點底下自己的舊資料夾搬進存放區',
       'NFS shares that cover storages; only a system admin adds or removes them. Where one covers a storage, the managers of a volume may move old folders of their own from the same mount point into the volume') },
-    table([tr('NAS 位址', 'NAS address'), tr('路徑', 'Path'), tr('涵蓋的 storage', 'Storages it covers'), ''], rows, tr('還沒有掛載點。', 'No mount points yet.')));
+    table([tr('NAS 位址', 'NAS address'), tr('路徑', 'Path'), 'Quota', tr('涵蓋的 storage', 'Storages it covers'), ''], rows, tr('還沒有掛載點。', 'No mount points yet.')));
 }
 
 async function teamStorages(t) {
@@ -1715,6 +1725,114 @@ async function pageBrowseStorage(id) {
       actions: teamAdmin(t) ? link(`/storages/${s.id}`, tr('storage 設定', 'Storage settings')) : null }),
     creatingBanner(),
     levelPanel({ t, storage: s, parent: null, groups, templates, canCreate: canCreateIn(t, { storage: s, volume: null }) }));
+}
+
+// ---- quotas (DESIGN §10.11) ---------------------------------------------------------------
+// What each user and each project may use on the ZFS dataset behind a mount point, and
+// what the NAS says they use. Sizes are typed and shown in GB of 1024³ bytes.
+
+const GIB = 1024 ** 3;
+const QUOTA_MODE = { off: tr('關閉', 'off'), observe: tr('只讀用量', 'usage only'), enforce: tr('套用到 NAS', 'enforced on the NAS') };
+const gb = (bytes) => (bytes == null ? '' : String(Math.round((bytes / GIB) * 100) / 100));
+const limitText = (bytes) => (bytes == null ? tr('不限', 'no limit') : sizeText(bytes));
+/** "" → no limit; otherwise a number of GB. */
+function parseGb(text) {
+  if (text.trim() === '') return null;
+  const n = Number(text);
+  if (!Number.isFinite(n) || n <= 0) throw new Error(tr('請填大於 0 的數字（GB），或留空表示不限', 'Give a number above 0 (GB), or leave it empty for no limit'));
+  return Math.round(n * GIB);
+}
+function usageBar(used, limit) {
+  if (used == null) return h('span', { class: 'muted' }, tr('還沒有回報', 'not reported yet'));
+  const pct = limit ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  return h('div', { class: 'usage' },
+    h('div', { class: 'usage-text' }, limit ? `${sizeText(used)} / ${sizeText(limit)}（${Math.round((used / limit) * 100)}%）` : sizeText(used)),
+    limit ? h('div', { class: 'usage-track' }, h('div', { class: 'usage-fill' + (used >= limit ? ' over' : pct >= 90 ? ' near' : ''), vars: { '--pct': `${pct}%` } })) : null);
+}
+
+async function pageQuotas(mountId) {
+  const v = await api('GET', `/mounts/${mountId}/quotas`);
+  const m = v.mount;
+  const t = await team(m.team_id);
+  const admin = teamAdmin(t);
+  const where = `${m.nfs_host}:${m.nfs_path}`;
+  const out = [pageHead(tr('用量與 quota', 'Usage & quotas'), { crumbs: [link(`/teams/${t.id}`, t.name), link(`/teams/${t.id}/storages`, 'Storage')],
+    sub: h('span', null, mono(where), m.dataset ? [' · dataset ', mono(m.dataset)] : null),
+    actions: m.dataset ? badge(QUOTA_MODE[m.quota_mode], m.quota_mode === 'enforce' ? 'ok' : m.quota_mode === 'observe' ? 'warn' : '') : null })];
+  if (!m.dataset) {
+    out.push(h('p', { class: 'notice' }, tr('這個掛載點還沒有填 ZFS dataset，所以沒有 quota。由 system admin 設定。', 'This mount point names no ZFS dataset yet, so there are no quotas here. A system admin sets it.')));
+  } else if (m.quota_problem) {
+    out.push(h('p', { class: 'notice warn' }, tr(`上一次和 NAS 同步失敗（${fmtTime(m.quota_seen_at)}）：${m.quota_problem}`, `The last sync with the NAS failed (${fmtTime(m.quota_seen_at)}): ${m.quota_problem}`)));
+  } else if (!m.quota_seen_at && m.quota_mode !== 'off') {
+    out.push(h('p', { class: 'notice' }, tr('還沒有機器回報用量：portal 那台的 agent 設定檔要有 [quota] 一節（ssh_user、ssh_key），並執行 account-agent-jobs。', 'No machine has reported usage yet: the agent on the portal\'s host needs a [quota] section in its config (ssh_user, ssh_key) and account-agent-jobs running.')));
+  }
+  if (admin || isSys()) {
+    out.push(panel(tr('設定', 'Settings'), { sub: tr('quota 是設在整個 dataset 上的：一個人或一個專案在這個 dataset 裡所有的檔案都算，不分是不是在 storage 裡面', 'Quotas apply to the whole dataset: every file of a person or a project in it counts, inside a storage or not') }, makeForm({
+      fields: [
+        isSys() ? { name: 'dataset', label: tr('ZFS dataset（system admin）', 'ZFS dataset (system admin)'), value: m.dataset || '', placeholder: m.nfs_path.replace(/^\/mnt\//, ''), wide: true,
+          hint: tr('NAS 上這個分享背後的 dataset 名稱，例如 MainPool/DS。留空就不管這裡的 quota', 'The name of the dataset behind this share on the NAS, e.g. MainPool/DS. Empty: no quotas here') } : null,
+        { name: 'mode', label: tr('模式', 'Mode'), type: 'select', value: m.quota_mode, wide: true, options: [
+          ['observe', tr('只讀用量：不改 NAS 上的 quota（先看清楚大家用多少）', 'Usage only: change nothing on the NAS (see what everybody uses first)')],
+          ['enforce', tr('套用：把下面的上限設到 NAS，超過的人會立刻不能寫入', 'Enforce: set the limits below on the NAS; whoever is over cannot write from then on')],
+          ['off', tr('關閉：不讀也不設', 'Off: neither read nor set')]] },
+        { name: 'user_default', label: tr('每人預設上限（GB）', 'Default per user (GB)'), value: gb(m.quota_user_default), placeholder: tr('不限', 'no limit'), hint: tr('留空 = 不限。個別的人可以在下表另外設', 'Empty = no limit. A person can be given another below') },
+        { name: 'group_default', label: tr('每個專案群組預設上限（GB）', 'Default per project group (GB)'), value: gb(m.quota_group_default), placeholder: tr('不限', 'no limit'), hint: tr('留空 = 不限', 'Empty = no limit') },
+      ].filter(Boolean),
+      onSubmit: async (f) => {
+        const patch = {};
+        if (isSys() && f.dataset !== (m.dataset || '')) patch.dataset = f.dataset || null;
+        if (f.mode !== m.quota_mode) patch.mode = f.mode;
+        const [u, g] = [parseGb(f.user_default), parseGb(f.group_default)];
+        if (u !== m.quota_user_default) patch.user_default = u;
+        if (g !== m.quota_group_default) patch.group_default = g;
+        if (!Object.keys(patch).length) return toast(tr('沒有變更', 'No changes'));
+        const over = v.rows.filter((r) => r.used != null && ((r.kind === 'user' ? u : g) != null) && !r.own && r.used > (r.kind === 'user' ? u : g)).length;
+        if ((patch.mode === 'enforce' || (m.quota_mode === 'enforce' && f.mode === 'enforce')) && over
+          && !window.confirm(tr(`有 ${over} 個目前用量已經超過預設上限，套用後他們會立刻不能寫入。確定要套用？`, `${over} already use more than the default limit and will not be able to write once this is enforced. Enforce anyway?`))) return undefined;
+        await api('PATCH', `/mounts/${m.id}/quotas`, patch);
+        await refresh();
+        return toast(tr('已儲存；一分鐘內同步到 NAS', 'Saved; synced to the NAS within a minute'));
+      },
+    })));
+  }
+  const edit = (r) => formDialog({
+    title: tr(`${r.label} 的上限`, `Limit for ${r.label}`), columns: 1, submitText: tr('儲存', 'Save'),
+    intro: tr(`目前：${r.own ? '個別設定' : '照預設'}，${limitText(r.limit)}。`, `Now: ${r.own ? 'a limit of its own' : 'the default'}, ${limitText(r.limit)}.`),
+    fields: [
+      { name: 'how', label: tr('上限', 'Limit'), type: 'select', value: r.own ? (r.limit == null ? 'none' : 'own') : 'default', wide: true,
+        options: [['default', tr('照這個掛載點的預設', 'The mount point\'s default')], ['own', tr('個別設定（填下面的數字）', 'Its own (the number below)')], ['none', tr('不限', 'No limit')]] },
+      { name: 'gb', label: 'GB', value: r.own && r.limit != null ? gb(r.limit) : '', wide: true },
+    ],
+    onSubmit: async (f) => {
+      const body = { kind: r.kind, id: r.id };
+      if (f.how === 'none') body.limit = null;
+      if (f.how === 'own') {
+        body.limit = parseGb(f.gb);
+        if (body.limit == null) throw new Error(tr('請填 GB 數', 'Give the number of GB'));
+      }
+      await api('PUT', `/mounts/${m.id}/quotas`, body);
+      toast(tr('已儲存', 'Saved'));
+      await refresh();
+    },
+  });
+  const section = (kind, title, empty) => {
+    const rows = v.rows.filter((r) => r.kind === kind).sort((a, b) => (b.used || 0) - (a.used || 0)).map((r) => h('tr', null,
+      h('td', null, kind === 'user' ? mono(r.name) : link(`/groups/${r.id}`, r.label)),
+      h('td', { class: 'num muted' }, r.xid),
+      h('td', null, usageBar(r.used, r.limit)),
+      h('td', null, limitText(r.limit), r.own ? [' ', badge(tr('個別', 'own'), 'accent')] : null,
+        m.quota_mode === 'enforce' && r.on_nas != null && (r.on_nas || null) !== r.limit ? h('div', { class: 'muted small' }, tr(`NAS 上目前是 ${limitText(r.on_nas || null)}，下一輪同步`, `the NAS has ${limitText(r.on_nas || null)} for now; synced next round`)) : null,
+        m.quota_mode === 'observe' && r.on_nas ? h('div', { class: 'muted small' }, tr(`NAS 上已有 ${sizeText(r.on_nas)}`, `the NAS has ${sizeText(r.on_nas)} set`)) : null),
+      h('td', { class: 'actions' }, admin ? h('button', { class: 'small', type: 'button', onclick: () => edit(r) }, tr('調整', 'Change')) : null)));
+    return panel(title, { flush: true, sub: v.all ? tr(`${rows.length} 個，用量多的在前`, `${rows.length}, largest first`) : null },
+      table([kind === 'user' ? 'Username' : tr('專案群組', 'Project group'), kind === 'user' ? 'uid' : 'gid', tr('用量', 'Used'), tr('上限', 'Limit'), ''], rows, empty));
+  };
+  if (m.dataset) {
+    out.push(section('user', tr('每個人', 'Per user'), tr('沒有資料。', 'Nothing to show.')),
+      section('group', tr('每個專案群組', 'Per project group'), tr('沒有專案群組。', 'No project groups.')));
+    if (m.quota_seen_at) out.push(h('p', { class: 'muted small' }, tr(`用量是 NAS 在 ${fmtTime(m.quota_seen_at)} 回報的，約每 5 分鐘更新。`, `Usage is what the NAS reported at ${fmtTime(m.quota_seen_at)}; it is refreshed about every 5 minutes.`)));
+  }
+  return h('div', { class: 'page' }, ...out);
 }
 
 // ---- file browser (DESIGN §10.10) --------------------------------------------------------

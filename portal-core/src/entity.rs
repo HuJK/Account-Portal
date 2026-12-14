@@ -368,4 +368,43 @@ pub struct MountPoint {
     pub team_id: TeamId,
     pub nfs_host: String,
     pub nfs_path: String,
+    /// The ZFS dataset behind it, e.g. `MainPool/DS`; `None`: no quotas here (§10.11).
+    pub dataset: Option<String>,
+    pub quota_mode: QuotaMode,
+    /// Bytes a user may use unless they have a limit of their own; `None`: no limit.
+    pub quota_user_default: Option<u64>,
+    /// The same for a project group.
+    pub quota_group_default: Option<u64>,
+    /// When a machine last reported usage, and what it could not do.
+    pub quota_seen_at: Option<i64>,
+    pub quota_problem: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuotaMode {
+    Off,
+    /// Read what is used and what is set on the NAS; change nothing there.
+    Observe,
+    /// Also set the quotas on the NAS.
+    Enforce,
+}
+
+impl QuotaMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QuotaMode::Off => "off",
+            QuotaMode::Observe => "observe",
+            QuotaMode::Enforce => "enforce",
+        }
+    }
+}
+
+/// A limit of its own for one user (`subject` is a user id) or one project (a group id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaOverride {
+    pub kind: portal_types::quota::QuotaKind,
+    pub subject: i64,
+    /// `None`: no limit for this one.
+    pub bytes: Option<u64>,
 }

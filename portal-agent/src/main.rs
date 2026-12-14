@@ -12,6 +12,7 @@ mod jobs;
 mod keys;
 mod listing;
 mod mounts;
+mod quota;
 mod state;
 mod storage;
 mod sync;

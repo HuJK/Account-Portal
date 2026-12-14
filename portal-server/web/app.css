@@ -305,3 +305,9 @@ dialog .dlg-body > p { white-space: pre-line; }
 a.button { display: inline-flex; align-items: center; padding: 7px 12px; border: 1px solid var(--line); border-radius: var(--radius); text-decoration: none; color: inherit; font-weight: 600; }
 a.button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 a.button.small { padding: 3px 10px; font-size: 13px; }
+.usage { min-width: 220px; }
+.usage-text { font-variant-numeric: tabular-nums; }
+.usage-track { height: 6px; border-radius: 3px; background: var(--sunken); margin-top: 4px; overflow: hidden; }
+.usage-fill { height: 100%; width: var(--pct, 0%); background: var(--accent); }
+.usage-fill.near { background: var(--warn); }
+.usage-fill.over { background: var(--danger); }

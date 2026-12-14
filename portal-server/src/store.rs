@@ -263,13 +263,36 @@ fn volume(r: &Row<'_>) -> rusqlite::Result<Volume> {
     })
 }
 
+const MOUNT: &str = "id, team_id, nfs_host, nfs_path, dataset, quota_mode, quota_user_default, quota_group_default, \
+                     quota_seen_at, quota_problem";
+
 fn mount_point(r: &Row<'_>) -> rusqlite::Result<MountPoint> {
+    let bytes = |v: Option<i64>| v.map(|b| b.max(0) as u64);
     Ok(MountPoint {
         id: MountId(r.get(0)?),
         team_id: TeamId(r.get(1)?),
         nfs_host: r.get(2)?,
         nfs_path: r.get(3)?,
+        dataset: r.get(4)?,
+        quota_mode: match r.get::<_, String>(5)?.as_str() {
+            "off" => QuotaMode::Off,
+            "observe" => QuotaMode::Observe,
+            "enforce" => QuotaMode::Enforce,
+            _ => return Err(corrupt("quota_mode")),
+        },
+        quota_user_default: bytes(r.get(6)?),
+        quota_group_default: bytes(r.get(7)?),
+        quota_seen_at: r.get(8)?,
+        quota_problem: r.get(9)?,
     })
+}
+
+fn quota_kind(s: &str) -> rusqlite::Result<portal_types::quota::QuotaKind> {
+    match s {
+        "user" => Ok(portal_types::quota::QuotaKind::User),
+        "group" => Ok(portal_types::quota::QuotaKind::Group),
+        _ => Err(corrupt("quota kind")),
+    }
 }
 
 const JOB: &str = "id, team_id, volume_id, kind, source, mode, status, cancel_requested, scanned, changed, problems, \
@@ -1289,14 +1312,14 @@ impl Store for SqliteStore<'_> {
     // ---- mount points -------------------------------------------------------------------
     fn mount_list(&self, team: TeamId) -> Result<Vec<MountPoint>> {
         self.rows(
-            "SELECT id, team_id, nfs_host, nfs_path FROM mount_points WHERE team_id = ?1 ORDER BY nfs_host, nfs_path",
+            &format!("SELECT {MOUNT} FROM mount_points WHERE team_id = ?1 ORDER BY nfs_host, nfs_path"),
             [team.0],
             mount_point,
         )
     }
     fn mount_get(&self, id: MountId) -> Result<MountPoint> {
         self.one(
-            "SELECT id, team_id, nfs_host, nfs_path FROM mount_points WHERE id = ?1",
+            &format!("SELECT {MOUNT} FROM mount_points WHERE id = ?1"),
             [id.0],
             mount_point,
         )
@@ -1311,6 +1334,88 @@ impl Store for SqliteStore<'_> {
     }
     fn mount_delete(&mut self, id: MountId) -> Result<()> {
         self.exec_one("DELETE FROM mount_points WHERE id = ?1", [id.0], "mount point", id.0)
+    }
+    fn mount_set_quota(&mut self, m: &MountPoint) -> Result<()> {
+        self.exec_one(
+            "UPDATE mount_points SET dataset = ?2, quota_mode = ?3, quota_user_default = ?4, quota_group_default = ?5 \
+             WHERE id = ?1",
+            params![
+                m.id.0,
+                m.dataset,
+                m.quota_mode.as_str(),
+                m.quota_user_default.map(|b| b as i64),
+                m.quota_group_default.map(|b| b as i64)
+            ],
+            "mount point",
+            m.id.0,
+        )
+    }
+    fn quota_overrides(&self, mount: MountId) -> Result<Vec<QuotaOverride>> {
+        self.rows(
+            "SELECT kind, subject_id, bytes FROM quota_overrides WHERE mount_id = ?1",
+            [mount.0],
+            |r| {
+                Ok(QuotaOverride {
+                    kind: quota_kind(&r.get::<_, String>(0)?)?,
+                    subject: r.get(1)?,
+                    bytes: r.get::<_, Option<i64>>(2)?.map(|b| b.max(0) as u64),
+                })
+            },
+        )
+    }
+    fn quota_override_set(&mut self, mount: MountId, o: QuotaOverride, keep: bool) -> Result<()> {
+        if keep {
+            self.exec(
+                "INSERT INTO quota_overrides (mount_id, kind, subject_id, bytes) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (mount_id, kind, subject_id) DO UPDATE SET bytes = excluded.bytes",
+                params![mount.0, o.kind.as_str(), o.subject, o.bytes.map(|b| b as i64)],
+            )
+            .map(drop)
+        } else {
+            self.exec(
+                "DELETE FROM quota_overrides WHERE mount_id = ?1 AND kind = ?2 AND subject_id = ?3",
+                params![mount.0, o.kind.as_str(), o.subject],
+            )
+            .map(drop)
+        }
+    }
+    fn quota_usage(&self, mount: MountId) -> Result<Vec<portal_types::quota::QuotaUsage>> {
+        self.rows(
+            "SELECT kind, xid, used, quota FROM quota_usage WHERE mount_id = ?1",
+            [mount.0],
+            |r| {
+                Ok(portal_types::quota::QuotaUsage {
+                    kind: quota_kind(&r.get::<_, String>(0)?)?,
+                    id: r.get::<_, i64>(1)? as u32,
+                    used: r.get::<_, i64>(2)?.max(0) as u64,
+                    quota: r.get::<_, i64>(3)?.max(0) as u64,
+                })
+            },
+        )
+    }
+    fn quota_usage_replace(
+        &mut self,
+        mount: MountId,
+        rows: &[portal_types::quota::QuotaUsage],
+        problem: &str,
+        now: i64,
+    ) -> Result<()> {
+        // A round that failed keeps the last numbers and only says why.
+        if !rows.is_empty() || problem.is_empty() {
+            self.exec("DELETE FROM quota_usage WHERE mount_id = ?1", [mount.0])?;
+            for r in rows {
+                self.exec(
+                    "INSERT OR REPLACE INTO quota_usage (mount_id, kind, xid, used, quota) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![mount.0, r.kind.as_str(), r.id, r.used as i64, r.quota as i64],
+                )?;
+            }
+        }
+        self.exec_one(
+            "UPDATE mount_points SET quota_seen_at = ?2, quota_problem = ?3 WHERE id = ?1",
+            params![mount.0, now, problem],
+            "mount point",
+            mount.0,
+        )
     }
 
     // ---- jobs ---------------------------------------------------------------------------

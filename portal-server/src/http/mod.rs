@@ -10,6 +10,7 @@ mod files;
 mod install;
 mod onboarding;
 mod people;
+mod quota;
 mod storage;
 mod sync;
 mod views;
@@ -397,6 +398,11 @@ fn management() -> Router<AppRef> {
         .route("/teams/{team}/mounts", get(storage::mounts).post(storage::mount_add))
         .route("/mounts/{mount}", axum::routing::delete(storage::mount_remove))
         .route("/mounts/{mount}/files", get(files::list))
+        .route(
+            "/mounts/{mount}/quotas",
+            get(quota::get).patch(quota::configure).put(quota::set),
+        )
+        .route("/me/quotas", get(quota::mine))
         .route("/volume-templates", get(storage::templates))
         .route(
             "/volume-templates/{key}",
@@ -436,6 +442,8 @@ fn machines() -> Router<AppRef> {
     Router::new()
         .route("/snapshot", get(sync::snapshot))
         .route("/nodes", get(sync::nodes))
+        .route("/quotas", get(quota::orders))
+        .route("/quotas/{mount}", post(quota::report))
         .route("/files/claim", post(files::claim))
         .route("/files/{id}", post(files::answer))
         .route("/jobs/claim", post(sync::job_claim))

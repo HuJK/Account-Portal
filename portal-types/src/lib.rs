@@ -6,6 +6,7 @@ pub mod import;
 pub mod jobs;
 pub mod nodes;
 pub mod profile;
+pub mod quota;
 pub mod snapshot;
 pub mod storage;
 

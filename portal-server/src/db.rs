@@ -28,6 +28,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0010_mount_serial", include_str!("../migrations/0010_mount_serial.sql")),
     ("0011_browse", include_str!("../migrations/0011_browse.sql")),
     ("0012_then_repair", include_str!("../migrations/0012_then_repair.sql")),
+    ("0013_quotas", include_str!("../migrations/0013_quotas.sql")),
 ];
 
 /// Read connections kept around; more are opened on demand and dropped afterwards.

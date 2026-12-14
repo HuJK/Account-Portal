@@ -1,0 +1,326 @@
+//! Space quotas per user and per project on the ZFS dataset behind a mount point
+//! (DESIGN §10.11). Each mount point has its own defaults, so one share can give everybody
+//! 200 GB while another limits nobody unless a project or a person is given a limit.
+//! The portal keeps what should be; a machine sets it on the NAS and reports what is used.
+
+use std::collections::BTreeMap;
+
+use portal_types::quota::{dataset_ok, QuotaKind, QuotaLimit, QuotaOrder, QuotaReport, QuotaUsage};
+use serde_json::json;
+
+use crate::authz::{authorize, Action, Actor};
+use crate::entity::*;
+use crate::error::{invalid, DomainError, Result};
+
+use super::{AuditScope, Cx};
+
+#[derive(Default)]
+pub struct QuotaSettings {
+    /// System admin: the ZFS dataset behind the mount point; `Some(None)`: none, no quotas.
+    pub dataset: Option<Option<String>>,
+    pub mode: Option<QuotaMode>,
+    /// `Some(None)`: no limit by default.
+    pub user_default: Option<Option<u64>>,
+    pub group_default: Option<Option<u64>>,
+}
+
+/// What one user or project is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    /// Whatever the mount point's default is.
+    Default,
+    Unlimited,
+    Bytes(u64),
+}
+
+/// One user or project group as the quota page shows it.
+#[derive(Debug, Clone)]
+pub struct QuotaRow {
+    pub kind: QuotaKind,
+    /// User id or group id.
+    pub subject: i64,
+    pub name: String,
+    pub label: String,
+    /// uid or gid.
+    pub xid: u32,
+    /// What the portal wants: `None` is no limit.
+    pub limit: Option<u64>,
+    /// Whether that is a limit of its own rather than the default.
+    pub own: bool,
+    /// What the NAS reported last: bytes used and the quota in force there (0: none).
+    pub used: Option<u64>,
+    pub on_nas: Option<u64>,
+}
+
+pub struct QuotaView {
+    pub mount: MountPoint,
+    /// Whether the asker sees everybody (a team admin) or only themselves and their groups.
+    pub all: bool,
+    pub rows: Vec<QuotaRow>,
+}
+
+pub struct QuotaService;
+
+impl QuotaService {
+    /// The smallest limit that makes sense to set: below it nothing can be written at all.
+    const MIN: u64 = 1 << 20;
+
+    fn check(limit: Option<u64>) -> Result<()> {
+        match limit {
+            Some(b) if b < Self::MIN => {
+                invalid("a quota below 1 MiB would only lock the owner out; leave it unlimited or set more")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The dataset is the system admin's, like the mount point; mode and defaults are the
+    /// team's.
+    pub fn configure(cx: &mut Cx<'_>, actor: &Actor, id: MountId, new: QuotaSettings) -> Result<MountPoint> {
+        let mut mount = cx.store.mount_get(id)?;
+        let scope = cx.scope(mount.team_id)?;
+        if let Some(dataset) = new.dataset {
+            authorize(actor, Action::ManageMountPoints)?;
+            let dataset = dataset.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+            if dataset.as_deref().is_some_and(|d| !dataset_ok(d)) {
+                return invalid(
+                    "a ZFS dataset is named like MainPool/DS: letters, digits and _ . : - between slashes",
+                );
+            }
+            mount.dataset = dataset;
+        }
+        if new.mode.is_some() || new.user_default.is_some() || new.group_default.is_some() {
+            authorize(actor, Action::ManageGroups(scope))?;
+        }
+        if let Some(mode) = new.mode {
+            mount.quota_mode = mode;
+        }
+        if let Some(d) = new.user_default {
+            Self::check(d)?;
+            mount.quota_user_default = d;
+        }
+        if let Some(d) = new.group_default {
+            Self::check(d)?;
+            mount.quota_group_default = d;
+        }
+        cx.store.mount_set_quota(&mount)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "quota.configure",
+            format!("mount:{}:{}", mount.nfs_host, mount.nfs_path),
+            json!({ "dataset": mount.dataset, "mode": mount.quota_mode.as_str(),
+                    "user_default": mount.quota_user_default, "group_default": mount.quota_group_default }),
+        )?;
+        cx.store.mount_get(id)
+    }
+
+    /// A limit of its own for one user or one project group of the mount point's team.
+    pub fn set(cx: &mut Cx<'_>, actor: &Actor, id: MountId, kind: QuotaKind, subject: i64, limit: Limit) -> Result<()> {
+        let mount = cx.store.mount_get(id)?;
+        let scope = cx.scope(mount.team_id)?;
+        authorize(actor, Action::ManageGroups(scope))?;
+        let name = match kind {
+            QuotaKind::User => {
+                let u = cx.store.user_get(UserId(subject))?;
+                if u.team_id != mount.team_id {
+                    return Err(DomainError::NotFound(format!("user {subject}")));
+                }
+                u.username.as_str().to_string()
+            }
+            QuotaKind::Group => {
+                let g = cx.store.group_get(GroupId(subject))?;
+                if g.team_id != mount.team_id || matches!(g.kind, GroupKind::User { .. }) {
+                    return Err(DomainError::NotFound(format!("project group {subject}")));
+                }
+                g.name.as_str().to_string()
+            }
+        };
+        let (bytes, keep) = match limit {
+            Limit::Default => (None, false),
+            Limit::Unlimited => (None, true),
+            Limit::Bytes(b) => {
+                Self::check(Some(b))?;
+                (Some(b), true)
+            }
+        };
+        cx.store
+            .quota_override_set(id, QuotaOverride { kind, subject, bytes }, keep)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "quota.set",
+            format!("mount:{}:{}/{}:{name}", mount.nfs_host, mount.nfs_path, kind.as_str()),
+            json!({ "limit": match limit { Limit::Default => json!("default"), Limit::Unlimited => json!(null), Limit::Bytes(b) => json!(b) } }),
+        )
+    }
+
+    /// Every user and project group of the team with what it is given on this mount point.
+    fn rows(cx: &Cx<'_>, mount: &MountPoint) -> Result<Vec<QuotaRow>> {
+        let own: BTreeMap<(QuotaKind2, i64), Option<u64>> = cx
+            .store
+            .quota_overrides(mount.id)?
+            .into_iter()
+            .map(|o| ((QuotaKind2::of(o.kind), o.subject), o.bytes))
+            .collect();
+        let seen: BTreeMap<(QuotaKind2, u32), QuotaUsage> = cx
+            .store
+            .quota_usage(mount.id)?
+            .into_iter()
+            .map(|u| ((QuotaKind2::of(u.kind), u.id), u))
+            .collect();
+        let mut rows = Vec::new();
+        let mut push = |kind: QuotaKind, subject: i64, name: String, label: String, xid: u32, default: Option<u64>| {
+            let k = QuotaKind2::of(kind);
+            let mine = own.get(&(k, subject));
+            let usage = seen.get(&(k, xid));
+            rows.push(QuotaRow {
+                kind,
+                subject,
+                name,
+                label,
+                xid,
+                limit: mine.copied().unwrap_or(default),
+                own: mine.is_some(),
+                used: usage.map(|u| u.used),
+                on_nas: usage.map(|u| u.quota),
+            });
+        };
+        for u in cx.store.user_list(mount.team_id)? {
+            let name = u.username.as_str().to_string();
+            push(
+                QuotaKind::User,
+                u.id.0,
+                name.clone(),
+                name,
+                u.uid.0,
+                mount.quota_user_default,
+            );
+        }
+        // A person's own group needs no quota of its own: their files count as theirs.
+        for g in cx.store.group_list(mount.team_id)? {
+            if matches!(g.kind, GroupKind::Normal { .. }) {
+                let label = if g.display_name.is_empty() {
+                    g.name.as_str().to_string()
+                } else {
+                    g.display_name.clone()
+                };
+                push(
+                    QuotaKind::Group,
+                    g.id.0,
+                    g.name.as_str().to_string(),
+                    label,
+                    g.gid.0,
+                    mount.quota_group_default,
+                );
+            }
+        }
+        Ok(rows)
+    }
+
+    /// A team admin sees everybody; anybody else their own row and their groups'.
+    pub fn view(cx: &Cx<'_>, actor: &Actor, id: MountId) -> Result<QuotaView> {
+        let mount = cx.store.mount_get(id)?;
+        let scope = cx.scope(mount.team_id)?;
+        authorize(actor, Action::ViewTeam(scope))?;
+        let all = authorize(actor, Action::ManageGroups(scope)).is_ok();
+        let me = actor.user_in(mount.team_id);
+        let mut rows = Self::rows(cx, &mount)?;
+        if !all {
+            rows.retain(|r| match r.kind {
+                QuotaKind::User => Some(UserId(r.subject)) == me,
+                QuotaKind::Group => {
+                    let g = GroupId(r.subject);
+                    actor.member_of.contains(&g) || actor.owner_of.contains(&g) || actor.admin_of.contains(&g)
+                }
+            });
+        }
+        Ok(QuotaView { mount, all, rows })
+    }
+
+    /// The asker's own rows on every mount point of their teams that has a dataset.
+    pub fn mine(cx: &Cx<'_>, actor: &Actor) -> Result<Vec<QuotaView>> {
+        let mut out = Vec::new();
+        for (team, _) in &actor.posix_users {
+            for mount in cx.store.mount_list(*team)? {
+                if mount.dataset.is_some() && mount.quota_mode != QuotaMode::Off {
+                    let mut view = Self::view(cx, actor, mount.id)?;
+                    if view.all {
+                        let me = actor.user_in(*team);
+                        view.rows.retain(|r| match r.kind {
+                            QuotaKind::User => Some(UserId(r.subject)) == me,
+                            QuotaKind::Group => {
+                                let g = GroupId(r.subject);
+                                actor.member_of.contains(&g) || actor.owner_of.contains(&g)
+                            }
+                        });
+                    }
+                    out.push(view);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // ---- the machine's side -------------------------------------------------------------
+
+    /// What a machine is to make of the team's datasets.
+    pub fn orders(cx: &Cx<'_>, team: TeamId) -> Result<Vec<QuotaOrder>> {
+        let mut out = Vec::new();
+        for mount in cx.store.mount_list(team)? {
+            let Some(dataset) = mount.dataset.clone().filter(|_| mount.quota_mode != QuotaMode::Off) else {
+                continue;
+            };
+            let rows = Self::rows(cx, &mount)?;
+            let limits = |kind: QuotaKind| {
+                rows.iter()
+                    .filter(|r| r.kind == kind)
+                    .map(|r| QuotaLimit {
+                        id: r.xid,
+                        bytes: r.limit.unwrap_or(0),
+                    })
+                    .collect()
+            };
+            out.push(QuotaOrder {
+                mount_id: mount.id.0,
+                nfs_host: mount.nfs_host.clone(),
+                dataset,
+                enforce: mount.quota_mode == QuotaMode::Enforce,
+                users: limits(QuotaKind::User),
+                groups: limits(QuotaKind::Group),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn report(cx: &mut Cx<'_>, machine: &MachineToken, id: MountId, mut report: QuotaReport) -> Result<()> {
+        let mount = cx.store.mount_get(id)?;
+        if mount.team_id != machine.team_id {
+            return Err(DomainError::NotFound(format!("mount point {}", id.0)));
+        }
+        if report.problem.len() > 1000 {
+            let cut = (0..=1000)
+                .rev()
+                .find(|i| report.problem.is_char_boundary(*i))
+                .unwrap_or(0);
+            report.problem.truncate(cut);
+        }
+        cx.store.quota_usage_replace(id, &report.rows, &report.problem, cx.now)
+    }
+}
+
+/// `QuotaKind` as a map key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum QuotaKind2 {
+    User,
+    Group,
+}
+
+impl QuotaKind2 {
+    fn of(k: QuotaKind) -> Self {
+        match k {
+            QuotaKind::User => Self::User,
+            QuotaKind::Group => Self::Group,
+        }
+    }
+}

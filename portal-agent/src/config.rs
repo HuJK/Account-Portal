@@ -29,8 +29,34 @@ pub struct Config {
     pub host_groups: BTreeMap<HostGroup, Vec<String>>,
     #[serde(default)]
     pub storage: StorageConfig,
+    /// `jobs` only: how to reach the NAS to set quotas (DESIGN §10.11). Left out: this
+    /// machine does not touch quotas.
+    #[serde(default)]
+    pub quota: Option<QuotaConfig>,
     #[serde(default)]
     pub paths: Paths,
+}
+
+/// Quotas are set on the NAS over ssh, as an account delegated only that.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaConfig {
+    /// The account on the NAS, e.g. `portalquota`.
+    #[serde(default)]
+    pub ssh_user: Option<String>,
+    /// Its private key; left out: ssh's own defaults for root.
+    #[serde(default)]
+    pub ssh_key: Option<PathBuf>,
+    /// Where the NAS's host key is remembered after the first connection.
+    #[serde(default = "known_hosts")]
+    pub known_hosts: PathBuf,
+    /// A program run as `{command} {address} "zfs …"` in place of ssh. Tests use this.
+    #[serde(default)]
+    pub command: Option<PathBuf>,
+}
+
+fn known_hosts() -> PathBuf {
+    "/etc/account-agent/known_hosts".into()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]

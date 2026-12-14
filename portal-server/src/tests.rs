@@ -3868,6 +3868,200 @@ async fn file_listings_go_through_the_machine() {
     let _ = (tree.lab, tree.dataset, tree.audio);
 }
 
+/// Quotas per user and per project on the dataset behind a mount point (§10.11): who sets
+/// what, what the machine is told, and what each person sees of what it reports.
+#[tokio::test]
+async fn quotas() {
+    const GIB: u64 = 1 << 30;
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (alice, alice_s) = t.member(team, "alice").await;
+    let (bob, bob_s) = t.member(team, "bob").await;
+    let tree = t.tree(team).await;
+    let machine = t.machine_token(team, "portal").await;
+    let team_admin = t.account("ta").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["ta"] }),
+    )
+    .await
+    .ok();
+    let proj = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &alice_s,
+            json!({ "name": "proj" }),
+        )
+        .await
+        .ok()
+        .id();
+    let mount = t
+        .post(
+            &format!("/api/v1/teams/{team}/mounts"),
+            &t.root,
+            json!({ "nfs_host": "10.0.0.7", "nfs_path": "/mnt" }),
+        )
+        .await
+        .is(201);
+    assert_eq!(
+        (
+            mount.body["dataset"].clone(),
+            mount.body["quota_mode"].clone(),
+            mount.body["quota_user_default"].clone()
+        ),
+        (Value::Null, json!("observe"), Value::Null)
+    );
+    let q = format!("/api/v1/mounts/{}/quotas", mount.id());
+    let orders = "/sync/v1/quotas";
+
+    // nothing to do until the mount point names its dataset: the system admin's to say
+    assert_eq!(t.get(orders, &machine).await.ok().body, json!([]));
+    t.patch(&q, &team_admin, json!({ "dataset": "tank/DS" })).await.is(403);
+    for bad in ["tank/DS; id", "/tank", "tank/../x"] {
+        t.patch(&q, &t.root, json!({ "dataset": bad })).await.is(422);
+    }
+    t.patch(&q, &t.root, json!({ "dataset": " tank/DS " })).await.ok();
+    // mode and defaults are the team admin's; nobody else's
+    t.patch(&q, &alice_s, json!({ "user_default": 200 * GIB }))
+        .await
+        .is(403);
+    t.patch(&q, &team_admin, json!({ "user_default": 5 })).await.is(422);
+    let r = t
+        .patch(&q, &team_admin, json!({ "user_default": 200 * GIB }))
+        .await
+        .ok();
+    assert_eq!(
+        (
+            r.body["dataset"].clone(),
+            r.body["quota_user_default"].clone(),
+            r.body["quota_group_default"].clone()
+        ),
+        (json!("tank/DS"), json!(200 * GIB), Value::Null)
+    );
+
+    // a limit of their own for one project and one person
+    t.put(
+        &q,
+        &alice_s,
+        json!({ "kind": "group", "id": proj, "limit": 1024 * GIB }),
+    )
+    .await
+    .is(403);
+    t.put(
+        &q,
+        &team_admin,
+        json!({ "kind": "group", "id": proj, "limit": 1024 * GIB }),
+    )
+    .await
+    .is(204);
+    t.put(&q, &team_admin, json!({ "kind": "user", "id": bob, "limit": null }))
+        .await
+        .is(204);
+    t.put(&q, &team_admin, json!({ "kind": "user", "id": bob, "limit": 9 }))
+        .await
+        .is(422);
+    t.put(&q, &team_admin, json!({ "kind": "user", "id": 424242, "limit": GIB }))
+        .await
+        .is(404);
+
+    // what the machine is told: every user and every project, 0 for no limit; only looking
+    let o = t.get(orders, &machine).await.ok().body;
+    assert_eq!(
+        (
+            o[0]["dataset"].clone(),
+            o[0]["nfs_host"].clone(),
+            o[0]["enforce"].clone()
+        ),
+        (json!("tank/DS"), json!("10.0.0.7"), json!(false))
+    );
+    assert_eq!(
+        o[0]["users"],
+        json!([{ "id": 5000, "bytes": 200 * GIB }, { "id": 5001, "bytes": 0 }])
+    );
+    assert_eq!(
+        o[0]["groups"],
+        json!([{ "id": 6500, "bytes": 0 }, { "id": 6501, "bytes": 1024 * GIB }])
+    );
+    t.patch(&q, &team_admin, json!({ "mode": "enforce" })).await.ok();
+    assert_eq!(t.get(orders, &machine).await.ok().body[0]["enforce"], true);
+    t.get(orders, &alice_s).await.is(401);
+
+    // what it reports back, and who sees which rows
+    let report = json!({ "changed": 2, "rows": [
+        { "kind": "user", "id": 5000, "used": 150 * GIB, "quota": 200 * GIB },
+        { "kind": "user", "id": 5001, "used": 900 * GIB, "quota": 0 },
+        { "kind": "group", "id": 6501, "used": 3 * GIB, "quota": 1024 * GIB } ] });
+    t.post(&format!("/sync/v1/quotas/{}", mount.id()), &machine, report)
+        .await
+        .is(204);
+    let all = t.get(&q, &team_admin).await.ok().body;
+    assert_eq!(
+        (all["all"].clone(), all["rows"].as_array().unwrap().len()),
+        (json!(true), 4)
+    );
+    let row = |v: &Value, name: &str| {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    assert_eq!(
+        (
+            row(&all, "bob")["limit"].clone(),
+            row(&all, "bob")["own"].clone(),
+            row(&all, "bob")["used"].clone()
+        ),
+        (Value::Null, json!(true), json!(900 * GIB))
+    );
+    assert_eq!(row(&all, "lab-admin")["used"], Value::Null, "nothing reported about it");
+    assert!(all["mount"]["quota_seen_at"].is_number());
+    let own = t.get(&q, &alice_s).await.ok().body;
+    assert_eq!(own["all"], false);
+    assert_eq!(names(&own["rows"], "name"), ["alice", "proj"]);
+    assert_eq!(
+        (
+            row(&own, "alice")["limit"].clone(),
+            row(&own, "alice")["own"].clone(),
+            row(&own, "alice")["on_nas"].clone()
+        ),
+        (json!(200 * GIB), json!(false), json!(200 * GIB))
+    );
+    let mine = t.get("/api/v1/me/quotas", &bob_s).await.ok().body;
+    assert_eq!(names(&mine[0]["rows"], "name"), ["bob"]);
+    // a round that failed keeps the numbers and says why
+    t.post(
+        &format!("/sync/v1/quotas/{}", mount.id()),
+        &machine,
+        json!({ "problem": "ssh: connection refused" }),
+    )
+    .await
+    .is(204);
+    let all = t.get(&q, &team_admin).await.ok().body;
+    assert_eq!(
+        (
+            all["mount"]["quota_problem"].clone(),
+            row(&all, "alice")["used"].clone()
+        ),
+        (json!("ssh: connection refused"), json!(150 * GIB))
+    );
+
+    // back to the default; and off means the machine is told nothing
+    t.put(&q, &team_admin, json!({ "kind": "user", "id": bob }))
+        .await
+        .is(204);
+    assert_eq!(
+        t.get(orders, &machine).await.ok().body[0]["users"][1]["bytes"],
+        json!(200 * GIB)
+    );
+    t.patch(&q, &team_admin, json!({ "mode": "off" })).await.ok();
+    assert_eq!(t.get(orders, &machine).await.ok().body, json!([]));
+    let _ = (alice, tree.storage, tree.lab, tree.dataset, tree.audio, tree.code);
+}
+
 /// What a node being installed fetches, without a session (DESIGN §6.1).
 #[tokio::test]
 async fn node_install_files() {

@@ -5,7 +5,7 @@ orgs / teams / groups / users, and a Linux client periodically pulls its team's
 snapshot and merges it into the local `passwd` / `shadow` / `group` /
 `authorized_keys` files.
 
-> English version of `DESIGN.md` (v0.16). The Chinese document is authoritative
+> English version of `DESIGN.md` (v0.17). The Chinese document is authoritative
 > when the two diverge.
 
 ---
@@ -1932,6 +1932,29 @@ GET    /storages/{s}/volumes?open=1              # only the places a project's v
 POST   /volumes/{v}/jobs                         # an import may carry then_repair: true
 POST   /sync/v1/files/claim?wait=25              # a machine waits for a directory to list (team token); 204 when there is none
 POST   /sync/v1/files/{id}                       # the machine's answer: {entries, total} or {code, message}
+```
+
+### 10.11 Quotas: space per user and per project
+
+Behind every mount point is a ZFS dataset (e.g. `MainPool/DS`). The portal keeps what each person and each project may use on it; the machine doing the jobs sets that on the NAS and reads back what is used.
+
+- **In ZFS terms**: a person is `userquota@<uid>` (counted by file owner), a project is `groupquota@<gid>` (counted by the files' group; inside a volume that is always the project's group, so a group's usage is the project's). A person's own user group gets none of its own.
+- **It covers the whole dataset**, not just the storage: old data outside the storage, in the same dataset, counts too. A limit on one directory is not possible unless that directory is a dataset of its own.
+- **Defaults are per mount point**: a default per user and a default per project group, `NULL` meaning no limit; a new mount point limits neither. Example: `/mnt/PoolA/DS` gives everybody 200 GB while `/mnt/PoolB/DS` limits nobody and only single projects or people are given limits. One person or project may have a limit of its own (including "none"); without one the default applies. New users and projects get the default.
+- **Three modes**: `observe` (the default) only reads what is used and what quota the NAS has, changing nothing; `enforce` sets the limits on the NAS, touching only those that differ; `off` neither reads nor sets. Start with `observe` to see what everybody uses before deciding: whoever is over cannot write once it is enforced, and the page says how many are over before the switch.
+- **Who sets what**: the dataset's name is the system admin's (like the mount point itself); mode, defaults and single limits are the team admin's. A team admin sees everybody's usage, others only their own and their projects', which the overview shows as well.
+- **Nothing is installed on the NAS**: quotas cannot be set through NFS. `portal-agent jobs` goes to the NAS over ssh as an account that was delegated only quotas, and runs `zfs get` and `zfs set`: `zfs allow -u <account> userquota,groupquota,userused,groupused <dataset>`. An API key of TrueNAS Core is as good as root, so none is used. The account can do nothing else; the delegation lives in the pool, survives upgrades, and works on SCALE too. The agent's config names `ssh_user` and `ssh_key` in a `[quota]` section; a machine without it does not touch quotas.
+- **Syncing**: the portal is asked once a minute; a change is synced at once, otherwise usage is read every 5 minutes. Dataset names and ids are checked before they reach a command line (letters, digits and `_ . : -` only). A round that fails keeps the previous numbers and shows why on the page.
+- **ZFS quotas are not immediate**: they are settled every few seconds, so a little more may be written before writes are refused; on a node the user sees "Disk quota exceeded".
+
+```
+GET    /mounts/{m}/quotas                        # {mount, all, rows: [{kind: user|group, id, name, label, xid, limit, own, used, on_nas}]}
+                                                 #   a team admin: everybody; others: themselves and their projects
+PATCH  /mounts/{m}/quotas                        # {dataset?}: system admin; {mode?: off|observe|enforce, user_default?, group_default?}: team admin; bytes, null = no limit
+PUT    /mounts/{m}/quotas                        # {kind, id, limit?}: limit in bytes, null = none for this one, left out = back to the default; team admin
+GET    /me/quotas                                # what I use and may use on every mount point that has quotas
+GET    /sync/v1/quotas                           # a machine fetches what should be: [{mount_id, nfs_host, dataset, enforce, users: [{id, bytes}], groups}], 0 = no limit
+POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{kind, id, used, quota}], changed, problem}
 ```
 
 ---
