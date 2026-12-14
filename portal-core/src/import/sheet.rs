@@ -75,10 +75,8 @@ impl SheetField {
             _ => {
                 if let Some(k) = key.strip_prefix("extra.").filter(|k| ok(k)) {
                     Self::Extra(k.into())
-                } else if let Some(k) = key.strip_prefix("admin_extra.").filter(|k| ok(k)) {
-                    Self::AdminExtra(k.into())
                 } else {
-                    return None;
+                    Self::AdminExtra(key.strip_prefix("admin_extra.").filter(|k| ok(k))?.into())
                 }
             }
         })
