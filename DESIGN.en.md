@@ -5,7 +5,7 @@ orgs / teams / groups / users, and a Linux client periodically pulls its team's
 snapshot and merges it into the local `passwd` / `shadow` / `group` /
 `authorized_keys` files.
 
-> English version of `DESIGN.md` (v0.26). The Chinese document is authoritative
+> English version of `DESIGN.md` (v0.27). The Chinese document is authoritative
 > when the two diverge.
 
 ---
@@ -28,7 +28,7 @@ managing sudoers files (docker / sudo only manage local group membership, §2.8)
 
 ## 2. Core Concepts & Data Model
 
-### 2.1 Two-tier identity: Account and User
+### 2.1 Two tiers of account: Account and User
 
 This is the most important split in the design. The original requirements used
 "user" for two different things:
@@ -63,6 +63,8 @@ Org ──< Team ──< User ──(1:1)── UserGroup (special group)
               └─< Group (normal) ──< members / admins (all Users of the same team)
 Resource (org_id / team_id / group_id, all nullable; kind='storage' is a resource pool, §10)
 Storage ──< Volume ──< Volume ──< …       a tree; every Volume belongs to one Group of the same team
+Org ──< Identity (§2.11) ──< members / admins (all Accounts)
+Team ──< Node ──< GPU (§11); GPU requests belong to project groups
 ```
 
 ### 2.3 Team ranges
@@ -107,6 +109,9 @@ line, the DB is the backstop:
 8. Resource scope chain: `group_id` non-null ⇒ `team_id` = that group's team;
    `team_id` non-null ⇒ `org_id` = that team's org. When a parent is deleted →
    the corresponding column goes `SET NULL` ("no crossing" follows from this).
+9. Identities (v0.27, §2.11): the gid lies in the org's identity range; the org's identity range
+   overlaps no range of a team in the org; names starting with `id-` are kept for identities and
+   cannot be usernames or group names.
 
 ### 2.5 Deletion semantics
 
@@ -115,7 +120,8 @@ line, the DB is the backstop:
 | Delete org | Rejected while it has teams (RESTRICT); resource.org_id → NULL |
 | Delete team | CASCADE deletes users/groups/ranges/machine tokens; resource.team_id → NULL (group_id nulled via group deletion). UI requires typing the team name to confirm |
 | Delete user | CASCADE deletes the user group, ssh keys, group memberships; group.owner → NULL; the Account is untouched. Refused while the user group owns volumes that are not archived (§10.6); **also refused while files on the NAS still have the uid or the user group's gid** (v0.26): a deleted uid is given to a new user later, who would take those files over, the home folder too. The uid is checked on the mount points that measure users, the gid on those that measure user groups, by the same rule as the next row; but the uid's files count wherever they are, archived volumes included, since a restore does not change owners. The data has to be moved away or given to somebody else first; to only keep the person from logging in, lock the user. In a bulk delete one refusal stops the whole batch, and the error names the user |
-| Delete group | See invariant 7; memberships CASCADE; resource.group_id → NULL. Refused while it owns volumes that are not archived (§10.6); **also refused while files on the NAS still have its gid** (v0.26): a deleted gid is given to a new project later (the lowest free one in the range), which would take those files over. It goes by the group usage each mount point last reported (§10.11, about every 5 minutes), on the mount points that measure projects; archived volumes are in the trash, out of everybody's reach, so their measured size (`trash_bytes`) is taken off, and a mount point whose archived volumes are not measured yet is not checked this time. The error lists the usage on each mount point and how long ago it was read |
+| Delete group | See invariant 7; memberships CASCADE; resource.group_id → NULL. Refused while it owns volumes that are not archived (§10.6); **also refused while files on the NAS still have its gid** (v0.26): a deleted gid is given to a new project later (the lowest free one in the range), which would take those files over. It goes by the group usage each mount point last reported (§10.11, about every 5 minutes), on the mount points that measure projects; archived volumes are in the trash, out of everybody's reach, so their measured size (`trash_bytes`) is taken off, and a mount point whose archived volumes are not measured yet is not checked this time. The error lists the usage on each mount point and how long ago it was read. Also refused while it has approved GPU requests that have not ended (v0.27, §11.2) |
+| Delete identity | Refused while resources (nodes, GPUs, mount points) belong to it; members, identity admins and identity requests CASCADE (v0.27, §2.11) |
 | Delete account | posix users' account_id → SET NULL (the posix account survives, back to unclaimed) |
 
 ### 2.6 User fields
@@ -197,6 +203,7 @@ Implementation details (v0.11):
 - Contacts go to `extra`; the note to `admin_extra.note`, the time of the
   request to `admin_extra.submitted_at`.
 - Auto-approval in `open` mode is audited as "system" (no account).
+- **Identities** (v0.27): the form lists the public identities of the team's org, any number of which can be picked; each one picked becomes an identity request, decided by that identity's admins rather than by whoever decides the registration (§2.11). Identities that are not public are never on the form.
 
 ### 2.8 Host-group attributes: docker and sudo
 
@@ -311,12 +318,109 @@ The sidebar has "To do" and "Notifications", each with a count, refreshed on eve
 - **Nobody is told what they did themselves**: a reviewer does not hear of their own rejection, for one.
 - Each is read or unread; opening one marks it read and goes to the page it is about; all can be marked read at once. The newest 200 of an account are kept.
 - Notifications are in the web interface only; no email yet (accounts have an email field, so it can be added later).
+- **Identities and GPUs** (v0.27): identity requests go on the to-do list of that identity's admins; GPU requests on the list of those with `gpus.approve` who fit the GPUs' identity (§11.4). `/me/todo` gains the kinds `identity` and `gpu`.
 
 ```
 GET  /me/badges                                   # {unread, todo}: the sidebar's two numbers
 GET  /me/todo                                     # {items: [{kind: registration|group, team, id, name, by, at, detail, link}]}
 GET  /me/notifications?limit=50&before=<id>      # {unread, items: [{id, kind, data, link, created_at, read}]}, newest first
 POST /me/notifications/read                       # {ids?}: without ids, all of them; answers {unread}
+```
+
+### 2.11 Identities (v0.27)
+
+An **identity** is a special kind of group at the org level, such as master's student, PhD student or sono collaborator. A resource can belong to an identity; then only that identity's members can get it or see it, and being in a project group does not get around that. A person can hold several identities.
+
+> Account and User in §2.1 are the two tiers of account; an identity is something else: what a person qualifies for.
+
+- **Where it lives**: identities and their members are at the org level. Members are portal accounts (Account), not the Users of some team, so a person carries the same identities in every team of the org. They reach Users through `users.account_id`; a User with no account has no identity.
+- **gid**: every identity has a gid from the org's identity range (`org_ranges`, set by the org admin; it may not overlap any range of a team in the org). On nodes and on the NAS it is named `id-<key>`; names starting with `id-` are kept for identities and cannot be usernames or group names. For now only the portal uses it; it goes to the nodes when mount point isolation (below) is built.
+- **Expiry**: a membership can have an end date (graduation, the end of a collaboration). After it the person is no longer a member, with nobody having to remove them. 14 days before, the person and the identity's admins are told, and it can be extended.
+
+**Who manages what**: kept apart from team admins.
+
+| Capability | system | org admin | identity admin | team admin | anyone |
+|---|---|---|---|---|---|
+| Add or delete identities; change their names, description, whether public | ✅ | ✅ | | | |
+| Appoint identity admins | ✅ | ✅ | | | |
+| Add or remove members, set end dates, decide identity requests | ✅ | ✅ | ✅ (the identities they manage) | | |
+| Give resources to an identity (GPU nodes, mount points) | ✅ | ✅ | | | |
+| Ask for a public identity | | | | | ✅ |
+
+- **Team admins get nothing extra**: a team admin sees and manages only the resources of the identities they hold themselves, and cannot give anybody an identity. For a team admin to manage an identity's members, the org admin also makes them an admin of that identity.
+- **An identity admin** only manages the member list (`identity_admins`, one list per identity) and does not become a member by it; which resources they see still follows membership. They may add themselves as a member.
+- **The org admin** (and the system admin) sees every identity and resource of the org, since they are the ones who give resources to identities.
+
+**Public or not**
+
+- Every identity has `public`. **Public** identities are offered on the registration form and under "Ask for an identity" on the account page; the others can only be given directly by the org admin or an identity admin.
+- The list of identities is internal. Anybody can open the registration form, so the form and `GET /register/{team}` list only public identities, and only their key and names.
+- **Who sees identities**: the org admin sees all of them; an identity admin sees the ones they manage, with the members; everybody else sees the ones they hold and the public ones, without member lists. An identity that is not public is a 404 to everybody else.
+- This is visibility on the portal. Once identities go to the nodes (with mount point isolation), `getent group` on a node shows `id-<key>` and its members, like the groups of §2.9.
+
+**Asking for an identity**
+
+- **When registering**: the form lists the public identities of the team's org; any number can be picked, or none. Each one picked becomes an identity request (`identity_requests`) on the to-do list of that identity's admins (§2.10). Whoever decides the registration (team admins, reviewers) does not decide identities.
+- When the registration is rejected, the identity requests sent with it are cancelled. An identity request can be approved before the registration: an identity belongs to the account, and the account exists from the moment of registering.
+- **On the account page**: people who already have an account can ask for a public identity the same way.
+- Approving can set an end date. Rejecting can give a reason, and the person is told.
+
+**How resources use identities**
+
+- A resource can belong to **one** identity (`identity_id`; NULL means anybody), set by the org admin.
+- The rule: a resource of identity X can be had and seen only by X's members (whose membership has not ended); the org admin sees and manages it. Team admins, reviewers and members of project groups get no exception. Opening one you may not see by its id is always a 404.
+- The resources that use it now are GPU nodes and single GPUs (§11). Isolation of mount points is designed below but not built yet.
+
+**Isolating a mount point by identity (designed, not built yet)**
+
+- A mount point belongs to at most one identity (`mount_points.identity_id`). The unit is the mount point, not the storage: `mv` between storages in the same NFS mount is a rename within one file system and is instant; with one bind per storage, `mv` would copy everything.
+- When built, it has three layers:
+  1. **Web**: people who are not members do not see the mount point, nor its storages, volumes and usage.
+  2. **NAS**: the identity's gid goes to the nodes, with the Users of the team whose account holds the identity as members. On the NAS the top directory of the mount point becomes `root:id-<key> 0750`, and the `portal_nfs` list gets one more line so that people in more than 16 groups still get in. That also stops people who log into the host directly.
+  3. **Containers**: `GET /sync/v1/mounts?user=` answers in code-server-hub's `get_mounts` format, with only the mount points the person may use; the local paths on each node come from the agent (§11.1). The hub now binds all of `/data` recursively; it will have to bind `/data` non-recursively (keeping the symlinks) and then bind each usable NFS mount, which needs one more mount mode in the hub.
+
+```
+GET    /orgs/{org}/identities                    # the identities one may see: [{id, key, gid, name_zh, name_en, description, public, admin, member, expires_at}]
+POST   /orgs/{org}/identities                    # {key, name_zh, name_en, description?, public}: org admin; the gid comes from the org's identity range
+PATCH  /identities/{i}                           # {name_zh?, name_en?, description?, public?}: org admin
+DELETE /identities/{i}                           # org admin; refused while resources belong to it
+PUT    /identities/{i}/admins                    # {accounts: [login]}: replaces the list; org admin
+GET    /identities/{i}/members                   # [{login, display_name, expires_at, note, added_by, added_at}]: org admin, the identity's admins
+PUT    /identities/{i}/members/{login}           # {expires_at?, note?}: add, or change the end date
+DELETE /identities/{i}/members/{login}
+POST   /identities/{i}/requests                  # {note?}: ask for a public identity for oneself
+GET    /identities/{i}/requests                  # pending identity requests: org admin, the identity's admins
+POST   /identity-requests/{r}/approve            # {expires_at?}
+POST   /identity-requests/{r}/reject             # {reason?}
+PUT    /orgs/{org}/identity-range                # {lo, hi}: org admin; may not overlap the ranges of the org's teams
+GET    /me                                       # adds identities: [{id, key, name_zh, name_en, expires_at}]
+GET    /register/{team}                          # adds identities: [{key, name_zh, name_en}]: public ones only
+POST   /register/{team}                          # adds identities: [key]
+
+CREATE TABLE org_ranges (org_id INTEGER PRIMARY KEY REFERENCES orgs(id) ON DELETE CASCADE,
+                         lo INTEGER NOT NULL, hi INTEGER NOT NULL, CHECK (lo >= 1000 AND lo <= hi)) STRICT;
+CREATE TABLE identities (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+                         key TEXT NOT NULL,      -- ^[a-z][a-z0-9_-]{0,28}$; id-<key> on the nodes
+                         gid INTEGER NOT NULL, name_zh TEXT NOT NULL, name_en TEXT NOT NULL,
+                         description TEXT NOT NULL DEFAULT '', public INTEGER NOT NULL DEFAULT 0,
+                         created_at INTEGER NOT NULL, UNIQUE (org_id, key), UNIQUE (org_id, gid)) STRICT;
+CREATE TABLE identity_admins (identity_id INTEGER NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
+                              account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                              PRIMARY KEY (identity_id, account_id)) STRICT;
+CREATE TABLE identity_members (identity_id INTEGER NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
+                               account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                               expires_at INTEGER, note TEXT NOT NULL DEFAULT '',
+                               added_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL, added_at INTEGER NOT NULL,
+                               PRIMARY KEY (identity_id, account_id)) STRICT;
+CREATE TABLE identity_requests (id INTEGER PRIMARY KEY,
+                                identity_id INTEGER NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
+                                account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                                registration_id INTEGER REFERENCES registration_requests(id) ON DELETE SET NULL,
+                                note TEXT NOT NULL DEFAULT '',
+                                status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','cancelled')),
+                                reason TEXT NOT NULL DEFAULT '', decided_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                                created_at INTEGER NOT NULL, decided_at INTEGER) STRICT;
+CREATE UNIQUE INDEX identity_requests_pending ON identity_requests(identity_id, account_id) WHERE status = 'pending';
 ```
 
 ---
@@ -342,11 +446,17 @@ levels below within their scope.
 | Hand a volume to another group | ✅ | ✅ | ✅ | ✅ (owner of both groups) | | |
 | Members of one's own user group | | | | | | ✅ (as owner) |
 | Change own password / ssh keys / profile | | | | | | ✅ |
+| Add or delete identities, appoint identity admins, give resources to an identity (§2.11) | ✅ | ✅ | | | | |
+| Manage an identity's members (identity admins too, for the identities they manage) | ✅ | ✅ | | | | |
 
 Design decision: **ranges are set by the org admin** (at team creation/edit);
 the team admin only operates inside them — ranges are a resource the org
 allocates to the team, and letting the team admin change them would void the
 isolation.
+
+**Identities are kept apart from team admins** (v0.27): a team admin gets nothing extra for
+identities; they see only the resources of their own identities and cannot give anybody an
+identity. Each identity's members are managed by its own admins (§2.11).
 
 Role storage: `accounts.is_system_admin` flag + `org_admins(org_id,
 account_id)` + `team_admins(team_id, account_id)`. Group owner/admins reference
@@ -357,7 +467,7 @@ effect through the user → account link.
 
 Permissions follow the usual three-part model (the shape of Kubernetes RBAC and of cloud IAM): a **permission** is one thing that can be done; a **role** is a named set of permissions; a **binding** gives a role to a portal account within a scope (a team, for now).
 
-- **Permissions** (fixed in the code, added as features are): `users.manage`, `users.host_groups`, `groups.manage`, `groups.approve`, `registrations.decide`, `tokens.manage`, `import.run`, `audit.view`. Every action that takes management rights maps to one, and the decision still sits in the one `authorize` function.
+- **Permissions** (fixed in the code, added as features are): `users.manage`, `users.host_groups`, `groups.manage`, `groups.approve`, `registrations.decide`, `tokens.manage`, `import.run`, `audit.view`, and since v0.27 `gpus.approve` (§11.2). Every action that takes management rights maps to one, and the decision still sits in the one `authorize` function.
 - **The admins there were stay as they are**: system, org and team admins are still kept in their own tables and hold every permission within their scope without a binding. The matrix above (§3) holds for them unchanged.
 - **Roles** are rows (`roles`), not a fixed enum. Two are built in: `reviewer` (`registrations.decide`, `groups.approve`) and `auditor` (`audit.view`). A role that may only manage users, or only tokens, is one more row and no change to the code.
 - **Bindings** (`role_bindings`): role, account, team. The team's admins hand roles out; a role cannot hand out roles. The account need not be a user of that team: holding a role there lets it see the team.
@@ -1149,7 +1259,7 @@ normal group that is someone's primary gid") lives in the app layer.
 - `$y$` compatibility: requires libxcrypt (Debian 11+ / Ubuntu 20.04+ /
   RHEL 9 / Fedora / Arch are all fine); CentOS 7 and Alpine (musl) crypt do not
   recognize `$y$` — password login fails on such legacy machines (ssh keys are
-  unaffected); see the fallback switch in §11 if needed.
+  unaffected); see the fallback switch in §12 if needed.
 - Rate limits on login and password change; changing a password requires the
   old one; admin resets go through a separate permission.
 - Machine tokens stored hashed only, revocable, `last_used` audited; one token
@@ -2191,7 +2301,135 @@ POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{k
 
 ---
 
-## 11. Future Work (recorded, not planned)
+## 11. Resources: Compute Nodes and GPUs (v0.27)
+
+Projects ask for the GPUs of compute nodes and use them for a set time. The portal keeps which GPUs each node has, and who may use them when. code-server-hub asks the portal which GPUs a container gets; when that changes, the hub also decides when to restart the container. The portal does not touch containers.
+
+### 11.1 Nodes and GPUs
+
+- **A node is a machine token** (§6.1): every node already has its own token, named after the host. The node (`nodes`) is made the first time its token reports, and belongs to the token's team. Which identity it belongs to is an org-level setting (§2.11).
+- **The agent reports**: when it syncs, `portal-agent` also reports the hostname, the GPUs `nvidia-smi` sees (UUID, index, model, memory), and the host's NFS mounts (each local path with its address and exported path, for mount point isolation). It sends them when they change, and once an hour as a heartbeat.
+- **GPUs are known by UUID**: the index can change after a reboot or a card swap; the UUID does not. The web shows the index, the hub gets the UUID. A GPU missing from the report is marked absent, and its past requests are kept.
+- **Identity** (§2.11): a node can belong to an identity, and its GPUs follow it unless a GPU is given its own. Set by the org admin.
+- **Mode**: one per node, saying who gets the GPUs nobody asked for. Set by the org admin.
+
+| Mode | GPUs nobody asked for | When |
+|---|---|---|
+| `shared` (the default for new nodes) | everybody whose identities fit gets them | the same as today's `gpuuser.json` of `{"*":"all"}` |
+| `mixed` | the same, but a GPU with an active request goes only to the project that asked, for that time | suggested when requests start being used |
+| `reserved` | nobody; only projects that asked get GPUs | requests only |
+
+- Going from `shared` to `mixed` takes no GPU from anybody as long as no request is active.
+
+### 11.2 Requests
+
+- **They belong to a project**: a request is "this project group, this node, these GPUs, from then to then, for this".
+- **Who may ask**: the owner and admins of the project group. The person asking must fit the identity of those GPUs.
+- **Time**: it can start now or later. The longest is set per team (`gpu_max_days`, 14 days by default).
+- **Clashes**: on one GPU, approved requests may not overlap. Pending ones may; approving checks again, and the first approved wins.
+- **States**: pending → approved (not started) → active → ended; also rejected, withdrawn (while pending) and released early (while active, by the project's owner or an admin). Starting and ending happen when the time comes; nobody has to do anything.
+- **Extending**: asking to move the end later is reviewed like a new request; until it is approved the old end stands.
+- **Approval**: a new permission, `gpus.approve` (§3.1). Team admins have it; it can be bound to reviewers or a role of its own. A reviewer must fit the GPUs' identity to see the request at all (§2.11). Requests can be approved automatically up to a threshold (`gpu_auto_approve`: at most so many GPUs for so many days); it is off by default, so every request needs somebody to approve it.
+- **Who gets them**: while a request is active, the members of its project group who fit each GPU's identity. A project's members share its GPUs and work out among themselves who uses which.
+- **Deleting the project group**: refused while it has approved requests that have not ended (§2.5).
+- **The project page** lists only the requests on GPUs the viewer may see.
+
+The GPUs a person u gets on node n at time t:
+
+```
+GPUs of active requests: on n, t within the time, u a member of the project that asked, u fitting that GPU's identity
+plus GPUs nobody asked for: shared   → every GPU on n that is present and whose identity u fits
+                            mixed    → the same, less those with an active request at t
+                            reserved → none
+a locked or unknown user: none
+```
+
+### 11.3 The interface for code-server-hub
+
+code-server-hub already has the hooks for this (`/etc/code-server-hub/conf_gpu.py`):
+
+- `get_gpus(user)`: called every time a container starts.
+- `watch_gpus(hub)`: run by `cshub-policy-watch`; it keeps a long connection, and what is pushed is kept in `/var/lib/code-server-hub/gpu-mirror.json`. Those whose GPUs changed are worked out again, `restart_policy` says how long to wait before a restart, and `notify_user` tells the person.
+
+The portal implements the long-poll protocol from the hub's README:
+
+```
+GET  /sync/v1/gpus?user=<username>             # {"gpus": ["GPU-…", …]}: one person, for when the mirror does not know them yet
+GET  /sync/v1/gpus?wait=50[&since=<version>]   # everything: {"version": 12, "users": {"alice": ["GPU-…"], "bob": []}}
+                                               #   no change: after wait seconds, {"version": 12, "changes": {}}
+```
+
+- **Everything at once**: without `since`, or when `since` is not the current version, everything is sent right away; otherwise the request waits up to `wait` seconds and sends everything as soon as something changes. The hub's `snapshot()` works out the differences itself, so the portal does not.
+- **Authentication**: the node's machine token (`Authorization: Bearer`; on the node it is `/etc/account-agent/token`, readable only by root, and `conf_gpu.py` runs as root). The node comes from the token, not from a `host=` parameter, so a node cannot read another node's allocations. The README's example only sends the hostname; ours sends the token too.
+- **Who is listed**: every user of the team who is not locked; those without GPUs get `[]`.
+- **Version**: a counter per node (`nodes.gpu_version`). What everybody gets follows from the database and the current time, so it is worked out again whenever it may have changed: the team's serial changed (members, groups, requests), an identity changed, a time slot started or ended, someone's identity ended. Only when the hash differs from last time does the counter go up. A timer in the server wakes the waiting requests at the next such moment, and everything is worked out again at least once a minute.
+- **The portal does not touch containers**: when GPUs are taken away the hub follows `restart_policy`; 5 minutes of grace to save a checkpoint is suggested.
+- **Installing**: the node install command (`install/node.sh`) puts the portal's `conf_gpu.py` (which reads the agent's settings and token) in place when the node has `/etc/code-server-hub` and no `conf_gpu.py` yet; it never overwrites one.
+- **Mounts** (not built yet): `GET /sync/v1/mounts?user=` uses the token the same way and answers in `get_mounts` format; see "Isolating a mount point by identity" in §2.11. A push now only makes the hub redo people whose GPUs changed, so a change of mounts alone waits for the hub's full pass every 10 minutes; by then a push should be able to say "mounts changed" too.
+
+### 11.4 Web, notifications and limits
+
+- **GPU page** (under each team in the sidebar): the nodes one may see (by identity) and each of their GPUs; a timeline per GPU with the requests of the next 14 days; each node's mode and when it last reported.
+- **The project page** gets a "GPU" panel: the project's requests and their state. The owner and admins can ask, extend, withdraw and release early. When asking, one picks the node and GPUs, and the page marks which are already taken in the chosen time.
+- **To do** (§2.10): people with `gpus.approve` see pending GPU requests (only those whose identities they fit); identity admins see identity requests.
+- **Notifications**: a request approved or rejected (to whoever asked); 24 hours and 1 hour before the end (to whoever asked and the project owner, with an "extend" button); ended; the outcome of an identity request; an identity about to end (to the person and the identity's admins).
+- **Limits**: GPUs are controlled only inside containers. On the host `/dev/nvidia*` is 0666, so anybody who logs into the host directly can use any of them, and the docker group (§2.8) is root anyway. For requests to really bind, logging into hosts has to be limited too (§12).
+
+```
+GET    /teams/{team}/nodes                       # the nodes one may see: [{id, hostname, seen_at, gpu_mode, identity, gpus: [{id, uuid, index, model, memory_mb, present, identity}]}]
+PATCH  /nodes/{n}                                # {gpu_mode?, identity?}: org admin
+PATCH  /gpus/{g}                                 # {identity?}: org admin; null = follow the node
+GET    /nodes/{n}/schedule?from=&to=             # each GPU's requests in that time (those one may see)
+GET    /groups/{g}/gpu-requests                  # the project's requests
+POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose}: the project's owner, admins
+POST   /gpu-requests/{r}/extend                  # {end_at}: makes a request to extend
+POST   /gpu-requests/{r}/approve                 # gpus.approve
+POST   /gpu-requests/{r}/reject                  # {reason?}
+POST   /gpu-requests/{r}/withdraw                # while pending: whoever asked, the project's owner or admins
+POST   /gpu-requests/{r}/release                 # end early while active: the project's owner or admins
+PATCH  /teams/{team}                             # {gpu_max_days?, gpu_auto_approve?: {gpus, days} | null}: team admin
+POST   /sync/v1/node                             # the agent reports: {hostname, gpus: [{uuid, index, model, memory_mb}], mounts: [{local, server, export}]}
+
+CREATE TABLE nodes (id INTEGER PRIMARY KEY,
+                    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                    token_id INTEGER NOT NULL UNIQUE REFERENCES machine_tokens(id) ON DELETE CASCADE,
+                    hostname TEXT NOT NULL, seen_at INTEGER,
+                    gpu_mode TEXT NOT NULL DEFAULT 'shared' CHECK (gpu_mode IN ('shared','mixed','reserved')),
+                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT,
+                    mounts TEXT NOT NULL DEFAULT '[]',            -- the NFS mounts the agent reported, JSON
+                    gpu_version INTEGER NOT NULL DEFAULT 0, gpu_hash TEXT NOT NULL DEFAULT '') STRICT;
+CREATE TABLE gpus (id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                   uuid TEXT NOT NULL UNIQUE, idx INTEGER NOT NULL, model TEXT NOT NULL, memory_mb INTEGER NOT NULL,
+                   present INTEGER NOT NULL DEFAULT 1,
+                   identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;   -- NULL: follow the node
+CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,
+                           team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                           group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE RESTRICT,
+                           node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                           start_at INTEGER NOT NULL, end_at INTEGER NOT NULL CHECK (end_at > start_at),
+                           purpose TEXT NOT NULL DEFAULT '',
+                           -- active and ended are not stored: they follow from approved and the time
+                           status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','withdrawn','released')),
+                           extends INTEGER REFERENCES gpu_requests(id) ON DELETE CASCADE,   -- a request to extend points at the original
+                           requested_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                           decided_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                           reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+                           decided_at INTEGER, released_at INTEGER) STRICT;
+CREATE TABLE gpu_request_gpus (request_id INTEGER NOT NULL REFERENCES gpu_requests(id) ON DELETE CASCADE,
+                               gpu_id INTEGER NOT NULL REFERENCES gpus(id) ON DELETE CASCADE,
+                               PRIMARY KEY (request_id, gpu_id)) STRICT;
+```
+
+### 11.5 In what order
+
+1. **Identities** (§2.11): the org's identity range, identities, identity admins, members and end dates, identity requests (the registration form included), visibility, notifications.
+2. **Nodes and GPUs**: agent reports, the GPU page, modes and identities, requests and approval, the hub interface and `conf_gpu.py`, notifications.
+3. **Isolating mount points by identity** (§2.11, not yet).
+4. **Limiting host logins** (§12).
+
+---
+
+## 12. Future Work (recorded, not planned)
 
 - Event push (long-poll / webhook) instead of polling; a live NSS/PAM backend
   (SSSD-style).
@@ -2200,6 +2438,6 @@ POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{k
 - libSQL embedded replicas for multi-site reads.
 - A per-team `posix_hash_scheme` fallback switch (generate `$6$` instead) for
   legacy machines without yescrypt (CentOS 7 / musl).
-- GPU resources: reuse `resources.kind` and the belongs-to-a-group model, with their own quota table rather than the volume tree.
+- Limiting host logins: one more host group, `login`, and `AllowGroups` in the nodes' sshd; `/dev/nvidia*` reachable only from containers. Without it GPU requests bind containers only (§11.4).
 - Different access for several groups on one directory: needs ACLs, or node-side enforcement with an eBPF LSM (single identity on the NAS).
 - Turning `portal_nfs` (§10.7) into a filesystem-agnostic stacking filesystem, so the same rules can apply to storage other than NFS.

@@ -20,7 +20,7 @@ English version: [`DESIGN.en.md`](DESIGN.en.md)
 
 ## 2. 核心概念與資料模型
 
-### 2.1 兩層身分：Account 與 User
+### 2.1 兩層帳號：Account 與 User
 
 這是整個設計最重要的拆分。原始需求裡「user」其實混了兩個概念：
 
@@ -48,6 +48,8 @@ Org ──< Team ──< User ──(1:1)── UserGroup（特殊 group）
               └─< Group（normal）──< members / admins（皆為同 team 的 User）
 Resource（org_id / team_id / group_id，皆 nullable；kind='storage' 為資源池，§10）
 Storage ──< Volume ──< Volume ──< …       一棵樹；每個 Volume 歸屬同 team 的一個 Group
+Org ──< Identity（身分，§2.11）──< members / admins（皆為 Account）
+Team ──< Node ──< GPU（§11）；GPU 申請屬於專案群組
 ```
 
 ### 2.3 Team ranges
@@ -80,6 +82,8 @@ Storage ──< Volume ──< Volume ──< …       一棵樹；每個 Volum
    gid 重設為各自的 uid 後再刪。
 8. Resource 範圍鏈：`group_id` 非空 ⇒ `team_id` = 該 group 的 team；`team_id` 非空 ⇒
    `org_id` = 該 team 的 org。父層被刪 → 對應欄位 `SET NULL`（不能跨即由此保證）。
+9. 身分（v0.27，§2.11）：gid 在 org 的身分範圍內；org 的身分範圍與 org 內所有 team 的 range 不重疊；
+   `id-` 開頭的名稱保留給身分，不能當 username 或 group name。
 
 ### 2.5 刪除語意
 
@@ -88,7 +92,8 @@ Storage ──< Volume ──< Volume ──< …       一棵樹；每個 Volum
 | 刪 org | 有 team 時拒絕（RESTRICT）；resource.org_id → NULL |
 | 刪 team | CASCADE 刪 users/groups/ranges/machine tokens；resource.team_id → NULL（group_id 隨 group 刪除一併 NULL）。UI 要求輸入 team 名確認 |
 | 刪 user | CASCADE 刪 user group、ssh keys、group memberships；group.owner → NULL；Account 不動。user group 名下還有未封存的存放區時拒絕（§10.6）；**NAS 上還有這個 uid 或 user group gid 的檔案時也拒絕**（v0.26）：uid 刪掉後會再分配給新使用者，新使用者會接手那些檔案，家目錄也一樣。uid 看有統計使用者的掛載點，gid 看有統計 user group 的掛載點，規則同下一列；但 uid 的檔案不論在哪都算，封存的存放區裡的也算，因為還原時擁有者不會改。資料要先搬走或改給別人才能刪；只是不讓他登入的話用鎖定。整批刪除時一個人被拒絕整批就停下，錯誤訊息帶上他的名字 |
-| 刪 group | 見不變量 7；memberships CASCADE；resource.group_id → NULL。名下還有未封存的存放區時拒絕（§10.6）；**NAS 上還有這個 gid 的檔案時也拒絕**（v0.26）：gid 刪掉後會再分配給新專案（取範圍內最小的空號），新專案會接手那些檔案。依據是掛載點最近一次回報的群組用量（§10.11，約每 5 分鐘一次），只看有統計專案群組的掛載點；封存的存放區在垃圾桶裡、誰都進不去，量到的大小（`trash_bytes`）從用量中扣掉，還沒量好的那個掛載點這次不檢查。錯誤訊息列出每個掛載點的用量與多久前讀的 |
+| 刪 group | 見不變量 7；memberships CASCADE；resource.group_id → NULL。名下還有未封存的存放區時拒絕（§10.6）；**NAS 上還有這個 gid 的檔案時也拒絕**（v0.26）：gid 刪掉後會再分配給新專案（取範圍內最小的空號），新專案會接手那些檔案。依據是掛載點最近一次回報的群組用量（§10.11，約每 5 分鐘一次），只看有統計專案群組的掛載點；封存的存放區在垃圾桶裡、誰都進不去，量到的大小（`trash_bytes`）從用量中扣掉，還沒量好的那個掛載點這次不檢查。錯誤訊息列出每個掛載點的用量與多久前讀的。還有未結束的已核准 GPU 申請時也拒絕（v0.27，§11.2） |
+| 刪身分 | 還有資源（節點、GPU、掛載點）屬於它時拒絕；成員、身分 admin、身分申請 CASCADE（v0.27，§2.11） |
 | 刪 account | posix users 的 account_id → SET NULL（posix 帳號不消失，回到未認領狀態） |
 
 ### 2.6 User 欄位
@@ -152,6 +157,7 @@ username/group name 符合 `^[a-z_][a-z0-9_-]{0,31}$`；GECOS（由 full_name �
 - 已登入者申請不用再設密碼，核准時複製的是這個 Account 現有的 hash。
 - 聯絡方式存進 `extra`；備註存進 `admin_extra.note`，申請時間存進 `admin_extra.submitted_at`。
 - `open` 模式的自動核准以「系統」身分記稽核（沒有 account）。
+- **身分**（v0.27）：表單列出 team 所屬 org 的公開身分，可以複選；選了的各建一筆身分申請，由那個身分的 admin 決定，不是審核註冊的人（§2.11）。不公開的身分不會出現在表單上。
 
 ### 2.8 主機群組屬性：docker 與 sudo
 
@@ -266,12 +272,109 @@ GET    /teams/{team}                             # 多了 project_notes
 - **不通知自己做的事**：例如審核的人不會收到自己退回的通知。
 - 每則有已讀／未讀；點了就標為已讀並前往相關頁面，也可以全部標為已讀。每個帳號只保留最近 200 則。
 - 通知只在網頁內，還沒有寄 email（帳號已經有 email 欄位，之後可以接上）。
+- **身分與 GPU**（v0.27）：身分申請進那個身分的 admin 的待辦；GPU 申請進有 `gpus.approve`、而且符合那些 GPU 身分的人的待辦（§11.4）。`/me/todo` 的 kind 多了 `identity` 與 `gpu`。
 
 ```
 GET  /me/badges                                   # {unread, todo}：側邊欄的兩個數字
 GET  /me/todo                                     # {items: [{kind: registration|group, team, id, name, by, at, detail, link}]}
 GET  /me/notifications?limit=50&before=<id>      # {unread, items: [{id, kind, data, link, created_at, read}]}，新的在前
 POST /me/notifications/read                       # {ids?}：不給 ids 就是全部；回 {unread}
+```
+
+### 2.11 身分（v0.27）
+
+**身分**（identity）是 org 層的一種特殊群組，例如碩士生、博士生、sono collaborator。資源可以指定屬於某個身分，只有這個身分的成員拿得到、看得到；在專案群組裡也不能繞過。一個人可以有多個身分。
+
+> §2.1 的 Account 與 User 是帳號的兩層；這裡的身分是另一件事：這個人具備什麼資格。
+
+- **屬於誰**：身分與它的成員都在 org 層。成員是 portal 帳號（Account），不是某個 team 的 User，所以一個人在 org 內每個 team 都帶著同樣的身分。用 `users.account_id` 對到 User；沒有綁帳號的 User 沒有任何身分。
+- **gid**：每個身分有一個 gid，從 org 的身分範圍分配（`org_ranges`，org admin 設定，不能和 org 內任何 team 的 range 重疊）。在節點與 NAS 上的名稱是 `id-<key>`；`id-` 開頭保留給身分，不能當 username 或 group name。目前只有 portal 用到它，掛載點隔離（見下）做的時候才同步到節點。
+- **到期**：成員可以設到期日（畢業、合作結束）。過了就不算成員，不必有人去刪。到期前 14 天通知本人與這個身分的 admin，可以續期。
+
+**誰管什麼**：和 team admin 分開。
+
+| 能力 | system | org admin | 身分 admin | team admin | 一般人 |
+|---|---|---|---|---|---|
+| 新增、刪除身分；改名稱、說明、是否公開 | ✅ | ✅ | | | |
+| 指派身分 admin | ✅ | ✅ | | | |
+| 加入或移除成員、設到期日、審核身分申請 | ✅ | ✅ | ✅（自己管的身分） | | |
+| 把資源歸給身分（GPU 節點、掛載點） | ✅ | ✅ | | | |
+| 申請公開的身分 | | | | | ✅ |
+
+- **team admin 沒有特權**：team admin 自己有哪些身分，就只看得到、管得到那些身分的資源，也不能給任何人身分。要讓某位 team admin 管某個身分的成員，由 org admin 另外把他設成那個身分的 admin。
+- **身分 admin** 只管成員名單（`identity_admins`，每個身分各一份），不會因此成為成員；看得到哪些資源照成員資格。他可以把自己加進成員。
+- **org admin**（與 system admin）看得到 org 內所有身分與資源，因為資源要由他歸給身分。
+
+**公開與不公開**
+
+- 每個身分有 `public`。**公開**的身分出現在註冊表單與帳號頁的「申請身分」上；不公開的只能由 org admin 或身分 admin 直接加人。
+- 身分清單是內部資訊。註冊表單人人看得到，所以表單與 `GET /register/{team}` 只列公開的身分，而且只有 key 與名稱。
+- **誰看得到身分**：org admin 看全部；身分 admin 看自己管的，含成員名單；其他人只看到自己有的與公開的，看不到成員名單。不公開的身分對其他人一律 404。
+- 這是 portal 上的可見度。身分同步到節點之後（掛載點隔離那一期），節點上 `getent group` 看得到 `id-<key>` 與成員，和 §2.9 的群組一樣。
+
+**申請身分**
+
+- **註冊時**：表單列出 team 所屬 org 的公開身分，可以複選，也可以不選。送出時每個選了的身分各建一筆身分申請（`identity_requests`），進那個身分的 admin 的待辦（§2.10）。審核註冊的人（team admin、審核員）不決定身分。
+- 註冊被退回時，一起送出的身分申請也撤銷。身分申請可以比註冊先通過：身分屬於帳號，帳號在申請註冊時就有了。
+- **帳號頁**：已經有帳號的人也可以申請公開的身分，走同一個流程。
+- 核准時可以設到期日。退回時可以附原因，申請人會收到通知。
+
+**資源怎麼看身分**
+
+- 資源可以屬於**一個**身分（`identity_id`；NULL 是不限），由 org admin 設定。
+- 規則：資源屬於身分 X，就只有 X 的成員（未到期）拿得到、看得到；org admin 看得到也管得到。team admin、審核員、專案群組的成員都沒有例外。看不到的資源，用 id 打開一律 404。
+- 目前會用到的資源是 GPU 節點與單張 GPU（§11）。掛載點的隔離先記下設計，暫時不做（見下）。
+
+**掛載點的身分隔離（設計先記下，暫不實作）**
+
+- 一個掛載點最多屬於一個身分（`mount_points.identity_id`）。隔離單位是掛載點，不是 storage：同一個 NFS 掛載裡的 storage 之間 `mv` 是同一個檔案系統內的改名，瞬間完成；如果每個 storage 各 bind 一次，`mv` 會變成整份複製。
+- 做的時候分三層：
+  1. **網頁**：不是成員的人看不到這個掛載點，以及它上面的 storage、存放區與用量。
+  2. **NAS**：身分的 gid 同步到節點，成員是這個 team 裡帳號有這個身分的 User。NAS 上掛載點最上層的目錄改成 `root:id-<key> 0750`，`portal_nfs` 清單多一行，讓群組超過 16 個的人也進得去。這樣直接登入主機的人也擋得住。
+  3. **容器**：`GET /sync/v1/mounts?user=` 回 code-server-hub `get_mounts` 的格式，只含這個人能用的掛載點；節點上的本機路徑由 agent 回報（§11.1）。hub 現在把 `/data` 整個遞迴 bind，到時要改成非遞迴 bind `/data`（保留軟連結），再逐一 bind 能用的 NFS 掛載，hub 要多一個掛載模式。
+
+```
+GET    /orgs/{org}/identities                    # 看得到的身分：[{id, key, gid, name_zh, name_en, description, public, admin, member, expires_at}]
+POST   /orgs/{org}/identities                    # {key, name_zh, name_en, description?, public}：org admin；gid 從 org 的身分範圍分配
+PATCH  /identities/{i}                           # {name_zh?, name_en?, description?, public?}：org admin
+DELETE /identities/{i}                           # org admin；還有資源屬於它時拒絕
+PUT    /identities/{i}/admins                    # {accounts: [login]}：整份取代；org admin
+GET    /identities/{i}/members                   # [{login, display_name, expires_at, note, added_by, added_at}]：org admin、這個身分的 admin
+PUT    /identities/{i}/members/{login}           # {expires_at?, note?}：加入，或改到期日
+DELETE /identities/{i}/members/{login}
+POST   /identities/{i}/requests                  # {note?}：本人申請公開的身分
+GET    /identities/{i}/requests                  # 待審的身分申請：org admin、這個身分的 admin
+POST   /identity-requests/{r}/approve            # {expires_at?}
+POST   /identity-requests/{r}/reject             # {reason?}
+PUT    /orgs/{org}/identity-range                # {lo, hi}：org admin；不能和 org 內 team 的 range 重疊
+GET    /me                                       # 多了 identities: [{id, key, name_zh, name_en, expires_at}]
+GET    /register/{team}                          # 多了 identities: [{key, name_zh, name_en}]：只有公開的
+POST   /register/{team}                          # 多了 identities: [key]
+
+CREATE TABLE org_ranges (org_id INTEGER PRIMARY KEY REFERENCES orgs(id) ON DELETE CASCADE,
+                         lo INTEGER NOT NULL, hi INTEGER NOT NULL, CHECK (lo >= 1000 AND lo <= hi)) STRICT;
+CREATE TABLE identities (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+                         key TEXT NOT NULL,      -- ^[a-z][a-z0-9_-]{0,28}$；節點上叫 id-<key>
+                         gid INTEGER NOT NULL, name_zh TEXT NOT NULL, name_en TEXT NOT NULL,
+                         description TEXT NOT NULL DEFAULT '', public INTEGER NOT NULL DEFAULT 0,
+                         created_at INTEGER NOT NULL, UNIQUE (org_id, key), UNIQUE (org_id, gid)) STRICT;
+CREATE TABLE identity_admins (identity_id INTEGER NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
+                              account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                              PRIMARY KEY (identity_id, account_id)) STRICT;
+CREATE TABLE identity_members (identity_id INTEGER NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
+                               account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                               expires_at INTEGER, note TEXT NOT NULL DEFAULT '',
+                               added_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL, added_at INTEGER NOT NULL,
+                               PRIMARY KEY (identity_id, account_id)) STRICT;
+CREATE TABLE identity_requests (id INTEGER PRIMARY KEY,
+                                identity_id INTEGER NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
+                                account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                                registration_id INTEGER REFERENCES registration_requests(id) ON DELETE SET NULL,
+                                note TEXT NOT NULL DEFAULT '',
+                                status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','cancelled')),
+                                reason TEXT NOT NULL DEFAULT '', decided_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                                created_at INTEGER NOT NULL, decided_at INTEGER) STRICT;
+CREATE UNIQUE INDEX identity_requests_pending ON identity_requests(identity_id, account_id) WHERE status = 'pending';
 ```
 
 ---
@@ -296,9 +399,13 @@ POST /me/notifications/read                       # {ids?}：不給 ids 就是�
 | 把存放區轉給別的 group | ✅ | ✅ | ✅ | ✅（兩邊都是 owner） | | |
 | 自己 user group 的 members | | | | | | ✅（身為 owner） |
 | 改自己密碼 / ssh keys / 基本資料 | | | | | | ✅ |
+| 新增或刪除身分、指派身分 admin、把資源歸給身分（§2.11） | ✅ | ✅ | | | | |
+| 管理身分成員（身分 admin 也可以，限自己管的身分） | ✅ | ✅ | | | | |
 
 設計決策：**ranges 由 org admin 設定**（team 建立/編輯時），team admin 只能在範圍內操作——
 range 是 org 分配給 team 的資源，讓 team admin 自己改等於沒有隔離。
+
+**身分和 team admin 分開**（v0.27）：team admin 對身分沒有特權，只看得到自己身分的資源，也不能給人身分；身分的成員由各身分的 admin 管（§2.11）。
 
 角色儲存：`accounts.is_system_admin` flag + `org_admins(org_id, account_id)` +
 `team_admins(team_id, account_id)`；group owner/admins 參照 **User**（他們本來就得是 team 成員），
@@ -308,7 +415,7 @@ range 是 org 分配給 team 的資源，讓 team admin 自己改等於沒有隔
 
 權限系統採用常見的三段式（Kubernetes RBAC、雲端 IAM 都是這個形狀）：**權限**是一件可以做的事；**角色**是一組權限加上名稱；**綁定**把角色交給某個 portal 帳號，並限定在一個範圍內（目前是 team）。
 
-- **權限**（寫死在程式裡，新增功能時新增）：`users.manage`、`users.host_groups`、`groups.manage`、`groups.approve`、`registrations.decide`、`tokens.manage`、`import.run`、`audit.view`。每個需要管理權的動作對應一個權限，判斷仍然集中在 `authorize` 一處。
+- **權限**（寫死在程式裡，新增功能時新增）：`users.manage`、`users.host_groups`、`groups.manage`、`groups.approve`、`registrations.decide`、`tokens.manage`、`import.run`、`audit.view`，v0.27 起多了 `gpus.approve`（§11.2）。每個需要管理權的動作對應一個權限，判斷仍然集中在 `authorize` 一處。
 - **原有的管理員不變**：system admin、org admin、team admin 仍然記在各自的表裡，等於在自己的範圍內擁有全部權限，不需要綁定。上表（§3）對他們照舊成立。
 - **角色**是資料列（`roles`），不是寫死的 enum。內建兩個：`reviewer`（審核員：`registrations.decide`、`groups.approve`）與 `auditor`（稽核員：`audit.view`）。之後要有「只能管 user」「只能管 token」之類的角色，新增一列就行，程式不用改。
 - **綁定**（`role_bindings`）：角色、帳號、team。由 team admin 指派；角色本身不能指派角色。帳號不必是那個 team 的 user：綁了角色就看得到那個 team。
@@ -1038,7 +1145,7 @@ trigger 是保底防線——任何 bug 或手滑的 SQL 都撞不破不變量�
   （User 的 hash 拿不到明文，於下次改密碼時升級）。
 - `$y$` 相容性：需 libxcrypt（Debian 11+ / Ubuntu 20.04+ / RHEL 9 / Fedora / Arch 皆可）；
   CentOS 7、Alpine（musl）的 crypt 不認得 `$y$`——這類舊機器密碼登入會失效
-  （ssh key 不受影響），必要時見 §11 的降級開關。
+  （ssh key 不受影響），必要時見 §12 的降級開關。
 - 登入與改密碼 rate limit；改密碼要求舊密碼；admin 重設走另一權限。
 - Machine token 僅存 hash、可撤銷、稽核 last_used；一台機器一枚 token。
 - 所有寫入記 `audit_log`（誰、何時、對誰、做了什麼）。
@@ -1914,13 +2021,141 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 
 ---
 
-## 11. 後續擴充（記錄，不做）
+## 11. 資源：運算節點與 GPU（v0.27）
+
+運算節點上的 GPU 由專案申請、限時使用。portal 記錄每台節點有哪些 GPU，以及誰在什麼時段能用。容器拿到哪些 GPU 由 code-server-hub 向 portal 查；GPU 有變動時，也由 hub 決定何時重啟容器。portal 不碰容器。
+
+### 11.1 節點與 GPU
+
+- **節點就是一個 machine token**（§6.1）：每台節點本來就有自己的 token，以主機名稱命名。token 第一次回報時建立節點（`nodes`），節點屬於 token 的 team。它歸哪個身分是 org 層的設定（§2.11）。
+- **agent 回報**：`portal-agent` 同步時順便回報主機名稱、`nvidia-smi` 看到的 GPU（UUID、編號、型號、記憶體），以及本機的 NFS 掛載（本機路徑對應位址與匯出路徑，給掛載點隔離用）。有變化才送，另外每小時送一次當作心跳。
+- **GPU 以 UUID 認**：編號在重開機或換卡之後可能變，UUID 不會。網頁顯示編號，給 hub 的是 UUID。回報裡不見了的 GPU 標成「不在」，歷史申請保留。
+- **身分**（§2.11）：節點可以屬於一個身分，底下的 GPU 預設跟著它；單張 GPU 也可以另外指定。由 org admin 設定。
+- **模式**：每台節點一個，決定沒人申請的 GPU 給誰。由 org admin 設定。
+
+| 模式 | 沒人申請的 GPU | 用途 |
+|---|---|---|
+| `shared`（新節點的預設） | 所有符合身分的人都拿得到 | 等於現在 `gpuuser.json` 的 `{"*":"all"}` |
+| `mixed` | 同上；但申請生效中的 GPU 在那段時間只給申請的專案 | 開始用申請時建議用這個 |
+| `reserved` | 沒人拿得到，只有申請的專案能用 | 全面改成申請制 |
+
+- 從 `shared` 切到 `mixed`，只要還沒有生效中的申請，就沒有人會少掉 GPU。
+
+### 11.2 申請
+
+- **屬於專案**：一筆申請是「某個專案群組、某台節點、哪幾張 GPU、從何時到何時、用途」。
+- **誰能申請**：專案群組的 owner 與 admin。申請人本人必須符合那幾張 GPU 的身分。
+- **時段**：可以從現在開始，也可以排在之後。長度上限由 team 設定（`gpu_max_days`，預設 14 天）。
+- **衝突**：同一張 GPU 上，已核准的申請時段不能重疊。待審的可以重疊，核准時重新檢查，先核准的贏。
+- **狀態**：待審 → 已核准（還沒開始）→ 使用中 → 已結束；另外有退回、撤回（待審時）、提前釋出（使用中時，由專案的 owner 或 admin）。開始與結束是時間到了自動發生，不用有人操作。
+- **延長**：申請把結束時間往後延，照新申請審核；核准之前原本的結束時間不變。
+- **審核**：新權限 `gpus.approve`（§3.1）。team admin 預設有，也可以綁給審核員或另外建的角色。審核的人也要符合 GPU 的身分才看得到那筆申請（§2.11）。可以設定自動核准的門檻（`gpu_auto_approve`：最多幾張、最多幾天），預設關閉，全部要有人核准。
+- **誰拿得到**：申請使用中時，這個專案群組裡符合那張 GPU 身分的成員。同一個專案的成員共用這幾張 GPU，專案裡怎麼分由他們自己協調。
+- **刪專案群組**：還有未結束的已核准申請時拒絕（§2.5）。
+- **專案頁**只列看得到的 GPU 上的申請。
+
+某人 u 在節點 n、時間 t 拿到的 GPU：
+
+```
+生效中申請的 GPU：在 n 上、t 在時段內、u 是申請專案的成員、u 符合那張 GPU 的身分
+加上沒人申請的 GPU：shared   → n 上所有 u 符合身分、而且還在的 GPU
+                    mixed    → 同上，扣掉 t 時有生效中申請的
+                    reserved → 沒有
+鎖定或不存在的 user：沒有
+```
+
+### 11.3 給 code-server-hub 的介面
+
+code-server-hub 已經有對應的掛鉤（`/etc/code-server-hub/conf_gpu.py`）：
+
+- `get_gpus(user)`：每次啟動容器時呼叫。
+- `watch_gpus(hub)`：由 `cshub-policy-watch` 執行，長連線接收推送，存在 `/var/lib/code-server-hub/gpu-mirror.json`。有變化的人重新計算，`restart_policy` 決定寬限多久再重啟，`notify_user` 通知本人。
+
+portal 照 hub README 的長輪詢協定實作：
+
+```
+GET  /sync/v1/gpus?user=<username>             # {"gpus": ["GPU-…", …]}：單一個人，mirror 還不認得他時用
+GET  /sync/v1/gpus?wait=50[&since=<version>]   # 整份：{"version": 12, "users": {"alice": ["GPU-…"], "bob": []}}
+                                               #   沒變化：等滿 wait 秒後回 {"version": 12, "changes": {}}
+```
+
+- **回整份**：沒給 `since`，或 `since` 不是目前的版本，立刻回整份；否則最多等 `wait` 秒，一有變化就回整份。hub 的 `snapshot()` 自己比對差異，portal 不用算差異。
+- **認證**：用節點的 machine token（`Authorization: Bearer`，節點上的 `/etc/account-agent/token`，只有 root 讀得到；`conf_gpu.py` 也以 root 執行）。節點由 token 決定，不看 `host=` 參數，所以一台節點查不到別台的分配。hub README 的範例只用主機名稱，我們多帶 token。
+- **名單**：整份裡是這個 team 所有沒鎖定的 user，沒有 GPU 的給 `[]`。
+- **版本**：每台節點一個計數（`nodes.gpu_version`）。整份清單由資料庫的狀態與目前時間決定，所以在它可能改變的時候重算：team 的 serial 變了（成員、群組、申請）、身分變了、某個時段開始或結束、某人的身分到期。算出來和上次的雜湊不同才加一。server 裡的計時器在下一個時間點叫醒等待中的請求，最晚每分鐘也重算一次。
+- **portal 不碰容器**：GPU 被收回時由 hub 照 `restart_policy` 處理，建議寬限 5 分鐘讓人存 checkpoint。
+- **安裝**：節點安裝指令（`install/node.sh`）在節點上有 `/etc/code-server-hub`、而且還沒有 `conf_gpu.py` 時，放一份 portal 版的 `conf_gpu.py`（讀 agent 的設定與 token），不覆蓋已經有的。
+- **掛載**（暫不做）：`GET /sync/v1/mounts?user=` 同樣用 token，回 `get_mounts` 的格式，見 §2.11「掛載點的身分隔離」。hub 的推送目前只會讓 GPU 有變的人重算，只變了掛載的要等 hub 每 10 分鐘一次的全部重算；到時 hub 的推送要能標記「掛載變了」。
+
+### 11.4 網頁、通知與限制
+
+- **GPU 頁**（側邊欄 team 底下）：看得到的節點（照身分）與每張 GPU；每張 GPU 一列時間軸，顯示未來 14 天的申請；節點的模式與最後回報時間。
+- **專案頁**多一塊「GPU」：這個專案的申請與狀態。owner 與 admin 可以申請、延長、撤回、提前釋出。申請時選節點與 GPU，畫面標出所選時段裡哪些已經被占用。
+- **待辦**（§2.10）：有 `gpus.approve` 的人看到待審的 GPU 申請（只限自己符合身分的）；身分 admin 看到身分申請。
+- **通知**：申請被核准或退回（給申請人）；結束前 24 小時與 1 小時（給申請人與專案 owner，可以直接按延長）；已結束；身分申請的結果；身分即將到期（給本人與身分 admin）。
+- **限制**：GPU 只在容器裡受控制。主機上 `/dev/nvidia*` 是 0666，能直接登入主機的人可以用任何一張；docker 群組（§2.8）等於 root。要讓申請真的有約束力，主機登入要另外限制（§12）。
+
+```
+GET    /teams/{team}/nodes                       # 看得到的節點：[{id, hostname, seen_at, gpu_mode, identity, gpus: [{id, uuid, index, model, memory_mb, present, identity}]}]
+PATCH  /nodes/{n}                                # {gpu_mode?, identity?}：org admin
+PATCH  /gpus/{g}                                 # {identity?}：org admin；null = 跟著節點
+GET    /nodes/{n}/schedule?from=&to=             # 這段時間每張 GPU 的申請（看得到的）
+GET    /groups/{g}/gpu-requests                  # 這個專案的申請
+POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose}：專案的 owner、admin
+POST   /gpu-requests/{r}/extend                  # {end_at}：建一筆延長申請
+POST   /gpu-requests/{r}/approve                 # gpus.approve
+POST   /gpu-requests/{r}/reject                  # {reason?}
+POST   /gpu-requests/{r}/withdraw                # 待審時：申請人、專案的 owner 或 admin
+POST   /gpu-requests/{r}/release                 # 使用中時提前結束：專案的 owner 或 admin
+PATCH  /teams/{team}                             # {gpu_max_days?, gpu_auto_approve?: {gpus, days} | null}：team admin
+POST   /sync/v1/node                             # agent 回報：{hostname, gpus: [{uuid, index, model, memory_mb}], mounts: [{local, server, export}]}
+
+CREATE TABLE nodes (id INTEGER PRIMARY KEY,
+                    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                    token_id INTEGER NOT NULL UNIQUE REFERENCES machine_tokens(id) ON DELETE CASCADE,
+                    hostname TEXT NOT NULL, seen_at INTEGER,
+                    gpu_mode TEXT NOT NULL DEFAULT 'shared' CHECK (gpu_mode IN ('shared','mixed','reserved')),
+                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT,
+                    mounts TEXT NOT NULL DEFAULT '[]',            -- agent 回報的 NFS 掛載，JSON
+                    gpu_version INTEGER NOT NULL DEFAULT 0, gpu_hash TEXT NOT NULL DEFAULT '') STRICT;
+CREATE TABLE gpus (id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                   uuid TEXT NOT NULL UNIQUE, idx INTEGER NOT NULL, model TEXT NOT NULL, memory_mb INTEGER NOT NULL,
+                   present INTEGER NOT NULL DEFAULT 1,
+                   identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;   -- NULL：跟著節點
+CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,
+                           team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                           group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE RESTRICT,
+                           node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                           start_at INTEGER NOT NULL, end_at INTEGER NOT NULL CHECK (end_at > start_at),
+                           purpose TEXT NOT NULL DEFAULT '',
+                           -- 使用中、已結束不存：由 approved 與時間算出
+                           status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','withdrawn','released')),
+                           extends INTEGER REFERENCES gpu_requests(id) ON DELETE CASCADE,   -- 延長申請指向原本的
+                           requested_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                           decided_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                           reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+                           decided_at INTEGER, released_at INTEGER) STRICT;
+CREATE TABLE gpu_request_gpus (request_id INTEGER NOT NULL REFERENCES gpu_requests(id) ON DELETE CASCADE,
+                               gpu_id INTEGER NOT NULL REFERENCES gpus(id) ON DELETE CASCADE,
+                               PRIMARY KEY (request_id, gpu_id)) STRICT;
+```
+
+### 11.5 分期
+
+1. **身分**（§2.11）：org 的身分範圍、身分、身分 admin、成員與到期、身分申請（含註冊表單）、可見度、通知。
+2. **節點與 GPU**：agent 回報、GPU 頁、模式與身分、申請與審核、hub 介面與 `conf_gpu.py`、通知。
+3. **掛載點的身分隔離**（§2.11，暫不做）。
+4. **限制主機登入**（§12）。
+
+---
+
+## 12. 後續擴充（記錄，不做）
 
 - 事件推送（long-poll / webhook）取代輪詢；NSS/PAM 即時後端（SSSD 風格）。
 - per-host group 過濾、sudoers 匯出、快照簽章（server 私鑰簽、client 驗）。
 - libSQL embedded replica 做異地讀取。
 - team 級 `posix_hash_scheme` 降級開關（改生成 `$6$`），支援 CentOS 7 / musl 等
   無 yescrypt 的舊機器。
-- GPU 資源：沿用 `resources.kind` 與「歸屬 group」的模型，配額表另立，不共用 volume 樹。
+- 限制主機登入：host group 多一個 `login`，節點 sshd 用 `AllowGroups`；`/dev/nvidia*` 改成只有容器拿得到。沒有這個，GPU 申請只約束容器（§11.4）。
 - 同一目錄給多個 group 不同權限：需要 ACL，或在運算節點用 eBPF LSM 判定（NAS 端統一身分）。
 - `portal_nfs`（§10.7）改成與檔案系統無關的堆疊式檔案系統，讓同樣的規則也能套用在 NFS 以外的儲存。
