@@ -688,43 +688,6 @@ impl VolumeService {
         Ok(changed)
     }
 
-    /// Where a project's volume may go for the actor (DESIGN §2.9, §10.2): the top of each
-    /// storage, and every live volume below which more than its managers may create and
-    /// whose new volumes belong to a project by default. Places for people's own folders
-    /// (`child_owner = creator`, such as a dataset's `preprocessed`) are left out: they are
-    /// not where a project goes, and there is one more of them with every project. Only those
-    /// the actor may create in, in path order per storage.
-    pub fn project_places(cx: &Cx<'_>, actor: &Actor, team: TeamId) -> Result<Vec<(Storage, Option<Volume>)>> {
-        let scope = cx.scope(team)?;
-        let mut out = Vec::new();
-        for storage in StorageService::list(cx, actor, team)? {
-            let may = |group: Option<GroupId>, policy: ChildPolicy| {
-                authorize(actor, Action::CreateChildVolume { scope, group, policy }).is_ok()
-            };
-            if may(None, storage.child_policy) {
-                out.push((storage.clone(), None));
-            }
-            let mut below: Vec<Volume> = cx
-                .store
-                .volumes_of_storage(storage.id)?
-                .into_iter()
-                .filter(|v| {
-                    !v.is_archived()
-                        && v.group.is_some()
-                        && v.child_policy != ChildPolicy::Managers
-                        && v.child_owner == ChildOwner::Project
-                })
-                .collect();
-            below.sort_by(|a, b| a.path.cmp(&b.path));
-            for v in below {
-                if may(v.group, v.child_policy) {
-                    out.push((storage.clone(), Some(v)));
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// Every volume of the group, archived ones included.
     pub fn list_for_group(cx: &Cx<'_>, actor: &Actor, group: GroupId) -> Result<Vec<Volume>> {
         let g = cx.store.group_get(group)?;

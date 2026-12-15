@@ -2100,9 +2100,8 @@ async function projectPage({ g, d }) {
   const isUserGroup = !!g && g.kind === 'user';
   const owner = d ? d.may.edit : admin || me.owner_of.includes(g.id);
   const manager = d ? d.may.edit : owner || me.admin_of.includes(g.id);
-  const [users, templates, volumes, usage, storages] = await Promise.all([
+  const [users, volumes, usage, storages] = await Promise.all([
     !d || d.may.edit ? api('GET', `/teams/${t.id}/users`).catch(() => []) : [],
-    api('GET', '/volume-templates').catch(() => []),
     g ? api('GET', `/groups/${g.id}/volumes`) : null,
     g ? api('GET', `/groups/${g.id}/usage`).catch(() => null) : null,
     g ? api('GET', `/teams/${t.id}/storages`).catch(() => []) : null,
@@ -2138,7 +2137,7 @@ async function projectPage({ g, d }) {
         },
       })) : h('div')));
   }
-  out.push(projectVolumes({ g, d, t, volumes, storages, templates, manager }));
+  out.push(projectVolumes({ g, d, volumes, storages, manager }));
   if (usage) out.push(groupUsagePanel(g, t, usage));
   if (g && !isUserGroup) {
     const gpus = await groupGpuPanel(g, t, manager);
@@ -2293,14 +2292,8 @@ function projectMembers({ g, d, manager, dl }) {
   }, chips, add);
 }
 
-/** Where a project's volume may go for the asker, worked out by the server (§2.9). */
-async function projectPlaces(t) {
-  const list = await api('GET', `/teams/${t.id}/places`);
-  return list.map((x) => ({ storage: x.storage, volume: x.volume || null }));
-}
-
 /** The volumes: a draft's planned ones, a group's real ones; the same way to add one. */
-function projectVolumes({ g, d, t, volumes, storages, templates, manager }) {
+function projectVolumes({ g, d, volumes, storages, manager }) {
   if (d) {
     const byVolume = new Map(d.problems.filter((x) => x.volume != null).map((x) => [x.volume, x]));
     const rows = d.volumes.map((v) => {
@@ -2317,19 +2310,11 @@ function projectVolumes({ g, d, t, volumes, storages, templates, manager }) {
           }) }, tr('改名', 'Rename')),
           h('button', { class: 'small danger', type: 'button', onclick: () => act(() => api('DELETE', `/drafts/${d.id}/volumes/${v.id}`), tr('已移除', 'Removed')) }, tr('移除', 'Remove'))] : null));
     });
-    const add = d.may.edit ? h('button', { class: 'primary', type: 'button', onclick: async () => draftVolumeDialog(d, t, await projectPlaces(t), templates) }, tr('規劃存放區', 'Plan a volume')) : null;
+    const add = d.may.edit ? h('button', { class: 'primary', type: 'button', onclick: () => { creatingFor = { draft: d }; go('/browse'); } }, tr('規劃存放區', 'Plan a volume')) : null;
     return panel(tr('存放區', 'Volumes'), { flush: true, actions: add, sub: tr('專案建立時一起建立', 'Made together with the project') },
       table([tr('位置', 'Where'), tr('模板', 'Template'), tr('狀態', 'Status'), ''], rows, tr('還沒有規劃存放區。', 'No volumes planned yet.')));
   }
-  const add = manager ? [
-    h('button', { class: 'primary', type: 'button', onclick: async () => {
-      const places = await projectPlaces(t);
-      if (!places.length) return toast(tr('沒有你可以建立存放區的位置；請管理員在分類上開放「可建立下層」。', 'There is no place you may create a volume in; ask an admin to allow creating below a category.'), 'error');
-      createVolumeDialog({ t, places, groups: [g], templates, group: g, onlyGroup: true });
-    } }, tr('建立存放區', 'Create volume')),
-    h('button', { class: 'ghost small', type: 'button', title: tr('到瀏覽頁挑任何一個你能建立的位置', 'Pick any place you may create in on the browse page'),
-      onclick: () => { creatingFor = g; go('/browse'); } }, tr('其他位置…', 'Elsewhere…')),
-  ] : null;
+  const add = manager ? [h('button', { class: 'primary', type: 'button', onclick: () => { creatingFor = { group: g }; go('/browse'); } }, tr('建立存放區', 'Create volume'))] : null;
   return volumesPanel({ g, volumes, storages, add });
 }
 
@@ -2393,8 +2378,9 @@ function tabbed(key, tabs) {
   return h('div', { class: 'stack' }, nav, body);
 }
 
-// Somebody pressed "create a volume" on a project group's page: the group to preselect once
-// they have walked to the place and press "create here".
+// Somebody pressed "create a volume" on a project's page, or "plan a volume" on a draft's:
+// `{ group }` or `{ draft }`, for when they have walked to the place, level by level, and
+// press the button there. Both ways go to the same place the same way (DESIGN §2.9).
 let creatingFor = null;
 
 /**
@@ -2445,11 +2431,17 @@ function levelPanel({ t, storage, parent, groups, templates, canCreate }) {
   search.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { state.q = search.value.trim(); load(); }, 250); });
   mine.addEventListener('change', () => { state.mine = mine.checked; load(); });
   archived.addEventListener('change', () => { state.archived = archived.checked; load(); });
+  const want = creatingFor;
   const create = canCreate ? h('button', { class: 'primary', type: 'button', onclick: () => {
-    const group = creatingFor && groups.find((x) => x.id === creatingFor.id);
-    creatingFor = null;
-    createVolumeDialog({ t, places: [{ storage, volume: parent }], groups, templates, group });
-  } }, tr('在這裡建立', 'Create here')) : null;
+    const place = { storage, volume: parent };
+    const done = (path) => { creatingFor = null; go(path); };
+    if (want && want.draft) return draftVolumeDialog(want.draft, place, templates, () => done(`/drafts/${want.draft.id}`));
+    const group = want && want.group && groups.find((x) => x.id === want.group.id);
+    createVolumeDialog({ t, places: [place], groups, templates, group, onCreated: want && want.group ? (made) => {
+      toast(tr(`已建立 ${made[0].path}`, `Created ${made[0].path}`));
+      done(`/groups/${want.group.id}`);
+    } : null });
+  } }, want && want.draft ? tr('規劃在這裡', 'Plan it here') : tr('在這裡建立', 'Create here')) : null;
   load();
   return panel(parent ? tr('下層', 'Below') : tr('第一層', 'Top level'), { flush: true, actions: create,
     sub: canCreate ? null : tr('這一層沒有開放你建立；往下找有開放的分類', 'Creating is not open to you at this level; look further down for a category that is') },
@@ -2461,8 +2453,13 @@ function levelPanel({ t, storage, parent, groups, templates, canCreate }) {
 
 function creatingBanner() {
   if (!creatingFor) return null;
-  return h('p', { class: 'notice' }, tr(`正在為「${groupLabel(creatingFor)}」找位置：點進要放的分類，再按「在這裡建立」。`, `Looking for a place for "${groupLabel(creatingFor)}": open the category it belongs in, then press "Create here".`), ' ',
-    h('button', { class: 'ghost small', type: 'button', onclick: () => { creatingFor = null; refresh(); } }, tr('取消', 'Cancel')));
+  const { group, draft } = creatingFor;
+  const back = draft ? `/drafts/${draft.id}` : `/groups/${group.id}`;
+  const text = draft
+    ? tr(`正在為草稿「${groupLabel(draft)}」找位置：點進要放的分類，再按「規劃在這裡」。`, `Looking for a place for the draft "${groupLabel(draft)}": open the category it belongs in, then press "Plan it here".`)
+    : tr(`正在為「${groupLabel(group)}」找位置：點進要放的分類，再按「在這裡建立」。`, `Looking for a place for "${groupLabel(group)}": open the category it belongs in, then press "Create here".`);
+  return h('p', { class: 'notice' }, text, ' ',
+    h('button', { class: 'ghost small', type: 'button', onclick: () => { creatingFor = null; go(back); } }, tr('取消', 'Cancel')));
 }
 
 /** Every storage of the teams I can see; with only one there is nothing to choose. */
@@ -2770,15 +2767,14 @@ const templateDirs = (subs, prefix = '') => (subs || []).flatMap((x) => [prefix 
  * Creating a volume: where, whose, its name, with which template. `group` preselects whose
  * it is. The name follows the group and the template follows the place until they are typed.
  */
-function createVolumeDialog({ t, places, groups, templates, group, name, onCreated, onlyGroup = false }) {
+function createVolumeDialog({ t, places, groups, templates, group, name, onCreated }) {
   const NEW = 'new';
   const mine = myUserIn(t.id);
   const own = mine ? groups.find((x) => x.kind === 'user' && x.owner_user_id === mine.id) : null;
   const projects = groups.filter((x) => x.kind !== 'user' && x.status === 'active' && managesGroup(t, x.id));
   // Where new projects are reviewed, one cannot be made and used in the same breath.
   const reviewed = t.group_approval && !teamAdmin(t);
-  // From a project's own page the volume is that project's.
-  const groupOptions = onlyGroup && group ? [[group.id, groupLabel(group)]] : [
+  const groupOptions = [
     ...(own ? [[own.id, tr(`我自己（${own.name}）`, `Myself (${own.name})`)]] : []),
     ...projects.map((x) => [x.id, groupLabel(x)]),
     ...(reviewed ? [] : [[NEW, tr('＋ 建立新的專案群組…', '+ New project group…')]]),
@@ -2893,47 +2889,41 @@ const PROBLEM = {
   volume_twice: tr('同一個位置規劃了兩次', 'planned twice'),
 };
 
-function draftVolumeDialog(d, t, places, templates) {
-  if (!places.length) {
-    toast(tr('沒有你可以建立存放區的位置；請管理員在分類上開放「可建立下層」。', 'There is no place you may create a volume in; ask an admin to allow creating below a category.'), 'error');
-    return;
-  }
-  const defaultTemplate = (place) => {
-    const at = place.volume || place.storage;
-    return at.child_policy !== 'managers' && templates.some((x) => x.key === at.child_template) ? at.child_template : '';
-  };
+/** A volume for a draft, at the place picked level by level; made when the project is. */
+function draftVolumeDialog(d, place, templates, onAdded) {
+  const at = place.volume || place.storage;
   const preview = h('div', { class: 'secret' }, '—');
   const dlg = formDialog({
     title: tr('規劃存放區', 'Plan a volume'), columns: 1, submitText: tr('加入草稿', 'Add to the draft'),
+    intro: tr(`草稿「${groupLabel(d)}」的存放區，規劃在 ${placeLabel(place)} 底下；專案建立時一起建立。`,
+      `A volume of the draft "${groupLabel(d)}", planned in ${placeLabel(place)}; it is made together with the project.`),
     fields: [
-      { name: 'place', label: tr('位置', 'Where'), type: 'select', wide: true, value: 0, options: places.map((x, i) => [i, placeLabel(x)]) },
       { name: 'name', label: tr('名稱', 'Name'), required: true, wide: true, value: defaultVolumeName(d) },
-      { name: 'template', label: tr('模板', 'Template'), type: 'select', wide: true, value: defaultTemplate(places[0]),
+      { name: 'template', label: tr('模板', 'Template'), type: 'select', wide: true,
+        value: at.child_policy !== 'managers' && templates.some((x) => x.key === at.child_template) ? at.child_template : '',
         options: [['', tr('不用模板', 'No template')], ...templates.map((x) => [x.key, x.name])] },
     ],
     onSubmit: async (f) => {
-      const place = places[Number(f.place || 0)];
       const body = { name: f.name, template: f.template };
       if (place.volume) body.parent = place.volume.id; else body.storage = place.storage.id;
       await api('POST', `/drafts/${d.id}/volumes`, body);
-      await refresh();
+      toast(tr(`已規劃 ${placeLabel(place)}${f.name}`, `Planned ${placeLabel(place)}${f.name}`));
+      onAdded();
     },
   });
   const form = dlg.querySelector('form');
   const el = form.elements;
-  let template = false;
-  el.template.addEventListener('input', () => { template = true; });
-  const sync = (changed) => {
-    const place = places[Number(el.place.value)];
-    if (changed === 'place' && !template) el.template.value = defaultTemplate(place);
+  const sync = () => {
     const tpl = templates.find((x) => x.key === el.template.value);
     const dirs = tpl ? templateDirs(tpl.subs) : [];
     preview.textContent = nfsTarget(place.storage, `${place.volume ? place.volume.path + '/' : ''}${el.name.value.trim() || '…'}`)
       + (dirs.length ? tr(`\n連同：${dirs.join('、')}`, `\nWith: ${dirs.join(', ')}`) : '');
   };
   form.querySelector('.form-error').before(h('label', { class: 'field' }, h('span', null, tr('NAS 上的位置', 'Location on the NAS')), preview));
-  form.addEventListener('input', (ev) => sync(ev.target.name));
-  sync('place');
+  form.addEventListener('input', sync);
+  sync();
+  el.name.focus();
+  el.name.select();
 }
 
 // ---- volume ----------------------------------------------------------------------------

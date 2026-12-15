@@ -346,18 +346,6 @@ pub struct BrowseQuery {
 }
 
 /// One level of a storage, or a search through it, a page at a time (§10.9).
-/// Where a project's volume may go for the asker (the draft and project pages, §2.9).
-pub async fn places(State(app): State<AppRef>, headers: HeaderMap, Path(team): Path<i64>) -> Api {
-    app.read_as(&headers, move |cx, who| {
-        let list = VolumeService::project_places(cx, &who.actor, TeamId(team))?;
-        Ok(Json(json!(list
-            .iter()
-            .map(|(s, v)| json!({ "storage": views::storage(s), "volume": v.as_ref().map(views::volume) }))
-            .collect::<Vec<_>>())))
-    })
-    .await
-}
-
 pub async fn volume_list(
     State(app): State<AppRef>,
     headers: HeaderMap,

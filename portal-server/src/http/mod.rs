@@ -469,7 +469,6 @@ fn management() -> Router<AppRef> {
         )
         .route("/storages/{storage}/tokens", post(storage::storage_token))
         .route("/teams/{team}/mounts", get(storage::mounts).post(storage::mount_add))
-        .route("/teams/{team}/places", get(storage::places))
         .route(
             "/mounts/{mount}",
             axum::routing::delete(storage::mount_remove).patch(access::mount_update),
