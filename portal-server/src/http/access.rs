@@ -401,7 +401,7 @@ fn node(v: &NodeView) -> Value {
             "id": g.gpu.id.0, "uuid": g.gpu.uuid, "index": g.gpu.index, "model": g.gpu.model,
             "memory_mb": g.gpu.memory_mb, "present": g.gpu.present,
             "identity": g.identity.as_ref().map(identity_ref), "own_identity": g.gpu.identity.is_some(),
-            "may_edit": g.may_edit,
+            "service": g.gpu.service, "may_edit": g.may_edit,
         })).collect::<Vec<_>>(),
     })
 }
@@ -480,8 +480,12 @@ pub async fn node_update(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GpuReq {
-    /// `null`: follow the node.
-    identity: Option<i64>,
+    /// `null`: follow the node; left out: unchanged.
+    #[serde(default, deserialize_with = "nullable")]
+    identity: Option<Option<i64>>,
+    /// What runs on it, to keep it for a service; `null` or "": give it out again.
+    #[serde(default, deserialize_with = "nullable")]
+    service: Option<Option<String>>,
 }
 
 pub async fn gpu_update(
@@ -491,7 +495,13 @@ pub async fn gpu_update(
     Body(req): Body<GpuReq>,
 ) -> Api<StatusCode> {
     app.write_as(&headers, move |cx, who| {
-        GpuService::set_gpu(cx, &who.actor, GpuId(id), req.identity.map(IdentityId))?;
+        GpuService::set_gpu(
+            cx,
+            &who.actor,
+            GpuId(id),
+            req.identity.map(|i| i.map(IdentityId)),
+            req.service,
+        )?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await

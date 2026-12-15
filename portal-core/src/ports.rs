@@ -513,6 +513,7 @@ pub trait Store {
     /// Adds GPUs seen for the first time, refreshes the rest, marks those missing absent.
     fn gpus_sync(&mut self, node: NodeId, seen: &[portal_types::access::ReportedGpu]) -> Result<()>;
     fn gpu_set_identity(&mut self, id: GpuId, identity: Option<IdentityId>) -> Result<()>;
+    fn gpu_set_service(&mut self, id: GpuId, service: Option<&str>) -> Result<()>;
     fn gpu_request_insert(&mut self, r: &GpuRequest) -> Result<GpuRequestId>;
     fn gpu_request_get(&self, id: GpuRequestId) -> Result<GpuRequest>;
     fn gpu_request_update(&mut self, r: &GpuRequest) -> Result<()>;

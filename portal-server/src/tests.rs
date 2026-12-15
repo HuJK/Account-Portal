@@ -6402,3 +6402,113 @@ async fn default_identity_is_everybody() {
     let snap = t.get("/sync/v1/snapshot", &node01).await.ok().body;
     assert!(snap.get("machines").is_none());
 }
+
+/// A GPU kept for a service (§11.1): out of the node's plan, so no container gets it, and
+/// nobody can ask for it; one a project has been approved for is not taken from it.
+#[tokio::test]
+async fn gpu_kept_for_a_service() {
+    use portal_types::access::AccessPlan;
+    let t = T::new().await;
+    let (org, team) = t.team().await;
+    let (_, alice) = t.member(team, "alice").await;
+    let (phd, _) = identities(&t, org).await;
+    t.put(&format!("/api/v1/identities/{phd}/members/alice"), &t.root, json!({}))
+        .await
+        .is(204);
+    let node01 = t.machine_token(team, "node01").await;
+    let gpu = |i: u32| json!({ "uuid": format!("GPU-{i}"), "index": i, "model": "Tesla P40", "memory_mb": 23040 });
+    t.post(
+        "/sync/v1/node",
+        &node01,
+        json!({ "hostname": "node01", "gpus": [gpu(0), gpu(1), gpu(2)] }),
+    )
+    .await
+    .is(204);
+    let nodes = t.get(&format!("/api/v1/teams/{team}/nodes"), &t.root).await.ok().body;
+    let node = nodes["nodes"][0]["id"].as_i64().unwrap();
+    let gpus: Vec<i64> = nodes["nodes"][0]["gpus"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["id"].as_i64().unwrap())
+        .collect();
+    let plan =
+        || async { serde_json::from_value::<AccessPlan>(t.get("/sync/v1/access", &node01).await.ok().body).unwrap() };
+    let uuids = |p: &AccessPlan| p.gpus.iter().map(|g| g.uuid.clone()).collect::<Vec<_>>();
+    assert_eq!(uuids(&plan().await), ["GPU-0", "GPU-1", "GPU-2"]);
+
+    // a project has GPU 1 for an hour
+    let g = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &alice,
+            json!({ "name": "speech" }),
+        )
+        .await
+        .ok()
+        .id();
+    let now = unix_now();
+    let asks = format!("/api/v1/groups/{g}/gpu-requests");
+    let body =
+        |id: i64| json!({ "node": node, "gpus": [id], "start_at": now, "end_at": now + 3600, "purpose": "training" });
+    let r = t.post(&asks, &alice, body(gpus[1])).await.is(201).id();
+    let pending = t.post(&asks, &alice, body(gpus[0])).await.is(201).id();
+    t.post(&format!("/api/v1/gpu-requests/{r}/approve"), &t.root, json!({}))
+        .await
+        .is(204);
+
+    // GPU 0 is kept: a member cannot, the identity stays, and it leaves the plan
+    t.patch(
+        &format!("/api/v1/gpus/{}", gpus[0]),
+        &alice,
+        json!({ "service": "Atayal ASR" }),
+    )
+    .await
+    .is(403);
+    t.patch(
+        &format!("/api/v1/gpus/{}", gpus[0]),
+        &t.root,
+        json!({ "identity": phd }),
+    )
+    .await
+    .is(204);
+    t.patch(
+        &format!("/api/v1/gpus/{}", gpus[0]),
+        &t.root,
+        json!({ "service": " Atayal ASR " }),
+    )
+    .await
+    .is(204);
+    let seen = t.get(&format!("/api/v1/teams/{team}/nodes"), &t.root).await.ok().body;
+    assert_eq!(seen["nodes"][0]["gpus"][0]["service"], "Atayal ASR");
+    assert_eq!(seen["nodes"][0]["gpus"][0]["own_identity"], true);
+    let p = plan().await;
+    assert_eq!(uuids(&p), ["GPU-1", "GPU-2"]);
+    assert!(p
+        .gpus_at(now + 60)
+        .values()
+        .all(|list| !list.contains(&"GPU-0".to_string())));
+    // nobody asks for it, and what was asked before is not approved
+    t.post(&asks, &alice, body(gpus[0])).await.is(409);
+    t.post(&format!("/api/v1/gpu-requests/{pending}/approve"), &t.root, json!({}))
+        .await
+        .is(409);
+    // GPU 1 is the project's until its time is up
+    t.patch(
+        &format!("/api/v1/gpus/{}", gpus[1]),
+        &t.root,
+        json!({ "service": "Hakka ASR" }),
+    )
+    .await
+    .is(409);
+
+    // given out again
+    t.patch(
+        &format!("/api/v1/gpus/{}", gpus[0]),
+        &t.root,
+        json!({ "service": null }),
+    )
+    .await
+    .is(204);
+    assert_eq!(uuids(&plan().await), ["GPU-0", "GPU-1", "GPU-2"]);
+}

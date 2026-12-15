@@ -67,6 +67,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0024_default_identity",
         include_str!("../migrations/0024_default_identity.sql"),
     ),
+    ("0025_gpu_service", include_str!("../migrations/0025_gpu_service.sql")),
 ];
 
 /// Read connections kept around; more are opened on demand and dropped afterwards.

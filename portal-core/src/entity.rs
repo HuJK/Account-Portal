@@ -659,6 +659,9 @@ pub struct Gpu {
     pub present: bool,
     /// Its own identity; `None`: the node's.
     pub identity: Option<IdentityId>,
+    /// Kept for a service (what runs on it): given to nobody and not to be asked for
+    /// (DESIGN §11.1). `None`: given out as the node's mode says.
+    pub service: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

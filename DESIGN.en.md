@@ -2349,6 +2349,7 @@ Projects ask for the GPUs of compute nodes and use them for a set time. The port
 | `reserved` | nobody; only projects that asked get GPUs | requests only |
 
 - Going from `shared` to `mixed` takes no GPU from anybody as long as no request is active.
+- **Kept for a service** (v0.27): a single GPU can be kept for a service that runs on the node (an ASR or a TTS in docker, say), with a note of which. A kept GPU is left out of the node's `AccessPlan`, so whatever the node's mode and whichever version its agent is, nobody's container gets it; it cannot be asked for either, and pending requests for it are not approved. While an approved request that has not ended is on it, it cannot be kept: release it or wait for it to end. Who may set it is the same as for a single GPU's identity.
 - **Who may change them** (the mode, the node's identity, a single GPU's identity): the org admin, and team admins of the node's team who hold that identity.
   - A single GPU: the team admin must hold the GPU's current identity; a GPU with no identity can be changed by any team admin of that team.
   - A whole node (mode, the node's identity): the team admin must be able to see every GPU on the node, since the change touches all of them.
@@ -2433,7 +2434,7 @@ GET    /teams/{team}/nodes                       # the nodes one may see: {nodes
                                                  #   gpus: [{id, uuid, index, model, memory_mb, present, identity, own_identity, may_edit}]}],
                                                  #   max_days, auto: {gpus, days} | null}
 PATCH  /nodes/{n}                                # {gpu_mode?, identity?}: org admin, or a team admin who sees the whole node (§11.1)
-PATCH  /gpus/{g}                                 # {identity}: org admin, or a team admin who holds the GPU's identity; null = follow the node
+PATCH  /gpus/{g}                                 # {identity?, service?}: org admin, or a team admin who holds the GPU's identity; identity null = follow the node; service = the service it is kept for, null = not kept
 GET    /nodes/{n}/schedule?from=&to=             # {from, to, requests: [...], now: {username: [uuid]}}: now and 14 days on by default; what one may see
 PUT    /teams/{team}/gpu-settings                # {max_days?, auto?: {gpus, days} | null}: team admin
 GET    /groups/{g}/gpu-requests                  # the project's requests: [{id, node, group, gpus: [{id, index}], start_at, end_at, purpose,
@@ -2459,7 +2460,8 @@ CREATE TABLE nodes (id INTEGER PRIMARY KEY,
 CREATE TABLE gpus (id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
                    uuid TEXT NOT NULL UNIQUE, idx INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '',
                    memory_mb INTEGER NOT NULL DEFAULT 0, present INTEGER NOT NULL DEFAULT 1,
-                   identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;   -- NULL: follow the node
+                   identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT,   -- NULL: follow the node
+                   service TEXT) STRICT;                                   -- the service it is kept for; NULL: as the node's mode says
 CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,
                            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
                            group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,  -- live ones block in the service

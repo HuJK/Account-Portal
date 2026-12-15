@@ -4177,7 +4177,7 @@ function gpuTimeline(node, sched) {
       return h('a', { class: 'tl-bar' + (r.state === 'pending' ? ' pending' : ''), href: r.group ? `#/groups/${r.group.id}` : null,
         vars: { '--l': left, '--w': width }, title: `${label} · ${gpuWhen(r)}${r.state === 'pending' ? ' · ' + tr('等待審核', 'pending') : ''}` }, label);
     });
-    return h('div', { class: 'tl-row' }, h('div', { class: 'tl-label' }, `GPU ${g.index}`), h('div', { class: 'tl-track' }, ...bars));
+    return h('div', { class: 'tl-row' }, h('div', { class: 'tl-label', title: g.service || null }, `GPU ${g.index}`, g.service ? h('small', null, tr(' 服務', ' service')) : null), h('div', { class: 'tl-track' }, ...bars));
   });
   if (!rows.length) return null;
   return h('div', { class: 'timeline' },
@@ -4235,13 +4235,20 @@ async function teamGpus(t, admin) {
         h('td', { class: 'num' }, g.memory_mb ? `${Math.round(g.memory_mb / 1024)} GB` : '—'),
         h('td', null, identBadge(g.identity || r.default_identity) || '—',
           g.identity && !g.own_identity ? h('div', { class: 'muted small' }, tr('跟著節點', 'from the node')) : null),
-        h('td', null, g.present ? tr(`${holders} 人`, `${holders} ${holders === 1 ? 'person' : 'people'}`) : badge(tr('不在', 'absent'), 'danger')),
+        h('td', null, !g.present ? badge(tr('不在', 'absent'), 'danger')
+          : g.service ? [badge(tr('保留給服務', 'kept for a service'), 'warn'), h('div', { class: 'muted small' }, g.service)]
+            : tr(`${holders} 人`, `${holders} ${holders === 1 ? 'person' : 'people'}`)),
         h('td', { class: 'actions' }, g.may_edit ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
-          title: tr(`GPU ${g.index} 的身分`, `Identity of GPU ${g.index}`), columns: 1,
-          fields: [{ name: 'identity', label: tr('身分', 'Identity'), type: 'select', value: g.own_identity && g.identity ? String(g.identity.id) : '',
-            options: [['', tr('跟著節點', 'follow the node')], ...idents.identities.filter((i) => orgAdminHere || i.member).map((i) => [String(i.id), identName(i)])], wide: true }],
-          onSubmit: (v) => act(() => api('PATCH', `/gpus/${g.id}`, { identity: v.identity ? Number(v.identity) : null }), tr('已儲存', 'Saved')),
-        }) }, tr('身分', 'Identity')) : null));
+          title: tr(`GPU ${g.index} 的設定`, `Settings of GPU ${g.index}`), columns: 1,
+          fields: [
+            { name: 'identity', label: tr('身分', 'Identity'), type: 'select', value: g.own_identity && g.identity ? String(g.identity.id) : '',
+              options: [['', tr('跟著節點', 'follow the node')], ...idents.identities.filter((i) => orgAdminHere || i.member).map((i) => [String(i.id), identName(i)])], wide: true },
+            { name: 'service', label: tr('保留給服務', 'Keep for a service'), value: g.service || '', wide: true, placeholder: tr('例：泰雅 ASR、客語 ASR', 'e.g. Atayal ASR, Hakka ASR'),
+              hint: tr('填了就不給任何人的容器、也不能申請，寫上在上面跑的服務；留空表示照節點的模式給出去。已經核准、還沒結束的申請要先釋出',
+                'When filled in, no one\'s container gets it and it cannot be asked for; say which service runs on it. Empty: given out as the node\'s mode says. An approved request that has not ended has to be released first') },
+          ],
+          onSubmit: (v) => act(() => api('PATCH', `/gpus/${g.id}`, { identity: v.identity ? Number(v.identity) : null, service: v.service.trim() || null }), tr('已儲存', 'Saved')),
+        }) }, tr('設定', 'Settings')) : null));
     });
     out.push(panel(n.hostname, { flush: true, actions: edit,
       sub: [badge(GPU_MODE_SHORT[n.gpu_mode], 'accent'), ' ', identBadge(n.identity || r.default_identity), ' ',
@@ -4292,9 +4299,10 @@ async function gpuAskDialog(g, t) {
   const busy = h('div', { class: 'muted small' });
   const draw = async () => {
     const n = nodes.find((x) => String(x.id) === nodeSel.value);
-    boxes.replaceChildren(...n.gpus.filter((x) => x.present).map((x) => h('label', { class: 'check' },
-      h('input', { type: 'checkbox', name: 'gpu', value: x.id }),
-      h('span', null, `GPU ${x.index}`, h('small', null, `${x.model || ''}${x.identity ? ' · ' + identName(x.identity) : ''}`)))));
+    // One kept for a service is shown, so nobody wonders where it went, but cannot be picked.
+    boxes.replaceChildren(...n.gpus.filter((x) => x.present).map((x) => h('label', { class: 'check', title: x.service || null },
+      h('input', { type: 'checkbox', name: 'gpu', value: x.id, disabled: !!x.service }),
+      h('span', null, `GPU ${x.index}`, h('small', null, x.service ? tr(' · 保留給服務', ' · kept for a service') : `${x.model || ''}${x.identity ? ' · ' + identName(x.identity) : ''}`)))));
     const s = await api('GET', `/nodes/${n.id}/schedule`).catch(() => null);
     busy.replaceChildren(s && s.requests.length ? tr('已經有的申請：', 'Already asked for: ') : '',
       ...(s ? s.requests.map((x) => h('div', null, `GPU ${x.gpus.map((y) => y.index).join(',')} · ${gpuWhen(x)}${x.state === 'pending' ? ' · ' + tr('等待審核', 'pending') : ''}`)) : []));

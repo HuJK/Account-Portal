@@ -168,7 +168,9 @@ impl GpuService {
                 .store
                 .gpus_of_node(node.id)?
                 .into_iter()
-                .filter(|g| g.present)
+                // One kept for a service is nobody's: not in the plan at all, so that agents
+                // of any version leave it alone (§11.1).
+                .filter(|g| g.present && g.service.is_none())
                 .collect();
             let uuid: BTreeMap<GpuId, String> = gpus.iter().map(|g| (g.id, g.uuid.clone())).collect();
             for g in &gpus {
@@ -324,9 +326,16 @@ impl GpuService {
         Self::node(cx, actor, id)
     }
 
-    /// The identity of one GPU (`None`: follow the node): the org admin, or a team admin
-    /// whose identities fit the GPU.
-    pub fn set_gpu(cx: &mut Cx<'_>, actor: &Actor, id: GpuId, identity: Option<IdentityId>) -> Result<()> {
+    /// One GPU's identity (`Some(None)`: follow the node) and whether it is kept for a
+    /// service (`Some(None)`: not any more): the org admin, or a team admin whose identities
+    /// fit the GPU. A GPU with an approved request that has not ended cannot be kept.
+    pub fn set_gpu(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        id: GpuId,
+        identity: Option<Option<IdentityId>>,
+        service: Option<Option<String>>,
+    ) -> Result<()> {
         let gpu = cx.store.gpu_get(id)?;
         let view = Self::node(cx, actor, gpu.node)?;
         let Some(g) = view.gpus.iter().find(|g| g.gpu.id == id) else {
@@ -336,14 +345,37 @@ impl GpuService {
             return Err(DomainError::Forbidden);
         }
         let scope = Self::scope_of(cx, &view.node)?;
-        Self::check_target(cx, actor, scope, identity)?;
-        cx.store.gpu_set_identity(id, identity)?;
+        if let Some(identity) = identity {
+            Self::check_target(cx, actor, scope, identity)?;
+            cx.store.gpu_set_identity(id, identity)?;
+        }
+        let service = match service {
+            None => gpu.service.clone(),
+            Some(s) => {
+                let s = s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                if let Some(text) = &s {
+                    check_text("service", text, 200)?;
+                    if gpu.service.is_none() {
+                        let live = Self::clashes(cx, gpu.node, &[id], cx.now, i64::MAX, None)?;
+                        if !live.is_empty() {
+                            return conflict(format!(
+                                "approved for a project first: {}; release or wait for it",
+                                Self::clash_text(cx, &live)?
+                            ));
+                        }
+                    }
+                }
+                cx.store.gpu_set_service(id, s.as_deref())?;
+                s
+            }
+        };
+        let now = cx.store.gpu_get(id)?;
         cx.audit(
             actor,
             AuditScope::Team(scope),
             "gpu.update",
             format!("node:{}/gpu:{}", view.node.hostname, gpu.index),
-            json!({ "uuid": gpu.uuid, "identity": identity.map(|i| i.0) }),
+            json!({ "uuid": gpu.uuid, "identity": now.identity.map(|i| i.0), "service": service }),
         )
     }
 
@@ -416,6 +448,9 @@ impl GpuService {
             };
             if !v.gpu.present {
                 return conflict(format!("GPU {} is not on {} any more", v.gpu.index, view.node.hostname));
+            }
+            if let Some(s) = &v.gpu.service {
+                return conflict(format!("GPU {} is kept for a service ({s})", v.gpu.index));
             }
             if !gpus.contains(id) {
                 gpus.push(*id);
@@ -568,6 +603,9 @@ impl GpuService {
             let gpu = cx.store.gpu_get(*g)?;
             if !gpu.present || gpu.node != r.node {
                 return conflict(format!("GPU {} is not on the node any more", gpu.index));
+            }
+            if let Some(s) = &gpu.service {
+                return conflict(format!("GPU {} is kept for a service ({s})", gpu.index));
             }
         }
         let kept = match r.extends {
