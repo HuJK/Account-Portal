@@ -50,6 +50,8 @@ pub struct IdentityView {
 /// What the account page shows: one's identities and requests, and what one may ask for.
 #[derive(Debug, Clone)]
 pub struct MyIdentities {
+    /// The identities whose members one manages.
+    pub managed: Vec<Identity>,
     pub held: Vec<(Identity, IdentityMember)>,
     pub requests: Vec<(Identity, IdentityRequest)>,
     /// Public identities of the orgs one is in that one does not hold or wait for.
@@ -607,6 +609,7 @@ impl IdentityService {
     pub fn mine(cx: &Cx<'_>, actor: &Actor) -> Result<MyIdentities> {
         let Some(account) = actor.account_id else {
             return Ok(MyIdentities {
+                managed: Vec::new(),
                 held: Vec::new(),
                 requests: Vec::new(),
                 open: Vec::new(),
@@ -640,7 +643,16 @@ impl IdentityService {
                 }
             }
         }
-        Ok(MyIdentities { held, requests, open })
+        let mut managed = Vec::new();
+        for id in &actor.identity_admin_of {
+            managed.push(Self::load(cx, *id)?);
+        }
+        Ok(MyIdentities {
+            managed,
+            held,
+            requests,
+            open,
+        })
     }
 
     /// Tells people whose membership ends within [`WARN_BEFORE`], and the identity's admins.
@@ -670,7 +682,7 @@ impl IdentityService {
                             kind: "identity.member_ending",
                             team: None,
                             data: data.clone(),
-                            link: format!("/orgs/{}/identities", i.org_id.0),
+                            link: format!("/identities/{}", i.id.0),
                         },
                     )?;
                 }

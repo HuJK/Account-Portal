@@ -310,6 +310,7 @@ pub async fn mine(State(app): State<AppRef>, headers: HeaderMap) -> Api {
     app.read_as(&headers, move |cx, who| {
         let m = IdentityService::mine(cx, &who.actor)?;
         Ok(Json(json!({
+            "managed": m.managed.iter().map(identity_ref).collect::<Vec<_>>(),
             "held": m.held.iter().map(|(i, x)| {
                 let mut v = identity_ref(i);
                 v["expires_at"] = json!(x.expires_at);

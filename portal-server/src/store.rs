@@ -2328,6 +2328,14 @@ impl Store for SqliteStore<'_> {
             id.0,
         )
     }
+    fn node_set_token(&mut self, id: NodeId, token: TokenId) -> Result<()> {
+        self.exec_one(
+            "UPDATE nodes SET token_id = ?2 WHERE id = ?1",
+            params![id.0, token.0],
+            "node",
+            id.0,
+        )
+    }
     fn node_get(&self, id: NodeId) -> Result<Node> {
         self.one(&format!("SELECT {NODE} FROM nodes WHERE id = ?1"), [id.0], node)
             .map_err(missing("node", id.0))

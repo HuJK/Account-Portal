@@ -6136,11 +6136,24 @@ async fn gpus_requests_and_the_node_plan() {
         .await
         .is(422);
 
+    // the same machine installed again, with a new token, keeps its node and settings
+    let again = t.machine_token(team, "node01-new").await;
+    t.post(
+        "/sync/v1/node",
+        &again,
+        json!({ "hostname": "node01", "gpus": [gpu(0), gpu(1), gpu(2)] }),
+    )
+    .await
+    .is(204);
+    let nodes = t.get(&format!("/api/v1/teams/{team}/nodes"), &tad).await.ok().body;
+    assert_eq!(nodes["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(nodes["nodes"][0]["gpu_mode"], "mixed");
+
     // the agent's watch tells it when the plan changed
-    let r = t.get("/sync/v1/access", &node01).await.ok();
+    let r = t.get("/sync/v1/access", &again).await.ok();
     let tag = r.headers[ETAG].to_str().unwrap().trim_matches('"').to_string();
     let w = t
-        .get(&format!("/sync/v1/watch?accounts=x&nodes=y&access={tag}"), &node01)
+        .get(&format!("/sync/v1/watch?accounts=x&nodes=y&access={tag}"), &again)
         .await
         .ok();
     assert_eq!(w.body["access"], tag);

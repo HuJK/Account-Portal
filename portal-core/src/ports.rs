@@ -489,6 +489,8 @@ pub trait Store {
     fn node_of_token(&self, token: TokenId) -> Result<Option<Node>>;
     fn node_insert(&mut self, team: TeamId, token: TokenId, hostname: &str, now: i64) -> Result<NodeId>;
     fn node_seen(&mut self, id: NodeId, hostname: &str, now: i64) -> Result<()>;
+    /// A reinstalled machine with a new token keeps its node.
+    fn node_set_token(&mut self, id: NodeId, token: TokenId) -> Result<()>;
     fn node_get(&self, id: NodeId) -> Result<Node>;
     fn node_list(&self, team: TeamId) -> Result<Vec<Node>>;
     fn node_update(&mut self, node: &Node) -> Result<()>;

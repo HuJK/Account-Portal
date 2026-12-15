@@ -445,7 +445,7 @@ const ROLE_NAME = { reviewer: tr('審核員', 'Reviewer'), auditor: tr('稽核�
 const ROLE_NOTE = { reviewer: tr('審核註冊申請與新專案群組的申請。', 'Decides registration requests and requests for new project groups.'), auditor: tr('可以看這個 team 的稽核紀錄。', 'Reads the team\'s audit log.') };
 const PERMISSION = { 'users.manage': tr('管理 user', 'manage users'), 'users.host_groups': tr('設定 docker / sudo', 'set docker / sudo'), 'groups.manage': tr('管理專案群組與存放區', 'manage project groups and volumes'),
   'groups.approve': tr('審核新專案群組', 'approve new project groups'), 'registrations.decide': tr('審核註冊', 'decide registrations'), 'tokens.manage': tr('管理機器 token', 'manage machine tokens'),
-  'import.run': tr('批量匯入', 'bulk import'), 'audit.view': tr('看稽核紀錄', 'read the audit log') };
+  'import.run': tr('批量匯入', 'bulk import'), 'audit.view': tr('看稽核紀錄', 'read the audit log'), 'gpus.approve': tr('審核 GPU 申請', 'approve GPU requests') };
 
 async function team(id) {
   if (!teamCache.has(id)) teamCache.set(id, await api('GET', `/teams/${id}`));
@@ -488,8 +488,9 @@ const routes = [
   [/^\/todo$/, pageTodo],
   [/^\/orgs$/, pageOrgs],
   [/^\/orgs\/(\d+)$/, pageOrg],
+  [/^\/identities\/(\d+)$/, pageIdentity],
   [/^\/teams\/(\d+)\/users\/(\d+)$/, pageUser],
-  [/^\/teams\/(\d+)(?:\/(users|groups|usage|storages|tokens|import|registrations|settings|audit))?$/, pageTeam],
+  [/^\/teams\/(\d+)(?:\/(users|groups|gpus|usage|storages|tokens|import|registrations|settings|audit))?$/, pageTeam],
   [/^\/groups\/(\d+)$/, pageGroup],
   [/^\/drafts\/(\d+)$/, pageDraft],
   [/^\/quotas\/(\d+)$/, pageQuotas],
@@ -596,8 +597,8 @@ function showLogin() {
 // ---- notifications and to do (DESIGN §2.10) ----------------------------------------------
 
 /** Whether the asker decides on anything: registrations or project groups, in some team. */
-const mayDecide = () => isSys() || me.org_admin_of.length > 0 || me.team_admin_of.length > 0
-  || Object.values(me.team_perms || {}).some((ps) => ps.includes('registrations.decide') || ps.includes('groups.approve'));
+const mayDecide = () => isSys() || me.org_admin_of.length > 0 || me.team_admin_of.length > 0 || (me.identity_admin_of || []).length > 0
+  || Object.values(me.team_perms || {}).some((ps) => ps.includes('registrations.decide') || ps.includes('groups.approve') || ps.includes('gpus.approve'));
 /** The sidebar's two numbers, asked for on every page and once a minute. */
 const badgeCounts = { unread: 0, todo: 0 };
 let badgeTimer = null;
@@ -639,10 +640,28 @@ function noticeText(n) {
       const more = n.kind === 'job.failed' && (d.message || d.problems) ? `：${d.message || tr(`${d.problems} 個問題`, `${d.problems} problems`)}` : '';
       return `${what} ${how}${more}`;
     }
+    case 'identity.added': return tr(`${d.by || '管理員'} 給了你身分「${d.name_zh}」${d.expires_at ? `，到 ${fmtTime(d.expires_at)}` : ''}`,
+      `${d.by || 'An admin'} gave you the identity "${d.name_en}"${d.expires_at ? `, until ${fmtTime(d.expires_at)}` : ''}`);
+    case 'identity.removed': return tr(`${d.by || '管理員'} 拿掉了你的身分「${d.name_zh}」`, `${d.by || 'An admin'} took the identity "${d.name_en}" from you`);
+    case 'identity.approved': return tr(`你申請的身分「${d.name_zh}」通過了${d.expires_at ? `，到 ${fmtTime(d.expires_at)}` : ''}`,
+      `Your request for the identity "${d.name_en}" was approved${d.expires_at ? `, until ${fmtTime(d.expires_at)}` : ''}`);
+    case 'identity.rejected': return tr(`你申請的身分「${d.name_zh}」沒有通過${d.reason ? `：${d.reason}` : ''}`, `Your request for the identity "${d.name_en}" was not approved${d.reason ? `: ${d.reason}` : ''}`);
+    case 'identity.ending': return tr(`你的身分「${d.name_zh}」將在 ${fmtTime(d.expires_at)} 到期`, `Your identity "${d.name_en}" ends on ${fmtTime(d.expires_at)}`);
+    case 'identity.member_ending': return tr(`${d.login} 的身分「${d.name_zh}」將在 ${fmtTime(d.expires_at)} 到期`, `${d.login}'s identity "${d.name_en}" ends on ${fmtTime(d.expires_at)}`);
+    case 'gpu.approved': case 'gpu.rejected': case 'gpu.released': case 'gpu.ending': case 'gpu.ended': {
+      const what = tr(`「${d.group}」在 ${d.host} 的 GPU ${(d.gpus || []).join(',')}`, `GPU ${(d.gpus || []).join(',')} on ${d.host} for "${d.group}"`);
+      const when = `${fmtTime(d.start_at)} – ${fmtTime(d.end_at)}`;
+      if (n.kind === 'gpu.approved') return tr(`${what}（${when}）的申請通過了`, `The request for ${what} (${when}) was approved`);
+      if (n.kind === 'gpu.rejected') return tr(`${what}的申請沒有通過${d.reason ? `：${d.reason}` : ''}`, `The request for ${what} was not approved${d.reason ? `: ${d.reason}` : ''}`);
+      if (n.kind === 'gpu.released') return tr(`${what}已提前釋出`, `${what} was released early`);
+      if (n.kind === 'gpu.ending') return tr(`${what}將在 ${d.within === 'hour' ? '一小時' : '一天'}內到期（${fmtTime(d.end_at)}），需要的話可以申請延長`,
+        `${what} ends within ${d.within === 'hour' ? 'an hour' : 'a day'} (${fmtTime(d.end_at)}); ask to extend it if needed`);
+      return tr(`${what}已到期`, `${what} has ended`);
+    }
     default: return n.kind;
   }
 }
-const noticeTone = (n) => (/rejected|failed|removed/.test(n.kind) ? 'danger' : /approved|done|added/.test(n.kind) ? 'ok' : '');
+const noticeTone = (n) => (/rejected|failed|removed|ended/.test(n.kind) ? 'danger' : /ending/.test(n.kind) ? 'warn' : /approved|done|added/.test(n.kind) ? 'ok' : '');
 
 async function pageNotifications() {
   const box = h('div', { class: 'stack' });
@@ -687,6 +706,8 @@ async function pageTodo() {
   refreshBadges();
   const regs = items.filter((x) => x.kind === 'registration');
   const groups = items.filter((x) => x.kind === 'group');
+  const idents = items.filter((x) => x.kind === 'identity');
+  const gpus = items.filter((x) => x.kind === 'gpu');
   const asDraft = (x) => ({ id: x.id, name: x.detail.name, display_name: x.name, description: x.detail.description, quota: x.detail.quota });
   return h('div', { class: 'page' },
     pageHead(tr('待辦', 'To do')),
@@ -708,7 +729,26 @@ async function pageTodo() {
       table(['Team', 'Username', tr('姓名', 'Name'), tr('送出時間', 'Submitted'), ''],
         regs.map((x) => rowLink(x.link,
           h('td', null, x.team), h('td', null, mono(x.name)), h('td', null, x.detail.full_name || '—'),
-          h('td', null, fmtTime(x.at)), h('td', { class: 'actions' }, link(x.link, tr('去審核', 'Review'))))))) : null);
+          h('td', null, fmtTime(x.at)), h('td', { class: 'actions' }, link(x.link, tr('去審核', 'Review'))))))) : null,
+    idents.length ? panel(tr('身分申請', 'Identity requests'), { flush: true },
+      table([tr('身分', 'Identity'), tr('申請人', 'Asked by'), tr('備註', 'Note'), tr('送出時間', 'Submitted'), ''],
+        idents.map((x) => h('tr', null,
+          h('td', null, link(x.link, identName(x.detail.identity))),
+          h('td', null, mono(x.by), x.detail.display_name ? h('div', { class: 'muted small' }, x.detail.display_name) : null,
+            x.detail.registration ? h('div', { class: 'muted small' }, tr('隨註冊申請送出', 'sent with a registration')) : null),
+          h('td', { class: 'pre-wrap' }, x.detail.note || '—'),
+          h('td', null, fmtTime(x.at)),
+          h('td', { class: 'actions' }, ...identityDecisions(x.id)))))) : null,
+    gpus.length ? panel(tr('GPU 申請', 'GPU requests'), { flush: true },
+      table(['Team', tr('專案', 'Project'), tr('節點與 GPU', 'Node and GPUs'), tr('時段', 'Time'), tr('用途', 'Purpose'), ''],
+        gpus.map((x) => h('tr', null,
+          h('td', null, x.team),
+          h('td', null, x.detail.group ? link(`/groups/${x.detail.group.id}`, x.detail.group.label) : '—',
+            h('div', { class: 'muted small' }, x.by || '')),
+          h('td', null, gpuWhere(x.detail)),
+          h('td', null, gpuWhen(x.detail), x.detail.extends ? h('div', { class: 'muted small' }, tr('延長', 'extension')) : null),
+          h('td', { class: 'pre-wrap' }, x.detail.purpose || '—'),
+          h('td', { class: 'actions' }, ...gpuDecisions(x.id)))))) : null);
 }
 
 async function sidebar(path) {
@@ -722,7 +762,7 @@ async function sidebar(path) {
   const teams = await visibleTeams();
   const teamLinks = teams.flatMap((t) => {
     const base = `/teams/${t.id}`;
-    const subs = [[`${base}/groups`, tr('專案群組', 'Project groups')], [`${base}/usage`, tr('用量與 Quota', 'Usage & quotas')]];
+    const subs = [[`${base}/groups`, tr('專案群組', 'Project groups')], [`${base}/gpus`, 'GPU'], [`${base}/usage`, tr('用量與 Quota', 'Usage & quotas')]];
     const inTeam = path === base || path.startsWith(base + '/');
     const onSub = subs.some(([p]) => p === path);
     const head = h('a', { href: '#' + base, class: inTeam && !onSub ? 'active' : null },
@@ -929,6 +969,8 @@ async function pageMe() {
         me.org_admin_of.length ? badge(`org admin ×${me.org_admin_of.length}`, 'accent') : null,
         me.team_admin_of.length ? badge(`team admin ×${me.team_admin_of.length}`, 'accent') : null,
         !anyAdmin() ? badge(tr('一般使用者', 'regular user')) : null)))));
+  const idents = await myIdentitiesPanel();
+  if (idents) sections.push(idents);
 
   sections.push(panel(tr('變更密碼', 'Change password'), { sub: tr('同時更新 portal 與每個 team 節點上的密碼，並登出其他裝置。',
     'Updates the password for the portal and on every team\'s nodes, and signs out your other devices.') },
@@ -1050,6 +1092,8 @@ async function pageOrg(id) {
     panel('Team', { flush: true }, table(['Team', tr('自助註冊', 'Self-registration'), tr('每人可擁有專案群組', 'Project groups each may own'),
       tr('每人可加入專案群組', 'Project groups each may join'), 'serial'], teamRows, tr('還沒有 team。', 'No teams yet.')))];
 
+  const idents = await identitiesPanel(id);
+  if (idents) out.push(idents);
   if (orgAdmin(id)) {
     out.push(panel('org admin', { sub: tr('可以建立 team、設定 uid / gid 範圍、登記 storage。', 'Can create teams, set uid / gid ranges and register storages.') },
       loginChips(admins.map((a) => a.login), isSys(), (logins) => api('PUT', `/orgs/${id}/admins`, { accounts: logins }))));
@@ -1228,7 +1272,7 @@ async function pageTeam(id, tab = 'users') {
   const admin = teamAdmin(t);
   const orgName = (await orgs().catch(() => [])).find((o) => o.id === t.org_id)?.name;
 
-  const tabs = [['users', 'User'], ['groups', tr('專案群組', 'Project groups')], ['usage', tr('用量與 Quota', 'Usage & quotas')], ['storages', 'Storage']];
+  const tabs = [['users', 'User'], ['groups', tr('專案群組', 'Project groups')], ['gpus', 'GPU'], ['usage', tr('用量與 Quota', 'Usage & quotas')], ['storages', 'Storage']];
   // Each tab for whoever may do what is on it: a team admin all of them, a role its own.
   if (can(t, 'import.run')) tabs.push(['import', tr('匯入', 'Import')]);
   if (can(t, 'registrations.decide')) tabs.push(['registrations', tr('註冊審核', 'Registrations')]);
@@ -1240,6 +1284,7 @@ async function pageTeam(id, tab = 'users') {
   let body;
   switch (tab) {
     case 'groups': body = await teamGroups(t, admin); break;
+    case 'gpus': body = await teamGpus(t, admin); break;
     case 'usage': body = await teamUsage(t); break;
     case 'storages': body = await teamStorages(t); break;
     case 'tokens': body = await teamTokens(t); break;
@@ -1643,9 +1688,11 @@ async function teamUsage(t) {
 
 // NFS shares as machines mount them (DESIGN §10.8). A storage below one is covered by it;
 // one that covers nothing is allowed and does nothing until such a storage is registered.
-function mountsPanel(t, mounts, storages) {
-  // What gets mounted on the portal's side is the system admin's to say.
+function mountsPanel(t, mounts, storages, idents = []) {
+  // What gets mounted on the portal's side is the system admin's to say; which identity a
+  // mount point is for, the org admin's (DESIGN §2.11).
   const admin = isSys();
+  const byId = new Map(idents.map((i) => [i.id, i]));
   const rows = mounts.map((m) => {
     const covered = storages.filter((x) => x.mount_path === m.nfs_path && x.nfs_host === m.nfs_host);
     return h('tr', null,
@@ -1655,7 +1702,16 @@ function mountsPanel(t, mounts, storages) {
         : admin ? link(`/quotas/${m.id}`, tr('設定 dataset…', 'Set the dataset…')) : h('span', { class: 'muted' }, '—')),
       h('td', null, covered.length ? covered.map((x, i) => [i ? '、' : null, link(`/storages/${x.id}`, x.name)])
         : h('span', { class: 'muted' }, tr('目前沒有 storage 在它底下', 'No storage is below it yet'))),
-      h('td', { class: 'actions' }, admin ? h('button', { class: 'small danger', type: 'button', onclick: () => confirmAction({
+      h('td', null, m.identity ? identBadge(byId.get(m.identity) || { name_zh: `#${m.identity}`, name_en: `#${m.identity}`, key: '' }) : h('span', { class: 'muted' }, tr('不限', 'anybody'))),
+      h('td', { class: 'actions' }, orgAdmin(t.org_id) ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
+        title: tr(`${m.nfs_path} 的身分`, `Identity of ${m.nfs_path}`), columns: 1,
+        intro: tr('屬於某個身分的掛載點，只有那個身分的成員看得到它、它上面的 storage、存放區與用量；team admin 也一樣。（容器內的掛載與 NAS 上的權限之後才套用。）',
+          'A mount point of an identity, with its storages, volumes and usage, is only seen by members of that identity, team admins included. (Mounts in containers and permissions on the NAS follow later.)'),
+        fields: [{ name: 'identity', label: tr('身分', 'Identity'), type: 'select', value: m.identity ? String(m.identity) : '', wide: true,
+          options: [['', tr('不限（誰都可以）', 'anybody')], ...idents.map((i) => [String(i.id), identName(i)])] }],
+        onSubmit: (v) => act(() => api('PATCH', `/mounts/${m.id}`, { identity: v.identity ? Number(v.identity) : null }), tr('已儲存', 'Saved')),
+      }) }, tr('身分', 'Identity')) : null,
+        admin ? h('button', { class: 'small danger', type: 'button', onclick: () => confirmAction({
         title: tr(`移除掛載點 ${m.nfs_path}？`, `Remove mount point ${m.nfs_path}?`), confirmText: tr('移除', 'Remove'),
         message: tr('只移除這筆設定，NAS 和已經搬好的資料都不受影響。之後它底下的 storage 只有 team admin 能匯入舊資料。',
           'Only this setting goes; the NAS and what was already moved stay as they are. Afterwards only team admins import old data into storages below it.'),
@@ -1679,11 +1735,12 @@ function mountsPanel(t, mounts, storages) {
   return panel(tr('掛載點', 'Mount points'), { flush: true, actions: add,
     sub: tr('涵蓋 storage 的 NFS 分享，只有 system admin 能新增或移除。有掛載點涵蓋的 storage，存放區的管理者可以把同一個掛載點底下自己的舊資料夾搬進存放區',
       'NFS shares that cover storages; only a system admin adds or removes them. Where one covers a storage, the managers of a volume may move old folders of their own from the same mount point into the volume') },
-    table([tr('NAS 位址', 'NAS address'), tr('路徑', 'Path'), 'Quota', tr('涵蓋的 storage', 'Storages it covers'), ''], rows, tr('還沒有掛載點。', 'No mount points yet.')));
+    table([tr('NAS 位址', 'NAS address'), tr('路徑', 'Path'), 'Quota', tr('涵蓋的 storage', 'Storages it covers'), tr('身分', 'Identity'), ''], rows, tr('還沒有掛載點。', 'No mount points yet.')));
 }
 
 async function teamStorages(t) {
-  const [list, mounts] = await Promise.all([api('GET', `/teams/${t.id}/storages`), api('GET', `/teams/${t.id}/mounts`).catch(() => [])]);
+  const [list, mounts, idents] = await Promise.all([api('GET', `/teams/${t.id}/storages`), api('GET', `/teams/${t.id}/mounts`).catch(() => []),
+    api('GET', `/orgs/${t.org_id}/identities`).then((r) => r.identities).catch(() => [])]);
   const rows = list.map((s) => rowLink(`/storages/${s.id}`,
     h('td', null, link(`/storages/${s.id}`, s.name)),
     h('td', null, mono(s.nfs_host)),
@@ -1705,7 +1762,7 @@ async function teamStorages(t) {
   return h('div', { class: 'stack' }, panel(null, { flush: true },
     register ? h('div', { class: 'panel-head' }, h('span'), register) : null,
     table([tr('名稱', 'Name'), tr('NAS 位址', 'NAS address'), tr('路徑', 'Path')], rows, tr('這個 team 還沒有 storage。', 'This team has no storage yet.'))),
-    mountsPanel(t, mounts, list));
+    mountsPanel(t, mounts, list, idents));
 }
 
 async function teamTokens(t) {
@@ -2064,6 +2121,10 @@ async function pageGroup(id) {
     memberEditor(tr('成員', 'Members'), g.members, manager, `/groups/${g.id}/members`,
       tr(`${g.members.length} 人；節點上這個群組的成員`, `${g.members.length} ${g.members.length === 1 ? 'member' : 'members'}; members of this group on the nodes`))));
   if (usage) out.push(groupUsagePanel(g, t, usage));
+  if (!isUserGroup) {
+    const gpus = await groupGpuPanel(g, t, manager);
+    if (gpus) out.push(gpus);
+  }
   if (!isUserGroup) {
     out.push(h('div', { class: 'grid2' },
       memberEditor(tr('專案群組 admin', 'Project group admins'), g.admins, owner, `/groups/${g.id}/admins`, tr('可以管理成員', 'Can manage members')),
@@ -3870,6 +3931,8 @@ async function renderRegister(teamId, mine) {
     { name: 'email', label: 'Email *', required: true, autocomplete: 'email' },
     { name: 'phone', label: tr('電話', 'Phone'), autocomplete: 'tel' },
     ...CONTACTS.map(([k, label]) => ({ name: 'c_' + k, label })),
+    ...(form.identities || []).map((i) => ({ name: 'i_' + i.key, type: 'checkbox', wide: true,
+      label: tr(`申請身分：${i.name_zh}`, `Ask for the identity: ${i.name_en}`), hint: i.description || null })),
     { name: 'note', label: tr('備註（給管理者）', 'Note (for the administrators)'), type: 'textarea', rows: 2, wide: true });
   if (form.code_required) fields.push({ name: 'code', label: tr('邀請碼 *', 'Invitation code *'), required: true, wide: true });
   const intro = me
@@ -3883,7 +3946,8 @@ async function renderRegister(teamId, mine) {
       if (!/^[0-9]+$/.test(v.student_id || '')) throw new Error(tr('學號／員工編號要填數字', 'The student / employee ID must be a number'));
       const contacts = {};
       for (const [k] of CONTACTS) if (v['c_' + k]) contacts[k] = v['c_' + k];
-      const body = { username: v.username, full_name: v.full_name, student_id: v.student_id, email: v.email, phone: v.phone, contacts, note: v.note };
+      const body = { username: v.username, full_name: v.full_name, student_id: v.student_id, email: v.email, phone: v.phone, contacts, note: v.note,
+        identities: (form.identities || []).filter((i) => v['i_' + i.key]).map((i) => i.key) };
       if (!me) body.password = v.password;
       if (form.code_required) body.code = v.code;
       const r = await api('POST', `/register/${teamId}`, body);
@@ -3904,6 +3968,371 @@ async function renderRegister(teamId, mine) {
     render();
   } }, tr('不是你？登出後用新帳號申請', 'Not you? Sign out and apply with a new account')) : null;
   shell(h('h2', null, tr(`申請加入 ${form.team}`, `Apply to join ${form.team}`)), h('p', { class: 'lead' }, `${form.org} · ${intro}`), switchAccount, f);
+}
+
+// ---- identities (DESIGN §2.11) -----------------------------------------------------------
+
+const identName = (i) => (i ? tr(i.name_zh, i.name_en) : '—');
+const identBadge = (i) => (i ? h('span', { class: 'badge accent', title: `id-${i.key}` }, identName(i)) : null);
+/** A date field's value → the end of that day here, in Unix seconds; '' → null. */
+const endOfDay = (v) => (v ? Math.floor(new Date(`${v}T23:59:59`).getTime() / 1000) : null);
+const dayInput = (ts) => {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
+const expiryField = (ts) => ({ name: 'expires_at', label: tr('到期日（留空表示不到期）', 'Ends on (empty: no end)'), type: 'date', value: dayInput(ts) });
+
+function identityDecisions(id) {
+  return [
+    h('button', { class: 'small primary', type: 'button', onclick: () => formDialog({
+      title: tr('同意這個身分申請', 'Approve this identity request'), submitText: tr('同意', 'Approve'), columns: 1,
+      fields: [expiryField(null)],
+      onSubmit: (v) => act(() => api('POST', `/identity-requests/${id}/approve`, { expires_at: endOfDay(v.expires_at) }), tr('已同意', 'Approved')),
+    }) }, tr('同意', 'Approve')),
+    h('button', { class: 'small danger', type: 'button', onclick: () => formDialog({
+      title: tr('退回這個身分申請', 'Reject this identity request'), submitText: tr('退回', 'Reject'), danger: true, columns: 1,
+      fields: [{ name: 'reason', label: tr('原因（會告訴申請人）', 'Reason (the person is told)'), type: 'textarea', rows: 2, wide: true }],
+      onSubmit: (v) => act(() => api('POST', `/identity-requests/${id}/reject`, { reason: v.reason }), tr('已退回', 'Rejected')),
+    }) }, tr('退回', 'Reject')),
+  ];
+}
+
+/** The org's identities: the list for everybody who may see some, the range and new ones for the org admin. */
+async function identitiesPanel(orgId) {
+  const r = await api('GET', `/orgs/${orgId}/identities`).catch(() => null);
+  if (!r || (!r.may_manage && !r.identities.length)) return null;
+  const rows = r.identities.map((i) => rowLink(`/identities/${i.id}`,
+    h('td', null, link(`/identities/${i.id}`, identName(i)), h('div', { class: 'muted small' }, mono(`id-${i.key}`), ` · gid ${i.gid}`)),
+    h('td', null, i.public ? badge(tr('公開', 'public'), 'ok') : badge(tr('不公開', 'not public'))),
+    h('td', null, i.member ? badge(i.expires_at ? tr(`你有，到 ${fmtTime(i.expires_at)}`, `yours until ${fmtTime(i.expires_at)}`) : tr('你有', 'yours'), 'accent') : null,
+      i.admin ? badge(tr('你管理成員', 'you manage members'), 'accent') : null,
+      i.requested ? badge(tr('申請中', 'asked for'), 'warn') : null),
+    h('td', { class: 'pre-wrap muted' }, i.description || '')));
+  const add = r.may_manage ? h('button', { class: 'primary', type: 'button', onclick: () => formDialog({
+    title: tr('新增身分', 'Add identity'), submitText: tr('新增', 'Add'),
+    intro: tr('身分屬於整個組織。成員是 portal 帳號；資源（GPU 節點、掛載點）屬於某個身分時，只有它的成員拿得到、看得到，team admin 也一樣。gid 從組織的身分範圍配，節點上叫 id-<key>。',
+      'An identity belongs to the whole organization. Its members are portal accounts; a resource (a GPU node, a mount point) of an identity is only for its members, team admins included. The gid comes from the organization\'s identity range; on the nodes it is id-<key>.'),
+    fields: [
+      { name: 'name_zh', label: tr('中文名稱', 'Chinese name'), required: true, placeholder: '博士生' },
+      { name: 'name_en', label: tr('英文名稱', 'English name'), required: true, placeholder: 'PhD student' },
+      { name: 'key', label: 'key', required: true, placeholder: 'phd', hint: tr('小寫英數、- 與 _，以字母開頭', 'Lower-case letters, digits, - and _, starting with a letter') },
+      { name: 'public', label: tr('公開：出現在註冊表單，大家可以申請', 'Public: on the registration form, anybody may ask for it'), type: 'checkbox' },
+      { name: 'description', label: tr('說明', 'Description'), type: 'textarea', rows: 2, wide: true },
+    ],
+    onSubmit: async (v) => {
+      const i = await api('POST', `/orgs/${orgId}/identities`, v);
+      go(`/identities/${i.id}`);
+    },
+  }) }, tr('新增身分', 'Add identity')) : null;
+  const range = r.may_manage ? makeForm({
+    columns: 2,
+    fields: [{ name: 'range', label: tr('身分的 gid 範圍', 'gid range of identities'), value: r.range ? `${r.range[0]}-${r.range[1]}` : '', placeholder: '10000-10999',
+      hint: tr('不能和組織內任何 team 的範圍重疊', 'May not overlap a range of any team in the organization') }],
+    submitText: tr('儲存範圍', 'Save range'),
+    onSubmit: async (v) => {
+      const [lo, hi] = parseRanges(v.range)[0] || [];
+      await api('PUT', `/orgs/${orgId}/identity-range`, { range: lo ? [lo, hi] : null });
+      toast(tr('已儲存', 'Saved'));
+    },
+  }) : null;
+  return panel(tr('身分', 'Identities'), { flush: !range, actions: add,
+    sub: tr('碩士生、博士生、合作者……：資源可以只給某個身分', 'Master\'s students, PhD students, collaborators…: a resource can be for one identity only') },
+    range ? h('div', { class: 'stack' }, range, table([tr('身分', 'Identity'), tr('註冊表單', 'Registration form'), '', tr('說明', 'Description')], rows, tr('還沒有身分。', 'No identities yet.')))
+      : table([tr('身分', 'Identity'), tr('註冊表單', 'Registration form'), '', tr('說明', 'Description')], rows, tr('還沒有身分。', 'No identities yet.')));
+}
+
+async function pageIdentity(id) {
+  const i = await api('GET', `/identities/${id}`);
+  const manage = i.may_manage;
+  const members = i.may_manage_members;
+  const out = [pageHead(identName(i), { crumbs: [h('span', null, tr('身分', 'Identities'))],
+    sub: [mono(`id-${i.key}`), ` · gid ${i.gid}`], actions: [i.public ? badge(tr('公開', 'public'), 'ok') : badge(tr('不公開', 'not public'))] })];
+  if (i.description) out.push(h('p', { class: 'pre-wrap' }, i.description));
+  if (members) {
+    const now = Date.now() / 1000;
+    const rows = i.members.map((m) => h('tr', null,
+      h('td', null, mono(m.login), m.display_name ? h('div', { class: 'muted small' }, m.display_name) : null),
+      h('td', null, m.expires_at ? [fmtTime(m.expires_at), m.current ? null : h('div', null, badge(tr('已到期', 'ended'), 'danger'))] : tr('不到期', 'no end'),
+        m.current && m.expires_at && m.expires_at - now < 14 * 86400 ? h('div', null, badge(tr('即將到期', 'ending soon'), 'warn')) : null),
+      h('td', { class: 'pre-wrap' }, m.note || ''),
+      h('td', { class: 'muted small' }, m.added_by || '—', h('div', null, fmtTime(m.added_at))),
+      h('td', { class: 'actions' },
+        h('button', { class: 'small', type: 'button', onclick: () => formDialog({
+          title: tr(`${m.login} 的身分`, `${m.login}'s identity`), columns: 1,
+          fields: [expiryField(m.expires_at), { name: 'note', label: tr('備註', 'Note'), value: m.note, wide: true }],
+          onSubmit: (v) => act(() => api('PUT', `/identities/${id}/members/${encodeURIComponent(m.login)}`, { expires_at: endOfDay(v.expires_at), note: v.note }), tr('已儲存', 'Saved')),
+        }) }, tr('到期日', 'End')),
+        h('button', { class: 'small danger', type: 'button', onclick: () => confirmAction({
+          title: tr(`拿掉 ${m.login} 的身分？`, `Take the identity from ${m.login}?`), confirmText: tr('拿掉', 'Remove'),
+          message: tr('屬於這個身分的 GPU 與掛載點，他就拿不到了；正在用的容器在寬限時間後重啟。', 'They lose the GPUs and mount points of this identity; containers using them restart after a grace period.'),
+          onConfirm: () => act(() => api('DELETE', `/identities/${id}/members/${encodeURIComponent(m.login)}`), tr('已拿掉', 'Removed')),
+        }) }, tr('拿掉', 'Remove')))));
+    const add = h('button', { class: 'primary', type: 'button', onclick: () => formDialog({
+      title: tr('加入成員', 'Add member'), submitText: tr('加入', 'Add'),
+      fields: [{ name: 'login', label: tr('portal 帳號的 login', 'portal account login'), required: true }, expiryField(null),
+        { name: 'note', label: tr('備註', 'Note'), wide: true, placeholder: tr('例：預計 2027 年 6 月畢業', 'e.g. graduates in June 2027') }],
+      onSubmit: (v) => act(() => api('PUT', `/identities/${id}/members/${encodeURIComponent(v.login)}`, { expires_at: endOfDay(v.expires_at), note: v.note }), tr('已加入', 'Added')),
+    }) }, tr('加入成員', 'Add member'));
+    if (i.requests.length) {
+      out.push(panel(tr('等待決定的申請', 'Requests waiting for a decision'), { flush: true },
+        table([tr('申請人', 'Asked by'), tr('備註', 'Note'), tr('送出時間', 'Submitted'), ''], i.requests.map((r) => h('tr', null,
+          h('td', null, mono(r.login), r.display_name ? h('div', { class: 'muted small' }, r.display_name) : null),
+          h('td', { class: 'pre-wrap' }, r.note || '—'), h('td', null, fmtTime(r.created_at)),
+          h('td', { class: 'actions' }, ...identityDecisions(r.id)))))));
+    }
+    out.push(panel(tr('成員', 'Members'), { flush: true, actions: add, sub: tr(`${i.members.filter((m) => m.current).length} 人；到期後自動失效`, `${i.members.filter((m) => m.current).length} people; a membership stops counting when it ends`) },
+      table(['Login', tr('到期', 'Ends'), tr('備註', 'Note'), tr('誰加的', 'Added by'), ''], rows, tr('還沒有成員。', 'No members yet.'))));
+  }
+  if (manage) {
+    out.push(h('div', { class: 'grid2' },
+      panel(tr('身分 admin', 'Identity admins'), { sub: tr('可以加入、移除這個身分的成員，審核申請。和 team admin 無關。', 'Add and remove members of this identity and decide requests. Unrelated to team admins.') },
+        loginChips(i.admins || [], true, (logins) => api('PUT', `/identities/${id}/admins`, { accounts: logins }))),
+      panel(tr('設定', 'Settings'), null, makeForm({
+        fields: [
+          { name: 'name_zh', label: tr('中文名稱', 'Chinese name'), value: i.name_zh, required: true },
+          { name: 'name_en', label: tr('英文名稱', 'English name'), value: i.name_en, required: true },
+          { name: 'public', label: tr('公開：出現在註冊表單，大家可以申請', 'Public: on the registration form, anybody may ask for it'), type: 'checkbox', value: i.public, wide: true },
+          { name: 'description', label: tr('說明', 'Description'), type: 'textarea', rows: 2, value: i.description, wide: true },
+        ],
+        onSubmit: (v) => act(() => api('PATCH', `/identities/${id}`, v), tr('已儲存', 'Saved')),
+      }), h('div', { class: 'spread' }, h('span', { class: 'muted' }, tr('還有節點、GPU 或掛載點屬於它時不能刪除。', 'It cannot be deleted while nodes, GPUs or mount points belong to it.')),
+        h('button', { class: 'danger', type: 'button', onclick: () => confirmAction({
+          title: tr(`刪除身分 ${identName(i)}？`, `Delete identity ${identName(i)}?`), confirmText: tr('刪除', 'Delete'), typed: i.key,
+          message: tr('成員與申請一起刪除。', 'Its members and requests go with it.'),
+          onConfirm: async () => {
+            await api('DELETE', `/identities/${id}`);
+            toast(tr('已刪除', 'Deleted'));
+            go(`/orgs/${i.org_id}`);
+          },
+        }) }, tr('刪除身分', 'Delete identity'))))));
+  }
+  return h('div', { class: 'page' }, ...out);
+}
+
+/** The account page: one's identities, requests, what one may ask for, what one manages. */
+async function myIdentitiesPanel() {
+  const m = await api('GET', '/me/identities').catch(() => null);
+  if (!m || (!m.held.length && !m.requests.length && !m.open.length && !m.managed.length)) return null;
+  const STATUS = { pending: [tr('等待決定', 'waiting'), 'warn'], approved: [tr('已通過', 'approved'), 'ok'], rejected: [tr('未通過', 'not approved'), 'danger'], cancelled: [tr('已撤回', 'withdrawn'), ''] };
+  return panel(tr('身分', 'Identities'), { sub: tr('有些 GPU 與資料只給特定身分', 'Some GPUs and data are only for certain identities') },
+    h('div', { class: 'stack' },
+      h('div', { class: 'chips' }, m.held.length ? m.held.map((i) => h('span', { class: 'chip static', title: i.description || '' }, identName(i),
+        i.expires_at ? h('small', { class: 'muted' }, ` · ${tr('到', 'until')} ${fmtTime(i.expires_at)}`) : null))
+        : h('span', { class: 'muted' }, tr('（還沒有身分）', '(no identities yet)'))),
+      m.requests.length ? table([tr('申請的身分', 'Asked for'), tr('狀態', 'State'), tr('時間', 'When'), ''], m.requests.map((r) => h('tr', null,
+        h('td', null, identName(r.identity)),
+        h('td', null, badge(STATUS[r.status][0], STATUS[r.status][1]), r.reason ? h('div', { class: 'muted small' }, r.reason) : null),
+        h('td', null, fmtTime(r.decided_at || r.created_at)),
+        h('td', { class: 'actions' }, r.status === 'pending' ? h('button', { class: 'small', type: 'button',
+          onclick: () => act(() => api('DELETE', `/identity-requests/${r.id}`), tr('已撤回', 'Withdrawn')) }, tr('撤回', 'Withdraw')) : null)))) : null,
+      m.open.length ? h('div', { class: 'row' }, h('span', { class: 'muted' }, tr('可以申請：', 'You may ask for:')),
+        m.open.map((i) => h('button', { class: 'small', type: 'button', title: i.description || '', onclick: () => formDialog({
+          title: tr(`申請身分：${i.name_zh}`, `Ask for the identity: ${i.name_en}`), submitText: tr('送出', 'Send'), columns: 1,
+          intro: i.description || null,
+          fields: [{ name: 'note', label: tr('備註（給審核的人）', 'Note (for whoever decides)'), wide: true }],
+          onSubmit: (v) => act(() => api('POST', `/identities/${i.id}/requests`, { note: v.note }), tr('已送出', 'Sent')),
+        }) }, identName(i)))) : null,
+      m.managed.length ? h('div', { class: 'row' }, h('span', { class: 'muted' }, tr('你管理成員的身分：', 'Identities whose members you manage:')),
+        m.managed.map((i) => link(`/identities/${i.id}`, identName(i)))) : null));
+}
+
+// ---- GPUs (DESIGN §11) -------------------------------------------------------------------
+
+const GPU_MODE = { shared: tr('共用：沒人申請的給大家', 'shared: unrequested ones for everybody'), mixed: tr('混合：申請中的只給申請的專案', 'mixed: requested ones only for their project'),
+  reserved: tr('申請制：只給申請的專案', 'reserved: only for projects that asked') };
+const GPU_MODE_SHORT = { shared: tr('共用', 'shared'), mixed: tr('混合', 'mixed'), reserved: tr('申請制', 'reserved') };
+const GPU_STATE = { pending: [tr('等待審核', 'pending'), 'warn'], scheduled: [tr('已排定', 'scheduled'), 'accent'], active: [tr('使用中', 'active'), 'ok'],
+  ended: [tr('已結束', 'ended'), ''], rejected: [tr('未通過', 'rejected'), 'danger'], withdrawn: [tr('已撤回', 'withdrawn'), ''], released: [tr('已釋出', 'released'), ''] };
+const gpuWhere = (r) => `${r.node.hostname} · GPU ${r.gpus.map((g) => g.index).join(', ')}`;
+const gpuWhen = (r) => `${fmtTime(r.start_at)} – ${fmtTime(r.end_at)}`;
+/** Unix seconds ↔ the value of a datetime-local input, in local time. */
+const localInput = (ts) => {
+  const d = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+const fromLocal = (v) => Math.floor(new Date(v).getTime() / 1000);
+
+function gpuDecisions(id) {
+  return [
+    h('button', { class: 'small primary', type: 'button', onclick: () => act(() => api('POST', `/gpu-requests/${id}/approve`, {}), tr('已同意', 'Approved')) }, tr('同意', 'Approve')),
+    h('button', { class: 'small danger', type: 'button', onclick: () => formDialog({
+      title: tr('退回 GPU 申請', 'Reject GPU request'), submitText: tr('退回', 'Reject'), danger: true, columns: 1,
+      fields: [{ name: 'reason', label: tr('原因（會告訴申請人）', 'Reason (whoever asked is told)'), type: 'textarea', rows: 2, wide: true }],
+      onSubmit: (v) => act(() => api('POST', `/gpu-requests/${id}/reject`, { reason: v.reason }), tr('已退回', 'Rejected')),
+    }) }, tr('退回', 'Reject')),
+  ];
+}
+
+/** Per GPU a row, the requests of the window as bars: approved solid, pending dashed. */
+function gpuTimeline(node, sched) {
+  const span = sched.to - sched.from;
+  const pct = (ts) => `${Math.max(0, Math.min(100, ((ts - sched.from) / span) * 100))}%`;
+  const days = [];
+  const first = new Date(sched.from * 1000);
+  first.setHours(0, 0, 0, 0);
+  for (let d = new Date(first); d.getTime() / 1000 < sched.to; d.setDate(d.getDate() + 1)) {
+    const ts = d.getTime() / 1000;
+    if (ts >= sched.from) days.push(h('span', { class: 'tl-tick', vars: { '--l': pct(ts) } }, `${d.getMonth() + 1}/${d.getDate()}`));
+  }
+  const rows = node.gpus.filter((g) => g.present).map((g) => {
+    const bars = sched.requests.filter((r) => r.gpus.some((x) => x.id === g.id)).map((r) => {
+      const left = pct(Math.max(r.start_at, sched.from));
+      const right = Math.min(r.end_at, sched.to);
+      const width = `${Math.max(0.8, ((right - Math.max(r.start_at, sched.from)) / span) * 100)}%`;
+      const label = r.group ? r.group.label : tr('（看不到的專案）', '(a project you cannot see)');
+      return h('a', { class: 'tl-bar' + (r.state === 'pending' ? ' pending' : ''), href: r.group ? `#/groups/${r.group.id}` : null,
+        vars: { '--l': left, '--w': width }, title: `${label} · ${gpuWhen(r)}${r.state === 'pending' ? ' · ' + tr('等待審核', 'pending') : ''}` }, label);
+    });
+    return h('div', { class: 'tl-row' }, h('div', { class: 'tl-label' }, `GPU ${g.index}`), h('div', { class: 'tl-track' }, ...bars));
+  });
+  if (!rows.length) return null;
+  return h('div', { class: 'timeline' },
+    h('div', { class: 'tl-row tl-head' }, h('div', { class: 'tl-label' }), h('div', { class: 'tl-track' }, ...days)),
+    ...rows);
+}
+
+function identityOptions(list, mine) {
+  // The org admin gives any identity; a team admin only the ones they hold.
+  const usable = list.filter((i) => mine || i.member);
+  return [['', tr('不限（誰都可以）', 'anybody')], ...usable.map((i) => [String(i.id), identName(i)])];
+}
+
+async function teamGpus(t, admin) {
+  const [r, idents] = await Promise.all([
+    api('GET', `/teams/${t.id}/nodes`),
+    api('GET', `/orgs/${t.org_id}/identities`).catch(() => ({ identities: [], may_manage: false })),
+  ]);
+  const orgAdminHere = orgAdmin(t.org_id);
+  const out = [];
+  if (admin) {
+    out.push(panel(tr('申請規則', 'Request rules'), null, makeForm({
+      fields: [
+        { name: 'max_days', label: tr('一筆申請最長幾天', 'Longest request (days)'), type: 'number', value: r.max_days, required: true },
+        { name: 'auto_gpus', label: tr('自動核准：最多幾張', 'Approve on its own: at most GPUs'), type: 'number', value: r.auto ? r.auto.gpus : '', hint: tr('留空表示每筆都要人審', 'Empty: every request needs somebody to approve it') },
+        { name: 'auto_days', label: tr('自動核准：最多幾天', 'Approve on its own: at most days'), type: 'number', value: r.auto ? r.auto.days : '' },
+      ],
+      onSubmit: (v) => act(() => api('PUT', `/teams/${t.id}/gpu-settings`, {
+        max_days: v.max_days, auto: v.auto_gpus && v.auto_days ? { gpus: v.auto_gpus, days: v.auto_days } : null,
+      }), tr('已儲存', 'Saved')),
+    })));
+  }
+  if (!r.nodes.length) {
+    out.push(h('p', { class: 'muted' }, tr('還沒有節點回報 GPU。節點用新版 agent 同步後會自動出現。', 'No node has reported GPUs yet. Nodes show up once they sync with the new agent.')));
+  }
+  for (const n of r.nodes) {
+    const sched = await api('GET', `/nodes/${n.id}/schedule`).catch(() => ({ requests: [], now: {}, from: 0, to: 1 }));
+    const users = Object.entries(sched.now || {});
+    const edit = n.may_edit ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
+      title: tr(`${n.hostname} 的設定`, `Settings of ${n.hostname}`), columns: 1,
+      fields: [
+        { name: 'gpu_mode', label: tr('沒人申請的 GPU', 'GPUs nobody asked for'), type: 'select', value: n.gpu_mode, options: Object.entries(GPU_MODE), wide: true },
+        { name: 'identity', label: tr('身分', 'Identity'), type: 'select', value: n.identity ? String(n.identity.id) : '', options: identityOptions(idents.identities, orgAdminHere), wide: true,
+          hint: tr('底下的 GPU 預設跟著它；只有這個身分的成員拿得到', 'Its GPUs follow it unless set otherwise; only members of the identity get them') },
+      ],
+      onSubmit: (v) => act(() => api('PATCH', `/nodes/${n.id}`, { gpu_mode: v.gpu_mode, identity: v.identity ? Number(v.identity) : null }), tr('已儲存', 'Saved')),
+    }) }, tr('設定', 'Settings')) : null;
+    const rows = n.gpus.map((g) => {
+      const holders = users.filter(([, list]) => list.includes(g.uuid)).length;
+      return h('tr', null,
+        h('td', { class: 'num' }, g.index),
+        h('td', null, g.model || '—', h('div', { class: 'muted small' }, mono(g.uuid))),
+        h('td', { class: 'num' }, g.memory_mb ? `${Math.round(g.memory_mb / 1024)} GB` : '—'),
+        h('td', null, g.identity ? identBadge(g.identity) : h('span', { class: 'muted' }, tr('不限', 'anybody')),
+          g.identity && !g.own_identity ? h('div', { class: 'muted small' }, tr('跟著節點', 'from the node')) : null),
+        h('td', null, g.present ? tr(`${holders} 人`, `${holders} ${holders === 1 ? 'person' : 'people'}`) : badge(tr('不在', 'absent'), 'danger')),
+        h('td', { class: 'actions' }, g.may_edit ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
+          title: tr(`GPU ${g.index} 的身分`, `Identity of GPU ${g.index}`), columns: 1,
+          fields: [{ name: 'identity', label: tr('身分', 'Identity'), type: 'select', value: g.own_identity && g.identity ? String(g.identity.id) : '',
+            options: [['', tr('跟著節點', 'follow the node')], ...identityOptions(idents.identities, orgAdminHere).slice(1)], wide: true }],
+          onSubmit: (v) => act(() => api('PATCH', `/gpus/${g.id}`, { identity: v.identity ? Number(v.identity) : null }), tr('已儲存', 'Saved')),
+        }) }, tr('身分', 'Identity')) : null));
+    });
+    out.push(panel(n.hostname, { flush: true, actions: edit,
+      sub: [badge(GPU_MODE_SHORT[n.gpu_mode], 'accent'), ' ', n.identity ? identBadge(n.identity) : null, ' ',
+        tr(`最後回報 ${fmtTime(n.seen_at)}`, `last report ${fmtTime(n.seen_at)}`)] },
+      table(['#', tr('型號', 'Model'), { label: tr('記憶體', 'Memory'), class: 'num' }, tr('身分', 'Identity'), tr('現在拿得到的人', 'Who has it now'), ''], rows, tr('沒有 GPU。', 'No GPUs.')),
+      gpuTimeline(n, sched)));
+  }
+  return h('div', { class: 'stack' },
+    h('p', { class: 'muted' }, tr('專案在專案頁申請 GPU；時間軸是未來 14 天，實線已核准、虛線等待審核。容器拿到哪些 GPU 由節點上的 code-server-hub 照這裡決定，GPU 被收回時容器在 5 分鐘後重啟。',
+      'Projects ask for GPUs on their project page. The timeline shows the next 14 days: solid approved, dashed pending. code-server-hub on each node gives containers the GPUs decided here; when GPUs are taken away the container restarts after 5 minutes.')),
+    ...out);
+}
+
+/** The project page: its GPU requests, and asking for more. */
+async function groupGpuPanel(g, t, manager) {
+  const list = await api('GET', `/groups/${g.id}/gpu-requests`).catch(() => null);
+  if (!list) return null;
+  const rows = list.map((r) => h('tr', null,
+    h('td', null, gpuWhere(r)),
+    h('td', null, gpuWhen(r), r.extension ? h('div', { class: 'muted small' }, tr(`申請延長到 ${fmtTime(r.extension.end_at)}`, `asked to extend to ${fmtTime(r.extension.end_at)}`)) : null),
+    h('td', null, badge(GPU_STATE[r.state][0], GPU_STATE[r.state][1]), r.reason ? h('div', { class: 'muted small' }, r.reason) : null),
+    h('td', { class: 'pre-wrap' }, r.purpose || '—', h('div', { class: 'muted small' }, r.requested_by || '')),
+    h('td', { class: 'actions' },
+      manager && (r.state === 'active' || r.state === 'scheduled') && !r.extension ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
+        title: tr('申請延長', 'Ask to extend'), columns: 1, submitText: tr('送出', 'Send'),
+        fields: [{ name: 'end', label: tr('新的結束時間', 'New end'), type: 'datetime-local', value: localInput(r.end_at + 86400), required: true, wide: true }],
+        onSubmit: (v) => act(() => api('POST', `/gpu-requests/${r.id}/extend`, { end_at: fromLocal(v.end) }), tr('已送出', 'Sent')),
+      }) }, tr('延長', 'Extend')) : null,
+      manager && r.state === 'pending' ? h('button', { class: 'small', type: 'button', onclick: () => act(() => api('POST', `/gpu-requests/${r.id}/withdraw`, {}), tr('已撤回', 'Withdrawn')) }, tr('撤回', 'Withdraw')) : null,
+      manager && (r.state === 'active' || r.state === 'scheduled') ? h('button', { class: 'small danger', type: 'button', onclick: () => confirmAction({
+        title: tr('提前釋出？', 'Release now?'), confirmText: tr('釋出', 'Release'),
+        message: tr('這幾張 GPU 會立刻還給大家；正在用的容器在寬限時間後重啟。', 'The GPUs go back at once; containers using them restart after a grace period.'),
+        onConfirm: () => act(() => api('POST', `/gpu-requests/${r.id}/release`, {}), tr('已釋出', 'Released')),
+      }) }, tr('釋出', 'Release')) : null)));
+  const ask = manager ? h('button', { class: 'primary', type: 'button', onclick: () => gpuAskDialog(g, t) }, tr('申請 GPU', 'Ask for GPUs')) : null;
+  if (!rows.length && !ask) return null;
+  return panel('GPU', { flush: true, actions: ask, sub: tr('專案申請的 GPU：使用中時專案裡符合身分的成員都拿得到', 'GPUs the project asked for: while active, every member whose identities fit gets them') },
+    table([tr('節點與 GPU', 'Node and GPUs'), tr('時段', 'Time'), tr('狀態', 'State'), tr('用途', 'Purpose'), ''], rows, tr('還沒有申請。', 'No requests yet.')));
+}
+
+async function gpuAskDialog(g, t) {
+  const r = await api('GET', `/teams/${t.id}/nodes`);
+  const nodes = r.nodes.filter((n) => n.gpus.some((x) => x.present));
+  if (!nodes.length) return toast(tr('沒有你拿得到的 GPU 節點', 'There is no GPU node for you'), 'error');
+  const now = Math.ceil(Date.now() / 1000 / 600) * 600;
+  const nodeSel = h('select', { name: 'node' }, nodes.map((n) => h('option', { value: n.id }, n.hostname)));
+  const boxes = h('div', { class: 'chips' });
+  const busy = h('div', { class: 'muted small' });
+  const draw = async () => {
+    const n = nodes.find((x) => String(x.id) === nodeSel.value);
+    boxes.replaceChildren(...n.gpus.filter((x) => x.present).map((x) => h('label', { class: 'check' },
+      h('input', { type: 'checkbox', name: 'gpu', value: x.id }),
+      h('span', null, `GPU ${x.index}`, h('small', null, `${x.model || ''}${x.identity ? ' · ' + identName(x.identity) : ''}`)))));
+    const s = await api('GET', `/nodes/${n.id}/schedule`).catch(() => null);
+    busy.replaceChildren(s && s.requests.length ? tr('已經有的申請：', 'Already asked for: ') : '',
+      ...(s ? s.requests.map((x) => h('div', null, `GPU ${x.gpus.map((y) => y.index).join(',')} · ${gpuWhen(x)}${x.state === 'pending' ? ' · ' + tr('等待審核', 'pending') : ''}`)) : []));
+  };
+  nodeSel.addEventListener('change', draw);
+  await draw();
+  const fields = [
+    { name: 'start', label: tr('開始', 'Start'), type: 'datetime-local', value: localInput(now), required: true },
+    { name: 'end', label: tr('結束', 'End'), type: 'datetime-local', value: localInput(now + 86400), required: true,
+      hint: tr(`最長 ${r.max_days} 天`, `at most ${r.max_days} days`) },
+    { name: 'purpose', label: tr('用途', 'Purpose'), type: 'textarea', rows: 2, wide: true, placeholder: tr('例：ASR 模型訓練', 'e.g. training an ASR model') },
+  ];
+  let dlg;
+  const form = makeForm({
+    fields, submitText: tr('送出申請', 'Send'),
+    cancel: h('button', { type: 'button', onclick: () => dlg.close() }, tr('取消', 'Cancel')),
+    onSubmit: async (v, f) => {
+      const gpus = [...f.querySelectorAll('input[name=gpu]:checked')].map((x) => Number(x.value));
+      if (!gpus.length) throw new Error(tr('至少選一張 GPU', 'Pick at least one GPU'));
+      const res = await api('POST', `/groups/${g.id}/gpu-requests`, {
+        node: Number(nodeSel.value), gpus, start_at: fromLocal(v.start), end_at: fromLocal(v.end), purpose: v.purpose,
+      });
+      dlg.close();
+      toast(res.status === 'approved' ? tr('已自動核准', 'Approved on its own') : tr('已送出，等待審核', 'Sent; waiting for approval'));
+      await refresh();
+    },
+  });
+  // Where first, then when and why.
+  form.prepend(h('div', { class: 'stack' }, h('label', { class: 'field wide' }, h('span', null, tr('節點', 'Node')), nodeSel),
+    h('div', { class: 'field wide' }, h('span', null, 'GPU'), boxes), busy));
+  dlg = openDialog(tr(`${groupLabel(g)} 申請 GPU`, `GPUs for ${groupLabel(g)}`), form);
 }
 
 render();

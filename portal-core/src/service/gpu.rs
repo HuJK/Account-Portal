@@ -95,12 +95,23 @@ impl GpuService {
             check_text("GPU model", &g.model, 200)?;
         }
         let node = match cx.store.node_of_token(machine.id)? {
-            Some(n) => {
-                cx.store.node_seen(n.id, host, cx.now)?;
-                n.id
-            }
-            None => cx.store.node_insert(machine.team_id, machine.id, host, cx.now)?,
+            Some(n) => n.id,
+            // A machine installed again gets a new token; by its name it keeps its node, with
+            // the mode and identities set for it.
+            None => match cx
+                .store
+                .node_list(machine.team_id)?
+                .into_iter()
+                .find(|n| n.hostname == host)
+            {
+                Some(n) => {
+                    cx.store.node_set_token(n.id, machine.id)?;
+                    n.id
+                }
+                None => cx.store.node_insert(machine.team_id, machine.id, host, cx.now)?,
+            },
         };
+        cx.store.node_seen(node, host, cx.now)?;
         cx.store.gpus_sync(node, &report.gpus)?;
         Ok(node)
     }
