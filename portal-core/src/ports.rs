@@ -461,6 +461,10 @@ pub trait Store {
     /// Memberships ending between `from` and `to` that nobody was told about.
     fn identity_members_ending(&self, from: i64, to: i64) -> Result<Vec<IdentityMember>>;
     fn identity_member_warned(&mut self, id: IdentityId, account: AccountId, now: i64) -> Result<()>;
+    /// Memberships that ended by `now` and were not noted yet; noting one moves the serial
+    /// of the org's teams, whose nodes may now lock the person out (§2.11).
+    fn identity_members_ended(&self, now: i64) -> Result<Vec<(IdentityId, AccountId)>>;
+    fn identity_member_ended_seen(&mut self, id: IdentityId, account: AccountId, now: i64) -> Result<()>;
     fn identity_request_insert(
         &mut self,
         id: IdentityId,
@@ -495,6 +499,13 @@ pub trait Store {
     fn node_list(&self, team: TeamId) -> Result<Vec<Node>>;
     fn node_update(&mut self, node: &Node) -> Result<()>;
     fn gpus_of_node(&self, node: NodeId) -> Result<Vec<Gpu>>;
+    /// Switches the node to docker / sudo of its own (a copy of the default to start from),
+    /// or back to the default (its own list goes).
+    fn node_set_own_host_groups(&mut self, id: NodeId, own: bool) -> Result<()>;
+    /// The node's own docker / sudo: who has which.
+    fn node_host_groups(&self, id: NodeId) -> Result<Vec<(UserId, HostGroup)>>;
+    /// Replaces who has `group` on the node.
+    fn node_host_group_set(&mut self, id: NodeId, group: HostGroup, users: &[UserId]) -> Result<()>;
     fn gpu_get(&self, id: GpuId) -> Result<Gpu>;
     /// Adds GPUs seen for the first time, refreshes the rest, marks those missing absent.
     fn gpus_sync(&mut self, node: NodeId, seen: &[portal_types::access::ReportedGpu]) -> Result<()>;

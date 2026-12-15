@@ -575,6 +575,7 @@ pub mod tests {
                 user_group("bob", 5002),
                 user_group("alice", 5001),
             ],
+            machines: Default::default(),
         }
     }
 

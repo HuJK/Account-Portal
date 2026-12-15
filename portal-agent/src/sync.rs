@@ -56,13 +56,15 @@ fn accounts(config: &Config, client: &Client, state: &mut State, dry_run: bool) 
         log("the managed lines in passwd / shadow / group were changed locally; applying the snapshot again");
     }
     let known = if intact { state.tag.clone() } else { None };
-    let (snap, tag) = match client.get::<Snapshot>("/sync/v1/snapshot", known.as_deref())? {
+    let (mut snap, tag) = match client.get::<Snapshot>("/sync/v1/snapshot", known.as_deref())? {
         Pulled::NotModified => {
             log("accounts: up to date");
             return Ok(());
         }
         Pulled::Fresh { value, tag, .. } => (value, tag),
     };
+    // docker / sudo of this machine when it has its own, the default otherwise (§2.8).
+    snap.for_host(&crate::access::hostname());
 
     // From here on the files are read and written under the lock `passwd` and `useradd` use.
     let _lock = if dry_run {

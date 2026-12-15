@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use portal_types::nodes::{NodeMount, NodeVolume, NodesSnapshot, StorageNodes};
-use portal_types::snapshot::{GroupKindWire, Snapshot, SnapshotGroup, SnapshotUser, TeamInfo};
+use portal_types::snapshot::{GroupKindWire, HostGroup, MachineRules, Snapshot, SnapshotGroup, SnapshotUser, TeamInfo};
 use portal_types::storage::VolumeState;
 
 use crate::entity::*;
@@ -21,7 +21,8 @@ impl SyncService {
         Ok(store.team_get(team)?.serial)
     }
 
-    pub fn snapshot(store: &dyn Store, team: TeamId) -> Result<Snapshot> {
+    /// `now` decides which identity memberships still count (§2.11).
+    pub fn snapshot(store: &dyn Store, team: TeamId, now: i64) -> Result<Snapshot> {
         let team = store.team_get(team)?;
         let ranges = store.team_ranges(team.id)?;
         let pairs = |r: &[IdRange]| r.iter().map(|r| (r.lo(), r.hi())).collect::<Vec<_>>();
@@ -50,7 +51,45 @@ impl SyncService {
         groups.retain(|g| g.status == GroupStatus::Active);
         groups.sort_by_key(|g| g.gid);
 
+        // Machines with docker / sudo of their own (§2.8), and machines of an identity, where
+        // only its members may log in (§2.11); the rest go by the users as listed.
+        let mut machines: BTreeMap<String, MachineRules> = BTreeMap::new();
+        let mut members_of: BTreeMap<IdentityId, Vec<String>> = BTreeMap::new();
+        for node in store.node_list(team.id)? {
+            let mut rules = MachineRules::default();
+            if node.own_host_groups {
+                let mut own: BTreeMap<String, Vec<HostGroup>> = BTreeMap::new();
+                for (user, group) in store.node_host_groups(node.id)? {
+                    if let Some(name) = names.get(&user) {
+                        own.entry(name.clone()).or_default().push(group);
+                    }
+                }
+                rules.host_groups = Some(own);
+            }
+            if let Some(i) = node.identity {
+                if let std::collections::btree_map::Entry::Vacant(slot) = members_of.entry(i) {
+                    let accounts: Vec<AccountId> = store
+                        .identity_members(i)?
+                        .into_iter()
+                        .filter(|m| m.current(now))
+                        .map(|m| m.account)
+                        .collect();
+                    let names: Vec<String> = users
+                        .iter()
+                        .filter(|u| u.account_id.is_some_and(|a| accounts.contains(&a)))
+                        .map(|u| u.username.as_str().to_string())
+                        .collect();
+                    slot.insert(names);
+                }
+                rules.only = members_of.get(&i).cloned();
+            }
+            if rules != MachineRules::default() {
+                machines.insert(node.hostname.clone(), rules);
+            }
+        }
+
         Ok(Snapshot {
+            machines,
             serial: team.serial,
             team: TeamInfo {
                 name: team.name,

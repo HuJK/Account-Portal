@@ -6159,3 +6159,141 @@ async fn gpus_requests_and_the_node_plan() {
     assert_eq!(w.body["access"], tag);
     t.delete(&format!("/api/v1/groups/{g}"), &t.root).await.is(409);
 }
+
+/// docker / sudo per machine (§2.8): the users' own attributes are the default machine; a
+/// node switched to its own list starts from a copy of it, and the snapshot carries it for
+/// that hostname only.
+#[tokio::test]
+async fn host_groups_per_machine() {
+    let t = T::new().await;
+    let (org, team) = t.team().await;
+    let (alice_id, alice) = t.member(team, "alice").await;
+    t.member(team, "bob").await;
+    let tad = t.account("tad").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["tad"] }),
+    )
+    .await
+    .ok();
+    t.put(
+        &format!("/api/v1/teams/{team}/users/{alice_id}/host-groups"),
+        &t.root,
+        json!({ "host_groups": ["docker"] }),
+    )
+    .await
+    .ok();
+    let n1 = t.machine_token(team, "node01").await;
+    let n2 = t.machine_token(team, "node02").await;
+    for (tok, host) in [(&n1, "node01"), (&n2, "node02")] {
+        t.post("/sync/v1/node", tok, json!({ "hostname": host, "gpus": [] }))
+            .await
+            .is(204);
+    }
+    let servers = format!("/api/v1/teams/{team}/servers");
+    t.get(&servers, &alice).await.is(403);
+    let s = t.get(&servers, &tad).await.ok().body;
+    assert_eq!(s["default"]["docker"], json!(["alice"]));
+    assert_eq!(s["servers"][0]["own_host_groups"], false);
+    assert_eq!(s["servers"][0]["docker"], json!(["alice"]));
+    let node01 = s["servers"][0]["id"].as_i64().unwrap();
+    let node02 = s["servers"][1]["id"].as_i64().unwrap();
+
+    // a node of its own starts as a copy of the default
+    t.put(
+        &format!("/api/v1/nodes/{node01}/host-groups/sudo"),
+        &tad,
+        json!({ "users": ["bob"] }),
+    )
+    .await
+    .is(409);
+    t.put(
+        &format!("/api/v1/nodes/{node01}/host-groups"),
+        &tad,
+        json!({ "own": true }),
+    )
+    .await
+    .is(204);
+    let s = t.get(&servers, &tad).await.ok().body;
+    assert_eq!(s["servers"][0]["docker"], json!(["alice"]));
+    t.put(
+        &format!("/api/v1/nodes/{node01}/host-groups/sudo"),
+        &tad,
+        json!({ "users": ["bob"] }),
+    )
+    .await
+    .ok();
+    t.put(
+        &format!("/api/v1/nodes/{node01}/host-groups/docker"),
+        &tad,
+        json!({ "users": [] }),
+    )
+    .await
+    .ok();
+    t.put(
+        &format!("/api/v1/nodes/{node01}/host-groups/sudo"),
+        &tad,
+        json!({ "users": ["nobody"] }),
+    )
+    .await
+    .is(404);
+    let snap = t.get("/sync/v1/snapshot", &n1).await.ok().body;
+    assert_eq!(
+        snap["machines"],
+        json!({ "node01": { "host_groups": { "bob": ["sudo"] } } })
+    );
+    let alice_row = snap["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "alice")
+        .unwrap()
+        .clone();
+    assert_eq!(alice_row["host_groups"], json!(["docker"]));
+
+    // a node of an identity is for that identity's people, team admins included
+    let (phd, _) = identities(&t, org).await;
+    t.patch(&format!("/api/v1/nodes/{node02}"), &t.root, json!({ "identity": phd }))
+        .await
+        .ok();
+    let s = t.get(&servers, &tad).await.ok().body;
+    assert_eq!(s["servers"].as_array().unwrap().len(), 1);
+    t.put(
+        &format!("/api/v1/nodes/{node02}/host-groups"),
+        &tad,
+        json!({ "own": true }),
+    )
+    .await
+    .is(404);
+    // and only its members log into it: the others are locked there
+    let snap = t.get("/sync/v1/snapshot", &n2).await.ok().body;
+    assert_eq!(snap["machines"]["node02"]["only"], json!([]));
+    t.put(
+        &format!("/api/v1/identities/{phd}/members/alice"),
+        &t.root,
+        json!({ "expires_at": unix_now() + 2 }),
+    )
+    .await
+    .is(204);
+    let snap = t.get("/sync/v1/snapshot", &n2).await.ok().body;
+    assert_eq!(snap["machines"]["node02"]["only"], json!(["alice"]));
+    // when the membership ends, the minute's round moves the serial and she is out again
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let serial = snap["serial"].as_u64().unwrap();
+    t.app.write(portal_core::service::IdentityService::tick).await.unwrap();
+    let snap = t.get("/sync/v1/snapshot", &n2).await.ok().body;
+    assert!(snap["serial"].as_u64().unwrap() > serial);
+    assert_eq!(snap["machines"]["node02"]["only"], json!([]));
+
+    // back to the default: its own list goes
+    t.put(
+        &format!("/api/v1/nodes/{node01}/host-groups"),
+        &tad,
+        json!({ "own": false }),
+    )
+    .await
+    .is(204);
+    let snap = t.get("/sync/v1/snapshot", &n1).await.ok().body;
+    assert!(snap["machines"].get("node01").is_none());
+}

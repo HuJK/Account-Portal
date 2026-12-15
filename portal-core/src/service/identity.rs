@@ -655,8 +655,12 @@ impl IdentityService {
         })
     }
 
-    /// Tells people whose membership ends within [`WARN_BEFORE`], and the identity's admins.
+    /// Tells people whose membership ends within [`WARN_BEFORE`], and the identity's admins;
+    /// notes memberships that ended, so the nodes of the identity lock those people out.
     pub fn tick(cx: &mut Cx<'_>) -> Result<()> {
+        for (identity, account) in cx.store.identity_members_ended(cx.now)? {
+            cx.store.identity_member_ended_seen(identity, account, cx.now)?;
+        }
         for m in cx.store.identity_members_ending(cx.now, cx.now + WARN_BEFORE)? {
             let i = Self::load(cx, m.identity)?;
             let data = json!({ "identity": i.key, "name_zh": i.name_zh, "name_en": i.name_en,

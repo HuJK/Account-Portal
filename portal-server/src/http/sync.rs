@@ -75,7 +75,7 @@ fn current(app: &App, store: &dyn Store, team: TeamId, kind: Kind) -> Result<Pul
         return Ok(p.clone());
     }
     let (tag, body) = match kind {
-        Kind::Accounts => tagged(&SyncService::snapshot(store, team)?)?,
+        Kind::Accounts => tagged(&SyncService::snapshot(store, team, super::now())?)?,
         Kind::Nodes => tagged(&SyncService::nodes(store, team)?)?,
     };
     let p = Pulled {

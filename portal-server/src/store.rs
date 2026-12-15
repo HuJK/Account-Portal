@@ -2206,7 +2206,7 @@ impl Store for SqliteStore<'_> {
         self.exec(
             "INSERT INTO identity_members (identity_id, account_id, expires_at, note, added_by, added_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (identity_id, account_id) DO UPDATE SET \
-             expires_at = excluded.expires_at, note = excluded.note, warned_at = NULL",
+             expires_at = excluded.expires_at, note = excluded.note, warned_at = NULL, ended_seen = NULL",
             params![id.0, account.0, expires_at, note, by.map(|a| a.0), now],
         )
         .map(|_| ())
@@ -2232,6 +2232,21 @@ impl Store for SqliteStore<'_> {
     fn identity_member_warned(&mut self, id: IdentityId, account: AccountId, now: i64) -> Result<()> {
         self.exec(
             "UPDATE identity_members SET warned_at = ?3 WHERE identity_id = ?1 AND account_id = ?2",
+            params![id.0, account.0, now],
+        )
+        .map(|_| ())
+    }
+    fn identity_members_ended(&self, now: i64) -> Result<Vec<(IdentityId, AccountId)>> {
+        self.rows(
+            "SELECT identity_id, account_id FROM identity_members \
+             WHERE expires_at IS NOT NULL AND expires_at <= ?1 AND ended_seen IS NULL",
+            [now],
+            |r| Ok((IdentityId(r.get(0)?), AccountId(r.get(1)?))),
+        )
+    }
+    fn identity_member_ended_seen(&mut self, id: IdentityId, account: AccountId, now: i64) -> Result<()> {
+        self.exec(
+            "UPDATE identity_members SET ended_seen = ?3 WHERE identity_id = ?1 AND account_id = ?2",
             params![id.0, account.0, now],
         )
         .map(|_| ())
@@ -2354,6 +2369,51 @@ impl Store for SqliteStore<'_> {
             "node",
             n.id.0,
         )
+    }
+    fn node_set_own_host_groups(&mut self, id: NodeId, own: bool) -> Result<()> {
+        self.exec("DELETE FROM node_host_groups WHERE node_id = ?1", [id.0])?;
+        if own {
+            self.exec(
+                "INSERT INTO node_host_groups (node_id, user_id, key) SELECT ?1, h.user_id, h.key \
+                 FROM user_host_groups h JOIN users u ON u.id = h.user_id \
+                 WHERE u.team_id = (SELECT team_id FROM nodes WHERE id = ?1)",
+                [id.0],
+            )?;
+        }
+        self.exec_one(
+            "UPDATE nodes SET own_host_groups = ?2 WHERE id = ?1",
+            params![id.0, own],
+            "node",
+            id.0,
+        )
+    }
+    fn node_host_groups(&self, id: NodeId) -> Result<Vec<(UserId, HostGroup)>> {
+        self.rows(
+            "SELECT user_id, key FROM node_host_groups WHERE node_id = ?1 ORDER BY user_id, key",
+            [id.0],
+            |r| {
+                let key: String = r.get(1)?;
+                let group = match key.as_str() {
+                    "docker" => HostGroup::Docker,
+                    "sudo" => HostGroup::Sudo,
+                    _ => return Err(corrupt("host group")),
+                };
+                Ok((UserId(r.get(0)?), group))
+            },
+        )
+    }
+    fn node_host_group_set(&mut self, id: NodeId, group: HostGroup, users: &[UserId]) -> Result<()> {
+        self.exec(
+            "DELETE FROM node_host_groups WHERE node_id = ?1 AND key = ?2",
+            params![id.0, group.as_str()],
+        )?;
+        for u in users {
+            self.exec(
+                "INSERT OR IGNORE INTO node_host_groups (node_id, user_id, key) VALUES (?1, ?2, ?3)",
+                params![id.0, u.0, group.as_str()],
+            )?;
+        }
+        Ok(())
     }
     fn gpus_of_node(&self, node_id: NodeId) -> Result<Vec<Gpu>> {
         self.rows(
@@ -2550,7 +2610,7 @@ fn identity_request(r: &Row<'_>) -> rusqlite::Result<IdentityRequest> {
     })
 }
 
-const NODE: &str = "id, team_id, token_id, hostname, seen_at, gpu_mode, identity_id";
+const NODE: &str = "id, team_id, token_id, hostname, seen_at, gpu_mode, identity_id, own_host_groups";
 
 fn node(r: &Row<'_>) -> rusqlite::Result<Node> {
     Ok(Node {
@@ -2561,6 +2621,7 @@ fn node(r: &Row<'_>) -> rusqlite::Result<Node> {
         seen_at: r.get(4)?,
         gpu_mode: GpuMode::parse(&r.get::<_, String>(5)?).ok_or_else(|| corrupt("gpu_mode"))?,
         identity: r.get::<_, Option<i64>>(6)?.map(IdentityId),
+        own_host_groups: r.get(7)?,
     })
 }
 

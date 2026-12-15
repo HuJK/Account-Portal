@@ -642,6 +642,8 @@ pub struct Node {
     pub seen_at: Option<i64>,
     pub gpu_mode: GpuMode,
     pub identity: Option<IdentityId>,
+    /// docker / sudo of its own instead of the default (DESIGN §2.8).
+    pub own_host_groups: bool,
 }
 
 #[derive(Debug, Clone)]

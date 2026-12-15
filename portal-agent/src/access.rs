@@ -74,7 +74,7 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
-fn hostname() -> String {
+pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|h| h.trim().to_string())
         .unwrap_or_default()
@@ -161,6 +161,25 @@ fn report(client: &Client, dir: &Path, now: i64) -> Result<()> {
     client.post::<_, serde_json::Value>("/sync/v1/node", &report)?;
     m.report = Some(text);
     m.reported_at = Some(now);
+    save_memo(dir, &m)
+}
+
+/// `portal-agent report`: tells the portal what this machine is and has, now, and nothing
+/// else. A machine installed without syncing yet shows up in the portal this way, so its
+/// identity can be set before anybody's account lands on it (§2.11).
+pub fn report_now(config: &Config) -> Result<()> {
+    let client = Client::new(config)?;
+    let gpus = gpus_seen().context("nvidia-smi failed; see above")?;
+    let report = NodeReport {
+        hostname: hostname(),
+        gpus,
+    };
+    client.post::<_, serde_json::Value>("/sync/v1/node", &report)?;
+    println!("reported {} with {} GPUs", report.hostname, report.gpus.len());
+    let dir = &config.paths.state;
+    let mut m = memo(dir);
+    m.report = Some(serde_json::to_string(&report)?);
+    m.reported_at = Some(now());
     save_memo(dir, &m)
 }
 

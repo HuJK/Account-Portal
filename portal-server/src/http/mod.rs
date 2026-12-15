@@ -343,6 +343,9 @@ fn management() -> Router<AppRef> {
         .route("/teams/{team}/gpu-settings", put(access::settings))
         .route("/nodes/{node}", axum::routing::patch(access::node_update))
         .route("/nodes/{node}/schedule", get(access::schedule))
+        .route("/teams/{team}/servers", get(access::servers))
+        .route("/nodes/{node}/host-groups", put(access::host_groups_own))
+        .route("/nodes/{node}/host-groups/{key}", put(access::host_group_set))
         .route("/gpus/{gpu}", axum::routing::patch(access::gpu_update))
         .route(
             "/groups/{group}/gpu-requests",

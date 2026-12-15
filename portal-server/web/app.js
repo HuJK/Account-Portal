@@ -490,7 +490,7 @@ const routes = [
   [/^\/orgs\/(\d+)$/, pageOrg],
   [/^\/identities\/(\d+)$/, pageIdentity],
   [/^\/teams\/(\d+)\/users\/(\d+)$/, pageUser],
-  [/^\/teams\/(\d+)(?:\/(users|groups|gpus|usage|storages|tokens|import|registrations|settings|audit))?$/, pageTeam],
+  [/^\/teams\/(\d+)(?:\/(users|groups|gpus|servers|usage|storages|tokens|import|registrations|settings|audit))?$/, pageTeam],
   [/^\/groups\/(\d+)$/, pageGroup],
   [/^\/drafts\/(\d+)$/, pageDraft],
   [/^\/quotas\/(\d+)$/, pageQuotas],
@@ -1276,6 +1276,7 @@ async function pageTeam(id, tab = 'users') {
   // Each tab for whoever may do what is on it: a team admin all of them, a role its own.
   if (can(t, 'import.run')) tabs.push(['import', tr('匯入', 'Import')]);
   if (can(t, 'registrations.decide')) tabs.push(['registrations', tr('註冊審核', 'Registrations')]);
+  if (can(t, 'users.host_groups')) tabs.push(['servers', tr('主機', 'Servers')]);
   if (can(t, 'tokens.manage')) tabs.push(['tokens', tr('機器 token', 'Machine tokens')]);
   if (admin) tabs.push(['settings', tr('設定', 'Settings')]);
   if (can(t, 'audit.view')) tabs.push(['audit', tr('稽核', 'Audit')]);
@@ -1285,6 +1286,7 @@ async function pageTeam(id, tab = 'users') {
   switch (tab) {
     case 'groups': body = await teamGroups(t, admin); break;
     case 'gpus': body = await teamGpus(t, admin); break;
+    case 'servers': body = await teamServers(t); break;
     case 'usage': body = await teamUsage(t); break;
     case 'storages': body = await teamStorages(t); break;
     case 'tokens': body = await teamTokens(t); break;
@@ -2054,7 +2056,8 @@ async function pageUser(teamId, userId) {
   return h('div', { class: 'page' }, head,
     panel(tr('基本資料', 'Profile'), { sub: boundTo ? tr(`portal 帳號 ${boundTo}`, `portal account ${boundTo}`) : tr('尚未綁定 portal 帳號', 'Not linked to a portal account') }, profile),
     h('div', { class: 'grid2' },
-      panel(tr('主機群組', 'Host groups'), null, host),
+      panel(tr('主機群組', 'Host groups'), { sub: tr('預設：沒有自己設定的機器都照這裡', 'The default: every machine without a list of its own goes by this') }, host,
+        await ownMachinesOf(t, u)),
       h('div', { class: 'stack' }, panel(tr('密碼', 'Password'), { sub: u.password_changed_at ? tr(`上次變更 ${fmtTime(u.password_changed_at)}`, `Last changed ${fmtTime(u.password_changed_at)}`) : null }, password),
         panel(tr('portal 帳號', 'Portal account'), { sub: boundTo ? tr(`目前綁定 ${boundTo}`, `Linked to ${boundTo}`) : tr('尚未綁定', 'Not linked'), actions: unbind }, account))),
     sshKeysPanel(tr('SSH 公鑰', 'SSH public keys'), keys, `${base}/ssh-keys`),
@@ -4230,7 +4233,7 @@ async function teamGpus(t, admin) {
       fields: [
         { name: 'gpu_mode', label: tr('沒人申請的 GPU', 'GPUs nobody asked for'), type: 'select', value: n.gpu_mode, options: Object.entries(GPU_MODE), wide: true },
         { name: 'identity', label: tr('身分', 'Identity'), type: 'select', value: n.identity ? String(n.identity.id) : '', options: identityOptions(idents.identities, orgAdminHere), wide: true,
-          hint: tr('底下的 GPU 預設跟著它；只有這個身分的成員拿得到', 'Its GPUs follow it unless set otherwise; only members of the identity get them') },
+          hint: tr('只有這個身分的成員能登入這台、拿到它的 GPU（GPU 可以個別另設）；其他人的帳號照樣同步但被鎖住', 'Only members of the identity log into it and get its GPUs (a GPU can be set apart); the others\' accounts are there but locked') },
       ],
       onSubmit: (v) => act(() => api('PATCH', `/nodes/${n.id}`, { gpu_mode: v.gpu_mode, identity: v.identity ? Number(v.identity) : null }), tr('已儲存', 'Saved')),
     }) }, tr('設定', 'Settings')) : null;
@@ -4333,6 +4336,77 @@ async function gpuAskDialog(g, t) {
   form.prepend(h('div', { class: 'stack' }, h('label', { class: 'field wide' }, h('span', null, tr('節點', 'Node')), nodeSel),
     h('div', { class: 'field wide' }, h('span', null, 'GPU'), boxes), busy));
   dlg = openDialog(tr(`${groupLabel(g)} 申請 GPU`, `GPUs for ${groupLabel(g)}`), form);
+}
+
+// ---- machines: docker / sudo per machine (DESIGN §2.8) -----------------------------------
+
+/** A list of usernames edited as chips; `save(list)` replaces the whole list. */
+function nameChips(list, editable, save, dl) {
+  const chips = h('div', { class: 'chips' }, list.length ? list.map((name) => h('span', { class: 'chip' + (editable ? '' : ' static') }, name,
+    editable ? h('button', { type: 'button', title: tr('移除', 'Remove'), onclick: () => act(() => save(list.filter((x) => x !== name)), tr(`已移除 ${name}`, `Removed ${name}`)) }, '×') : null))
+    : h('span', { class: 'muted' }, tr('（沒有人）', '(nobody)')));
+  return h('div', { class: 'stack' }, chips, editable ? inlineAdd({ placeholder: 'username', list: dl, label: tr('加入 user', 'Add user'),
+    onAdd: (name) => act(() => save([...list, name]), tr(`已加入 ${name}`, `Added ${name}`)) }) : null);
+}
+
+async function teamServers(t) {
+  const [s, users] = await Promise.all([api('GET', `/teams/${t.id}/servers`), api('GET', `/teams/${t.id}/users`)]);
+  const dl = 'dl-server-users';
+  const byName = new Map(users.map((u) => [u.username, u]));
+  // The default is each user's own attribute: adding or removing one changes that user.
+  const saveDefault = (key, before) => async (after) => {
+    const changed = [...new Set([...before, ...after])].filter((n) => before.includes(n) !== after.includes(n));
+    for (const name of changed) {
+      const u = byName.get(name);
+      if (!u) throw new Error(tr(`沒有 user ${name}`, `No user ${name}`));
+      const groups = new Set(u.host_groups || []);
+      if (after.includes(name)) groups.add(key); else groups.delete(key);
+      await api('PUT', `/teams/${t.id}/users/${u.id}/host-groups`, { host_groups: [...groups] });
+    }
+  };
+  const pair = (docker, sudo, editable, saveDocker, saveSudo) => h('div', { class: 'grid2' },
+    h('div', null, h('h3', null, 'docker'), nameChips(docker, editable, saveDocker, dl)),
+    h('div', null, h('h3', null, 'sudo'), nameChips(sudo, editable, saveSudo, dl)));
+  const out = [
+    h('datalist', { id: dl }, users.map((u) => h('option', { value: u.username }, u.full_name || ''))),
+    h('div', { class: 'notice warn' }, tr('docker 與 sudo 都等同那台機器的 root。節點也可以在 agent 設定裡拒收。',
+      'docker and sudo both amount to root on the machine. A node can also refuse them in its agent settings.')),
+    panel(tr('預設', 'Default'), { sub: tr('沒有自己設定的機器都照這裡，包括還沒向 portal 回報過的機器。這是每個人自己的 docker / sudo 屬性（user 頁也能改）。',
+      'Every machine without a list of its own goes by this, machines that never reported to the portal included. It is each user\'s own docker / sudo attribute (also on the user page).') },
+      pair(s.default.docker, s.default.sudo, true, saveDefault('docker', s.default.docker), saveDefault('sudo', s.default.sudo))),
+  ];
+  for (const n of s.servers) {
+    const toggle = h('button', { class: 'small', type: 'button', onclick: () => n.own_host_groups
+      ? confirmAction({
+        title: tr(`${n.hostname} 改回照預設？`, `Make ${n.hostname} go by the default?`), confirmText: tr('改回預設', 'Use the default'),
+        message: tr('這台自己的清單會刪除，之後照預設；agent 下一次同步時套用。', 'Its own list is dropped and it goes by the default from now on; the agent applies it at its next sync.'),
+        onConfirm: () => act(() => api('PUT', `/nodes/${n.id}/host-groups`, { own: false }), tr('已改回預設', 'Back to the default')),
+      })
+      : act(() => api('PUT', `/nodes/${n.id}/host-groups`, { own: true }), tr('已改成自己設定，先複製了預設', 'It has a list of its own now, starting as a copy of the default')) },
+    n.own_host_groups ? tr('改回照預設', 'Use the default') : tr('這台自己設定', 'Give it its own'));
+    out.push(panel(n.hostname, { actions: toggle,
+      sub: [n.own_host_groups ? badge(tr('自己設定', 'own list'), 'accent') : badge(tr('照預設', 'default')), ' ',
+        n.identity ? [identBadge(n.identity), tr(' 只有這個身分的人能登入 · ', ' only this identity logs in · ')] : null, ' ',
+        n.gpus ? tr(`${n.gpus} 張 GPU · `, `${n.gpus} GPUs · `) : '', tr(`最後回報 ${fmtTime(n.seen_at)}`, `last report ${fmtTime(n.seen_at)}`)] },
+      pair(n.docker, n.sudo, n.own_host_groups,
+        (list) => api('PUT', `/nodes/${n.id}/host-groups/docker`, { users: list }),
+        (list) => api('PUT', `/nodes/${n.id}/host-groups/sudo`, { users: list }))));
+  }
+  if (!s.servers.length) out.push(h('p', { class: 'muted' }, tr('還沒有機器向 portal 回報。節點用新版 agent 同步後會自動出現。', 'No machine has reported to the portal yet. Nodes show up once they sync with the new agent.')));
+  return h('div', { class: 'stack' }, ...out);
+}
+
+/** On the user page: the machines with their own docker / sudo, and what this user has there. */
+async function ownMachinesOf(t, u) {
+  if (!can(t, 'users.host_groups')) return null;
+  const s = await api('GET', `/teams/${t.id}/servers`).catch(() => null);
+  const own = s ? s.servers.filter((n) => n.own_host_groups) : [];
+  if (!own.length) return null;
+  return h('div', { class: 'muted small' }, tr('自己設定的機器：', 'Machines with their own list: '),
+    own.map((n, i) => {
+      const has = ['docker', 'sudo'].filter((k) => n[k].includes(u.username));
+      return [i ? '、' : null, link(`/teams/${t.id}/servers`, n.hostname), ` (${has.length ? has.join(', ') : tr('無', 'none')})`];
+    }));
 }
 
 render();

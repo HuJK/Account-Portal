@@ -5,7 +5,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use portal_core::entity::*;
 use portal_core::service::{
-    GpuService, IdentityPatch, IdentityService, MountService, NewGpuRequest, NewIdentity, NodeView, RequestView,
+    GpuService, IdentityPatch, IdentityService, MountService, NewGpuRequest, NewIdentity, NodeService, NodeView,
+    RequestView,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -639,6 +640,67 @@ pub async fn settings(
             "max_days": t.gpu_max_days,
             "auto": t.gpu_auto.map(|(g, d)| json!({ "gpus": g, "days": d })),
         })))
+    })
+    .await
+}
+
+// ---- machines: docker / sudo per machine (DESIGN §2.8) ---------------------------------------
+
+/// The default machine and every node with its docker / sudo: for those who set them.
+pub async fn servers(State(app): State<AppRef>, headers: HeaderMap, Path(team): Path<i64>) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        let s = NodeService::servers(cx, &who.actor, TeamId(team))?;
+        Ok(Json(json!({
+            "default": { "docker": s.docker, "sudo": s.sudo },
+            "servers": s.servers.iter().map(|v| json!({
+                "id": v.node.id.0, "hostname": v.node.hostname, "seen_at": v.node.seen_at,
+                "identity": v.identity.as_ref().map(identity_ref), "gpus": v.gpus,
+                "own_host_groups": v.node.own_host_groups, "docker": v.docker, "sudo": v.sudo,
+            })).collect::<Vec<_>>(),
+        })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnReq {
+    own: bool,
+}
+
+pub async fn host_groups_own(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<OwnReq>,
+) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        NodeService::set_own(cx, &who.actor, NodeId(id), req.own)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsersReq {
+    users: Vec<String>,
+}
+
+pub async fn host_group_set(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path((id, key)): Path<(i64, String)>,
+    Body(req): Body<UsersReq>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        let group = match key.as_str() {
+            "docker" => portal_types::HostGroup::Docker,
+            "sudo" => portal_types::HostGroup::Sudo,
+            _ => return Err(portal_core::DomainError::NotFound(format!("host group {key}"))),
+        };
+        let users = NodeService::set_group(cx, &who.actor, NodeId(id), group, &req.users)?;
+        Ok(Json(json!({ "users": users })))
     })
     .await
 }
