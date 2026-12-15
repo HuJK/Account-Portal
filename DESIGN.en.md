@@ -221,6 +221,21 @@ matching local group":
 - The attributes are team-wide: once ticked they apply on every node of the team. To exclude a node, turn the attribute off in that node's agent config (§6.1).
 - `docker`, `sudo` and `wheel` are reserved names and cannot be used as a username or group name; otherwise a node's `/etc/group` would end up with two groups of the same name.
 
+**Per machine (v0.27)**
+
+- Each user's docker / sudo attributes are the **default machine**: every machine without a list of its own goes by them, machines that never reported to the portal included. What was set before the upgrade is there.
+- A node (§11.1) can be given **a list of its own**: it starts as a copy of the default, so the switch itself changes nothing on the machine, and is edited from there; switching back to the default drops it.
+- Set on the team's Servers tab, with the same permission as the default (`users.host_groups`, team admins). A node of an identity is seen and changed only by those whose identities fit it (§2.11).
+- The snapshot gained `machines`: hostname → the rules of that machine, `host_groups` being who has which group there, `only` see §2.11. The agent picks the row of its own hostname (`/proc/sys/kernel/hostname`), or goes by each user's attributes. There is still one snapshot per team, cached as before.
+- Changing a node's list, identity or hostname moves the team serial.
+
+```
+GET    /teams/{team}/servers                     # {default: {docker, sudo}, servers: [{id, hostname, seen_at, identity, gpus,
+                                                 #   own_host_groups, docker, sudo}]}: users.host_groups
+PUT    /nodes/{n}/host-groups                    # {own: true|false}: a list of its own (a copy of the default), or the default again
+PUT    /nodes/{n}/host-groups/{docker|sudo}      # {users: [username]}: replaces the list; nodes with their own only
+```
+
 ### 2.9 Drafting and approving projects
 
 A project is made in two steps (since v0.25): first a **draft**, then it is **created** or **submitted for review**. Up to v0.24 a "waiting for approval" group was made right away; it held its name and gid before anybody decided, and could not get volumes.
@@ -369,7 +384,8 @@ An **identity** is a special kind of group at the org level, such as master's st
 
 - A resource can belong to **one** identity (`identity_id`; NULL means anybody), set by the org admin; for GPUs and nodes, also by a team admin who holds that identity (§11.1).
 - The rule: a resource of identity X can be had and seen only by X's members (whose membership has not ended); the org admin sees and manages it. Team admins, reviewers and members of project groups get no exception. Opening one you may not see by its id is always a 404.
-- The resources that use identities now: GPU nodes and single GPUs (§11), and mount points (below).
+- The resources that use identities now: machines, GPU nodes and single GPUs (§11), and mount points (below).
+- **Machines** (v0.27): a node of identity X is for X's members only. The others' accounts are still synced there (files show their names) but locked on it: `!` before the password, the account expired, no ssh keys, no docker / sudo. The snapshot's `machines` carries `only` (the usernames who may log in there); a change of who holds an identity, or a membership ending, moves the serial of the org's teams (endings are noticed by the server once a minute, `identity_members.ended_seen`). GPUs follow the node's identity as before.
 
 **Isolating a mount point by identity**
 
@@ -2315,6 +2331,8 @@ Projects ask for the GPUs of compute nodes and use them for a set time. The port
 
 - **A node is a machine token** (§6.1): every node already has its own token, named after the host. The node (`nodes`) is made the first time its token reports, and belongs to the token's team. Which identity it belongs to is an org-level setting (§2.11).
 - **A machine installed again**: a new token that reports the hostname of a node of the team takes that node over, with its mode and identities.
+- **Report first, sync later**: `portal-agent report` tells the portal the hostname and GPUs and syncs nothing. Once the node is in the portal its identity can be set (§2.11) before accounts are synced, so nobody logs in before the identity is in place.
+- **The list of machines**: the team's Servers tab lists every node with its docker / sudo (§2.8).
 - **The agent reports** (`POST /sync/v1/node`): `portal-agent follow` reports the hostname and the GPUs `nvidia-smi` sees (UUID, index, model, memory). It sends them when they change, and once an hour as a heartbeat. When `nvidia-smi` fails nothing is sent, rather than a node without GPUs.
 - **GPUs are known by UUID**: the index can change after a reboot or a card swap; the UUID does not. The web shows the index. A GPU missing from the report is marked absent, and its past requests are kept.
 - **Identity** (§2.11): a node can belong to an identity, and its GPUs follow it unless a GPU is given its own.

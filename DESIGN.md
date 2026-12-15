@@ -175,6 +175,21 @@ team admin 以上可以替 user 勾選兩個屬性：`docker`、`sudo`。它們�
 - 屬性是 team 層級的：勾了就在這個 team 的每台節點生效。個別節點要排除，在該節點的 agent 設定關掉（§6.1）。
 - `docker`、`sudo`、`wheel` 列為保留字，不能當 username 或 group name，否則節點的 `/etc/group` 會出現兩個同名群組。
 
+**每台機器各自設定（v0.27）**
+
+- 每個人的 docker / sudo 屬性是**預設機器**：沒有自己設定的機器都照它，包括還沒向 portal 回報過的機器。升級前的設定都在這裡。
+- 節點（§11.1）可以改成**自己設定**：先複製一份預設當起點，所以切換那一刻機器上什麼都不變，之後再增減；改回照預設時它自己的清單刪除。
+- 在 team 的「主機」分頁設定，權限和預設相同（`users.host_groups`，team admin）。節點屬於某個身分時，只有符合身分的人看得到、改得到（§2.11）。
+- 快照多了 `machines`：主機名稱對應這台的規則，`host_groups` 是這台每個人的群組，`only` 見 §2.11。agent 用自己的主機名稱（`/proc/sys/kernel/hostname`）挑出那一列套用，沒有就照每個人的屬性。快照仍是整個 team 一份，快取不變。
+- 改節點的清單、身分或主機名稱都讓 team serial 加一。
+
+```
+GET    /teams/{team}/servers                     # {default: {docker, sudo}, servers: [{id, hostname, seen_at, identity, gpus,
+                                                 #   own_host_groups, docker, sudo}]}：users.host_groups
+PUT    /nodes/{n}/host-groups                    # {own: true|false}：改成自己設定（先複製預設），或改回預設
+PUT    /nodes/{n}/host-groups/{docker|sudo}      # {users: [username]}：整份取代；只有自己設定的節點
+```
+
 ### 2.9 專案的草稿與審核
 
 建立專案分兩步（v0.25 起）：先寫**草稿**，再**建立**或**提交審核**。v0.24 以前是先建立一個「等待審核」的群組，它在審核前就占用名稱與 gid，也不能有存放區。
@@ -323,7 +338,8 @@ POST /me/notifications/read                       # {ids?}：不給 ids 就是�
 
 - 資源可以屬於**一個**身分（`identity_id`；NULL 是不限），由 org admin 設定；GPU 與節點也可以由有那個身分的 team admin 設定（§11.1）。
 - 規則：資源屬於身分 X，就只有 X 的成員（未到期）拿得到、看得到；org admin 看得到也管得到。team admin、審核員、專案群組的成員都沒有例外。看不到的資源，用 id 打開一律 404。
-- 目前用到身分的資源：GPU 節點與單張 GPU（§11），以及掛載點（見下）。
+- 目前用到身分的資源：主機、GPU 節點與單張 GPU（§11），以及掛載點（見下）。
+- **主機**（v0.27）：節點屬於身分 X 時，只有 X 的成員能登入那台。其他人的帳號照樣同步（檔案顯示得出名字），但在那台被鎖住：密碼前加 `!`、帳號過期、沒有 ssh key、沒有 docker / sudo。快照的 `machines` 帶 `only`（那台能登入的 username）；身分成員變動或到期都讓 org 內 team 的 serial 加一（到期由 server 每分鐘檢查，`identity_members.ended_seen`）。GPU 照舊跟著節點的身分。
 
 **掛載點的身分隔離**
 
@@ -2034,6 +2050,8 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 
 - **節點就是一個 machine token**（§6.1）：每台節點本來就有自己的 token，以主機名稱命名。token 第一次回報時建立節點（`nodes`），節點屬於 token 的 team。它歸哪個身分是 org 層的設定（§2.11）。
 - **同一台機器重新安裝**：新的 token 回報的主機名稱和 team 裡某個節點相同時，沿用那個節點（換上新 token），模式與身分設定都保留。
+- **新機器先回報、再同步**：`portal-agent report` 只回報主機名稱與 GPU，不同步任何東西。節點出現在 portal 之後，可以先設定身分（§2.11），再開始同步帳號，誰都不會在身分設好之前登入。
+- **主機列表**：team 的「主機」分頁列出所有節點與各自的 docker / sudo（§2.8）。
 - **agent 回報**（`POST /sync/v1/node`）：`portal-agent follow` 回報主機名稱與 `nvidia-smi` 看到的 GPU（UUID、編號、型號、記憶體）。有變化才送，另外每小時送一次當作心跳。`nvidia-smi` 失敗時不送，免得被當成一台沒有 GPU 的節點。
 - **GPU 以 UUID 認**：編號在重開機或換卡之後可能變，UUID 不會。網頁顯示編號。回報裡不見了的 GPU 標成「不在」，歷史申請保留。
 - **身分**（§2.11）：節點可以屬於一個身分，底下的 GPU 預設跟著它；單張 GPU 也可以另外指定。
