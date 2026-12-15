@@ -26,6 +26,8 @@ const SERVICE: &str = include_str!("../../../deploy/account-agent.service");
 const TIMER: &str = include_str!("../../../deploy/account-agent.timer");
 const FOLLOW_SERVICE: &str = include_str!("../../../deploy/account-agent-follow.service");
 const JOBS_SERVICE: &str = include_str!("../../../deploy/account-agent-jobs.service");
+/// code-server-hub's GPU policy for a node whose GPUs the portal hands out (DESIGN §11.3).
+const HUB_CONF_GPU: &str = include_str!("../../../deploy/code-server-hub-conf_gpu.py");
 
 /// What may be downloaded, and as what.
 const FILES: [(&str, &str); 3] = [
@@ -133,6 +135,10 @@ pub fn routes() -> Router<AppRef> {
         .route(
             "/install/account-agent-jobs.service",
             get(|| async { text(JOBS_SERVICE, "text/plain; charset=utf-8") }),
+        )
+        .route(
+            "/install/code-server-hub/conf_gpu.py",
+            get(|| async { text(HUB_CONF_GPU, "text/x-python; charset=utf-8") }),
         )
         .route("/install/SHA256SUMS", get(sums))
         .route("/install/files/{name}", get(file))

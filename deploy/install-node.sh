@@ -266,6 +266,21 @@ if [ "$JOBS" = 1 ]; then
 	exit 0
 fi
 
+# ---- code-server-hub ---------------------------------------------------------------------------
+# Containers get the GPUs the portal hands out (DESIGN §11.3): the agent writes
+# /var/lib/account-agent/gpus.json, this policy reads it. One that is there is left alone.
+HUB_STATUS="這台沒有 code-server-hub"
+if [ -d /etc/code-server-hub ]; then
+	if [ -e /etc/code-server-hub/conf_gpu.py ]; then
+		HUB_STATUS="已有 /etc/code-server-hub/conf_gpu.py，沒有動它"
+	else
+		say "code-server-hub：容器的 GPU 改照 portal 的申請（/etc/code-server-hub/conf_gpu.py）"
+		fetch /install/code-server-hub/conf_gpu.py "$WORK/conf_gpu.py"
+		install -o root -g root -m 0644 "$WORK/conf_gpu.py" /etc/code-server-hub/conf_gpu.py
+		HUB_STATUS="已安裝 /etc/code-server-hub/conf_gpu.py：容器的 GPU 照 portal 的申請"
+	fi
+fi
+
 say "安裝 systemd 服務（portal 一有變動就同步，另有每 15 分鐘一次的保險）"
 fetch /install/account-agent.service "$WORK/account-agent.service"
 fetch /install/account-agent.timer "$WORK/account-agent.timer"
@@ -305,6 +320,7 @@ say "完成"
 echo "  agent：   /usr/local/bin/portal-agent（設定 $CONFIG）"
 echo "  同步：    $SYNC_STATUS"
 echo "  核心模組：$KMOD_STATUS"
+echo "  GPU：     $HUB_STATUS"
 echo "  記錄：    journalctl -u account-agent.service -u account-agent-follow.service"
 [ "$KMOD" = 2 ] && exit 3
 exit 0

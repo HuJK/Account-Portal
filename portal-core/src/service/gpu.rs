@@ -136,6 +136,11 @@ impl GpuService {
                 .filter(|u| !u.locked)
                 .map(|u| u.username.as_str().to_string())
                 .collect(),
+            locked: users
+                .iter()
+                .filter(|u| u.locked)
+                .map(|u| u.username.as_str().to_string())
+                .collect(),
             ..Default::default()
         };
         for m in cx.store.mount_list(team)? {

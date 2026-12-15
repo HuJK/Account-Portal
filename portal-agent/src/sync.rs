@@ -204,12 +204,18 @@ pub fn follow(config: &Config) -> Result<()> {
         }
         let state = State::load(&config.paths.state);
         let path = format!(
-            "/sync/v1/watch?accounts={}&nodes={}&wait={FOLLOW_WAIT}",
-            state.tag.unwrap_or_default(),
-            state.nodes_tag.unwrap_or_default()
+            "/sync/v1/watch?accounts={}&nodes={}&access={}&wait={FOLLOW_WAIT}",
+            state.tag.clone().unwrap_or_default(),
+            state.nodes_tag.clone().unwrap_or_default(),
+            crate::access::tag(config).unwrap_or_default()
         );
         due = match client.get::<serde_json::Value>(&path, None) {
-            Ok(Pulled::Fresh { .. }) => true,
+            // Only the accounts and the volume list call for a run; the access plan is
+            // fetched below either way.
+            Ok(Pulled::Fresh { value, .. }) => {
+                value["accounts"].as_str() != state.tag.as_deref()
+                    || value["nodes"].as_str() != state.nodes_tag.as_deref()
+            }
             Ok(Pulled::NotModified) => false,
             Err(e) => {
                 log(format!("{e:#}"));
@@ -217,5 +223,7 @@ pub fn follow(config: &Config) -> Result<()> {
                 false
             }
         };
+        // At least every half minute: requests start and end on time on this node.
+        crate::access::tick(&client, config);
     }
 }

@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 pub struct AccessPlan {
     /// Every user of the team who is not locked.
     pub users: Vec<String>,
+    /// Locked users: no GPU and no mount point, whatever else says so.
+    #[serde(default)]
+    pub locked: Vec<String>,
     /// Identity key → username → end of the membership (`None`: no end). Only identities
     /// that something in this plan belongs to.
     #[serde(default)]
@@ -193,7 +196,10 @@ pub struct ReportedGpu {
 }
 
 /// `/var/lib/account-agent/gpus.json`, the file code-server-hub reads: the same shape as its
-/// own mirror (`{"version", "users": {name: [gpu, …]}}`).
+/// own mirror (`{"version", "users": {name: [gpu, …]}}`). GPUs are named by their index on
+/// this node, as the NVIDIA CDI spec names them, so a node in `shared` mode gives exactly what
+/// the hub's own `"all"` gives. Every user of the team is listed, locked ones with none; a
+/// user not listed is not the portal's.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuFile {
     pub version: u64,
@@ -225,6 +231,7 @@ mod tests {
     fn plan() -> AccessPlan {
         AccessPlan {
             users: vec!["alice".into(), "bob".into(), "carol".into()],
+            locked: Vec::new(),
             identities: BTreeMap::from([(
                 "phd".to_string(),
                 BTreeMap::from([("alice".to_string(), None), ("bob".to_string(), Some(500))]),

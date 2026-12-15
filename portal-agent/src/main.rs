@@ -3,6 +3,7 @@
 //! Runs as root: `follow` as a service that hears of changes at once, `sync` from a timer
 //! as a safety net.
 
+mod access;
 mod client;
 mod config;
 mod etc;
@@ -44,7 +45,16 @@ fn main() -> Result<()> {
         config::Config::load(&path)
     };
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["sync"] | ["sync", "--dry-run"] => sync::sync(&config()?, args.len() == 2),
+        ["sync"] => {
+            let config = config()?;
+            let done = sync::sync(&config, false);
+            // The GPU and mount files too, in case `follow` is not running.
+            if let Ok(client) = client::Client::new(&config) {
+                access::tick(&client, &config);
+            }
+            done
+        }
+        ["sync", "--dry-run"] => sync::sync(&config()?, true),
         ["follow"] => sync::follow(&config()?),
         ["jobs"] | ["jobs", "--once"] => jobs::run(&config()?, args.len() == 2),
         _ => bail!("{USAGE}"),
