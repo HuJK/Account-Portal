@@ -2081,56 +2081,49 @@ async function pageUser(teamId, userId) {
 // ---- group -----------------------------------------------------------------------------
 
 async function pageGroup(id) {
-  const g = await api('GET', `/groups/${id}`);
-  const t = await team(g.team_id);
+  return projectPage({ g: await api('GET', `/groups/${id}`) });
+}
+
+async function pageDraft(id) {
+  return projectPage({ d: await api('GET', `/drafts/${id}`) });
+}
+
+/**
+ * A project, as a draft (DESIGN §2.9) or as the project group it became: one page for both,
+ * so it looks the same before and after. What only a group has (gid, usage, GPUs, admins)
+ * shows once it is one. A person's own group uses the same page.
+ */
+async function projectPage({ g, d }) {
+  const p = g || d;
+  const t = await team(p.team_id);
   const admin = teamAdmin(t);
-  const owner = admin || me.owner_of.includes(g.id);
-  const manager = owner || me.admin_of.includes(g.id);
-  const [users, volumes, storages, templates, usage] = await Promise.all([
-    api('GET', `/teams/${t.id}/users`),
-    api('GET', `/groups/${g.id}/volumes`),
-    api('GET', `/teams/${t.id}/storages`),
+  const isUserGroup = !!g && g.kind === 'user';
+  const owner = d ? d.may.edit : admin || me.owner_of.includes(g.id);
+  const manager = d ? d.may.edit : owner || me.admin_of.includes(g.id);
+  const [users, templates, volumes, usage, storages] = await Promise.all([
+    !d || d.may.edit ? api('GET', `/teams/${t.id}/users`).catch(() => []) : [],
     api('GET', '/volume-templates').catch(() => []),
-    api('GET', `/groups/${g.id}/usage`).catch(() => null),
+    g ? api('GET', `/groups/${g.id}/volumes`) : null,
+    g ? api('GET', `/groups/${g.id}/usage`).catch(() => null) : null,
+    g ? api('GET', `/teams/${t.id}/storages`).catch(() => []) : null,
   ]);
-  const isUserGroup = g.kind === 'user';
-  const dl = 'dl-group-users';
-
-  const memberEditor = (title, list, editable, path, sub) => {
-    const chips = h('div', { class: 'chips' }, list.length ? list.map((name) => h('span', { class: 'chip' + (editable ? '' : ' static') }, name,
-      editable ? h('button', { type: 'button', title: tr('移除', 'Remove'), onclick: () => act(() => api('PUT', path, { users: list.filter((x) => x !== name) }), tr(`已移除 ${name}`, `Removed ${name}`)) }, '×') : null))
-      : h('span', { class: 'muted' }, tr('（沒有人）', '(nobody)')));
-    const form = editable ? inlineAdd({ placeholder: 'username', list: dl, label: tr('加入 user', 'Add user'),
-      onAdd: (name) => act(() => api('PUT', path, { users: [...list, name] }), tr(`已加入 ${name}`, `Added ${name}`)) }) : null;
-    return panel(title, { sub }, chips, form);
-  };
-
-  const facts = h('dl', { class: 'facts' },
-    h('dt', null, 'gid'), h('dd', null, g.gid),
-    h('dt', null, tr('種類', 'Kind')), h('dd', null, isUserGroup ? tr(`${g.owner} 的 user group`, `user group of ${g.owner}`) : tr('專案群組', 'project group')),
-    isUserGroup ? null : [h('dt', null, tr('可見度', 'Visibility')), h('dd', null, VISIBILITY[g.visibility] ?? g.visibility)],
-    [h('dt', null, tr('容量上限', 'Quota')), h('dd', null, quotaText(g.quota),
-      isUserGroup ? h('div', { class: 'muted small' }, tr('只算在設定為計入 user group 的掛載點上', 'Counted only on mount points set to count user groups')) : null)],
-    isUserGroup || !g.description ? null : [h('dt', null, tr('用途說明', 'What it is for')), h('dd', { class: 'pre-wrap' }, g.description)],
-    h('dt', null, 'Owner'), h('dd', null, g.owner || '—'),
-    h('dt', null, 'Team'), h('dd', null, link(`/teams/${t.id}/groups`, t.name)));
-
+  const dl = 'dl-project-users';
+  const badges = d ? [draftBadge(d)]
+    : [isUserGroup ? badge('user group') : badge(tr('專案', 'project'), 'accent'), statusBadge(g),
+      owner ? badge(tr('你可以管理', 'you manage it'), 'accent') : manager ? badge(tr('你是 admin', 'you are admin'), 'accent') : null];
   const out = [
     h('datalist', { id: dl }, users.map((u) => h('option', { value: u.username }, u.full_name || ''))),
-    pageHead(groupLabel(g), { crumbs: [link(`/teams/${t.id}`, t.name), link(`/teams/${t.id}/groups`, tr('專案群組', 'Project groups'))],
-      sub: g.display_name ? [mono(g.name), ` · gid ${g.gid}`] : `gid ${g.gid}`, actions: [isUserGroup ? badge('user group') : badge(tr('專案', 'project'), 'accent'),
-        statusBadge(g), owner ? badge(tr('你可以管理', 'you manage it'), 'accent') : manager ? badge(tr('你是 admin', 'you are admin'), 'accent') : null] }),
+    pageHead(groupLabel(p), { crumbs: [link(`/teams/${t.id}`, t.name), link(`/teams/${t.id}/groups`, tr('專案群組', 'Project groups'))],
+      sub: [mono(p.name), g ? ` · gid ${g.gid}` : null, (p.owner ? tr(` · ${p.owner} 的專案`, ` · ${p.owner}'s project`) : null)],
+      actions: badges }),
   ];
-  out.push(h('div', { class: 'grid2' },
-    panel(tr('概要', 'Summary'), null, facts),
-    memberEditor(tr('成員', 'Members'), g.members, manager, `/groups/${g.id}/members`,
-      tr(`${g.members.length} 人；節點上這個群組的成員`, `${g.members.length} ${g.members.length === 1 ? 'member' : 'members'}; members of this group on the nodes`))));
-  if (usage) out.push(groupUsagePanel(g, t, usage));
-  if (!isUserGroup) {
-    const gpus = await groupGpuPanel(g, t, manager);
-    if (gpus) out.push(gpus);
-  }
-  if (!isUserGroup) {
+  if (d) out.push(...draftNotices(d));
+  const actions = d ? draftActions(d, t) : groupActions(g, t, admin);
+  if (actions.length) out.push(h('div', { class: 'row' }, ...actions));
+  out.push(h('div', { class: 'grid2' }, projectSettings({ g, d, t, admin, owner }), projectMembers({ g, d, manager, dl })));
+  if (g && !isUserGroup) {
+    const memberEditor = (title, list, editable, path, sub) => panel(title, { sub },
+      nameChips(list, editable, (next) => api('PUT', path, { users: next }), dl));
     out.push(h('div', { class: 'grid2' },
       memberEditor(tr('專案群組 admin', 'Project group admins'), g.admins, owner, `/groups/${g.id}/admins`, tr('可以管理成員', 'Can manage members')),
       admin ? panel('Owner', { sub: tr('owner 可以管理 admin 與存放區', 'The owner manages admins and volumes') }, makeForm({
@@ -2145,89 +2138,199 @@ async function pageGroup(id) {
         },
       })) : h('div')));
   }
-
-  out.push(volumesPanel({ g, t, volumes, storages, templates, manager }));
-
-  if (owner && !admin && !isUserGroup) {
-    out.push(panel(tr('名稱與可見度', 'Name and visibility'), null, makeForm({
-      columns: 1,
-      fields: [
-        { name: 'display_name', label: tr('名稱', 'Name'), value: g.display_name },
-        { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: g.visibility, options: VIS_OPTIONS, hint: VIS_HINT },
-        descriptionField(g.description),
-      ],
-      onSubmit: async (v) => {
-        await api('PATCH', `/groups/${g.id}`, { display_name: v.display_name, visibility: v.visibility, description: v.description || '' });
-        await refresh();
-        toast(tr('已儲存', 'Saved'));
-      },
-    })));
-  }
-
-  // A person's own group: its quota is an admin's to set, so nobody gives themselves room
-  // without limit.
-  if (admin && isUserGroup) {
-    out.push(panel(tr('容量上限', 'Quota'), { sub: tr('只有 team admin 能改；使用者自己不能', 'Only a team admin changes it; the user cannot') }, makeForm({
-      columns: 1,
-      fields: [quotaField(g.quota || 0, tr('預設 100；0 = 不限。這個群組 gid 的所有檔案都算，包括 home 與舊資料夾；只在設定為計入 user group 的掛載點生效',
-        'Default 100; 0 = no limit. Every file with this group\'s gid counts, home and old folders included; only on mount points set to count user groups'))],
-      onSubmit: async (f) => {
-        const q = quotaBytes(f.quota || '0');
-        if (q === (g.quota || 0)) return toast(tr('沒有變更', 'No changes'));
-        await api('PATCH', `/groups/${g.id}`, { quota: q });
-        await refresh();
-        toast(tr('已儲存', 'Saved'));
-      },
-    })));
-  }
-  if (admin && !isUserGroup) {
-    out.push(panel(tr('專案群組設定', 'Project group settings'), null,
-      makeForm({
-        fields: [
-          { name: 'display_name', label: tr('名稱', 'Name'), value: g.display_name, wide: true },
-          { name: 'name', label: 'id', value: g.name, hint: tr('節點上的群組名稱；改了節點上的群組也會改名', 'The group name on the nodes; changing it renames the group on the nodes') },
-          { name: 'gid', label: 'gid', type: 'number', value: g.gid },
-          { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: g.visibility, options: VIS_OPTIONS, wide: true, hint: VIS_HINT },
-          quotaField(g.quota || 0, tr('這個專案在每個掛載點上最多能用多少；0 = 不限（改用掛載點給專案的預設）。掛載點上個別設定的優先',
-            'How much the project may use on each mount point; 0 = no limit (the mount point\'s default for projects applies instead). What is set for it on a mount point goes first')),
-          descriptionField(g.description),
-        ],
-        onSubmit: async (v) => {
-          const patch = {};
-          if ((v.description || '') !== (g.description || '')) patch.description = v.description || '';
-          if (quotaBytes(v.quota || '0') !== (g.quota || 0)) patch.quota = quotaBytes(v.quota || '0');
-          if (v.display_name !== (g.display_name || '')) patch.display_name = v.display_name;
-          if (v.visibility !== g.visibility) patch.visibility = v.visibility;
-          if (v.name !== g.name) { checkGroupId(v.name); patch.name = v.name; }
-          if (v.gid !== g.gid) patch.gid = v.gid;
-          if (!Object.keys(patch).length) return toast(tr('沒有變更', 'No changes'));
-          await api('PATCH', `/groups/${g.id}`, patch);
-          await refresh();
-          toast(tr('已儲存', 'Saved'));
-        },
-      }),
-      h('div', { class: 'spread' },
-        h('p', { class: 'muted' }, tr('名下還有未封存的存放區，或 NAS 上還有屬於它的檔案時，不能刪除。',
-          'Cannot be deleted while it owns volumes that are not archived, or while files on the NAS still belong to it.')),
-        h('button', { class: 'danger', type: 'button', onclick: () => formDialog({
-          title: tr(`刪除專案群組 ${g.name}？`, `Delete project group ${g.name}?`),
-          intro: tr('節點下一次同步時群組會消失，它的 gid 之後會再分配給新專案，所以 NAS 上還有屬於它的檔案時會拒絕刪除（用量每 5 分鐘左右讀一次）。封存的存放區不算。',
-            'The group disappears at the next sync of the nodes, and its gid will be given to a new project later, so it is refused while files on the NAS still belong to it (usage is read about every 5 minutes). Archived volumes do not count.'),
-          columns: 1, danger: true, submitText: tr('刪除', 'Delete'),
-          fields: [
-            { name: 'typed', label: tr(`輸入「${g.name}」確認`, `Type "${g.name}" to confirm`) },
-            { name: 'force', label: tr('即使還有成員也刪除', 'Delete even if it still has members'), type: 'checkbox', value: false },
-          ],
-          onSubmit: async (v) => {
-            if (v.typed !== g.name) throw new Error(tr('輸入的文字不符', 'The text does not match'));
-            await api('DELETE', `/groups/${g.id}${v.force ? '?force=true' : ''}`);
-            await loadMe();
-            toast(tr(`已刪除 ${g.name}`, `Deleted ${g.name}`));
-            go(`/teams/${t.id}/groups`);
-          },
-        }) }, tr('刪除專案群組', 'Delete project group')))));
+  out.push(projectVolumes({ g, d, t, volumes, storages, templates, manager }));
+  if (usage) out.push(groupUsagePanel(g, t, usage));
+  if (g && !isUserGroup) {
+    const gpus = await groupGpuPanel(g, t, manager);
+    if (gpus) out.push(gpus);
   }
   return h('div', { class: 'page' }, ...out);
+}
+
+/** A draft sent back, or one that cannot become a project as it stands. */
+function draftNotices(d) {
+  const out = [];
+  if (d.status === 'rejected') {
+    out.push(h('div', { class: 'notice warn' }, tr(`審核沒有通過${d.reason ? `：${d.reason}` : '。'}修改後可以再提交。`, `It was sent back${d.reason ? `: ${d.reason}` : '.'} Change it and submit it again.`)));
+  }
+  if (d.problems.length) {
+    out.push(h('div', { class: 'notice warn' },
+      h('strong', null, tr('現在還不能建立：', 'It cannot become a project as it stands:')),
+      h('ul', null, d.problems.map((x) => {
+        const v = d.volumes.find((y) => y.id === x.volume);
+        return h('li', null, v ? `${v.path || v.name}：` : null, PROBLEM[x.code] || x.detail);
+      })),
+      d.may.decide ? h('div', { class: 'muted small' }, tr('可以直接在下面修改，或退回讓申請人修改。', 'Change it below, or send it back for whoever asked to change it.')) : null));
+  }
+  return out;
+}
+
+function draftActions(d, t) {
+  const post = (what, done) => act(async () => {
+    const r = await api('POST', `/drafts/${d.id}/${what}`, {});
+    if (r && r.gid !== undefined) { await loadMe(); go(`/groups/${r.id}`); }
+  }, done);
+  return [
+    notesButton([t]),
+    d.may.submit ? h('button', { class: 'primary', type: 'button', disabled: d.problems.length > 0, onclick: () => post('submit', tr('已提交審核', 'Submitted for review')) }, tr('提交審核', 'Submit for review')) : null,
+    d.may.create ? h('button', { class: 'primary', type: 'button', disabled: d.problems.length > 0, onclick: () => post('create', tr('已建立', 'Created')) }, tr('建立', 'Create')) : null,
+    d.may.withdraw ? h('button', { type: 'button', onclick: () => post('withdraw', tr('已撤回，可以修改', 'Withdrawn; it can be changed')) }, tr('撤回修改', 'Withdraw to change')) : null,
+    d.may.decide ? h('button', { class: 'primary', type: 'button', disabled: d.problems.length > 0, onclick: () => approveDialog(d) }, tr('同意', 'Approve')) : null,
+    d.may.decide && d.status === 'submitted' ? h('button', { class: 'danger', type: 'button', onclick: () => rejectDialog(d) }, tr('退回', 'Send back')) : null,
+    d.may.delete ? h('button', { class: 'ghost danger', type: 'button', onclick: () => confirmAction({
+      title: tr(`刪除草稿 ${groupLabel(d)}？`, `Delete the draft ${groupLabel(d)}?`), confirmText: tr('刪除', 'Delete'),
+      message: tr('草稿與它規劃的存放區都會刪除；NAS 上沒有任何東西要動。', 'The draft and the volumes it plans are deleted; nothing on the NAS is touched.'),
+      onConfirm: async () => { await api('DELETE', `/drafts/${d.id}`); toast(tr('已刪除草稿', 'Draft deleted')); go('/'); },
+    }) }, tr('刪除草稿', 'Delete draft')) : null,
+  ].filter(Boolean);
+}
+
+function groupActions(g, t, admin) {
+  if (!admin || g.kind === 'user') return [];
+  return [h('button', { class: 'ghost danger', type: 'button', onclick: () => formDialog({
+    title: tr(`刪除專案群組 ${g.name}？`, `Delete project group ${g.name}?`),
+    intro: tr('名下還有未封存的存放區、還沒結束的 GPU 申請，或 NAS 上還有屬於它的檔案時，不能刪除（用量每 5 分鐘左右讀一次，封存的存放區不算）。節點下一次同步時群組會消失，它的 gid 之後會再分配給新專案。',
+      'It cannot be deleted while it owns volumes that are not archived, has GPU requests that have not ended, or while files on the NAS still belong to it (usage is read about every 5 minutes; archived volumes do not count). The group disappears at the next sync of the nodes, and its gid will be given to a new project later.'),
+    columns: 1, danger: true, submitText: tr('刪除', 'Delete'),
+    fields: [
+      { name: 'typed', label: tr(`輸入「${g.name}」確認`, `Type "${g.name}" to confirm`) },
+      { name: 'force', label: tr('即使還有成員也刪除', 'Delete even if it still has members'), type: 'checkbox', value: false },
+    ],
+    onSubmit: async (v) => {
+      if (v.typed !== g.name) throw new Error(tr('輸入的文字不符', 'The text does not match'));
+      await api('DELETE', `/groups/${g.id}${v.force ? '?force=true' : ''}`);
+      await loadMe();
+      toast(tr(`已刪除 ${g.name}`, `Deleted ${g.name}`));
+      go(`/teams/${t.id}/groups`);
+    },
+  }) }, tr('刪除專案群組', 'Delete project group'))];
+}
+
+/** One panel for what a project is: the fields each may change as a form, the rest as facts. */
+function projectSettings({ g, d, t, admin, owner }) {
+  const p = g || d;
+  const isUserGroup = !!g && g.kind === 'user';
+  const facts = [];
+  const fact = (k, v) => facts.push(h('dt', null, k), h('dd', null, v));
+  const fields = [];
+  let save = null;
+  const nameField = { name: 'display_name', label: tr('名稱', 'Name'), value: p.display_name, wide: true };
+  const idField = { name: 'name', label: 'id', value: p.name, wide: true,
+    hint: g ? tr('節點上的群組名稱；改了節點上的群組也會改名', 'The group name on the nodes; changing it renames the group on the nodes') : null };
+  const visField = { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: p.visibility, options: VIS_OPTIONS, wide: true, hint: g ? VIS_HINT : null };
+  if (d) {
+    if (d.may.edit) {
+      fields.push(nameField, idField, visField, quotaField(d.quota), descriptionField(d.description));
+      save = async (v) => {
+        checkGroupId(v.name);
+        await api('PATCH', `/drafts/${d.id}`, { display_name: v.display_name, name: v.name, visibility: v.visibility,
+          quota: quotaBytes(v.quota || '0'), description: v.description || '' });
+      };
+    }
+  } else if (isUserGroup) {
+    fact(tr('種類', 'Kind'), tr(`${g.owner} 的 user group`, `user group of ${g.owner}`));
+    const hint = tr('預設 100；0 = 不限。這個群組 gid 的所有檔案都算，包括 home 與舊資料夾；只在設定為計入 user group 的掛載點生效，只有 team admin 能改',
+      'Default 100; 0 = no limit. Every file with this group\'s gid counts, home and old folders included; only on mount points set to count user groups; only a team admin changes it');
+    if (admin) {
+      fields.push(quotaField(g.quota || 0, hint));
+      save = async (v) => api('PATCH', `/groups/${g.id}`, { quota: quotaBytes(v.quota || '0') });
+    } else {
+      fact(tr('容量上限', 'Quota'), [quotaText(g.quota), h('div', { class: 'muted small' }, hint)]);
+    }
+  } else if (admin) {
+    fields.push(nameField, idField, { name: 'gid', label: 'gid', type: 'number', value: g.gid, wide: true }, visField,
+      quotaField(g.quota || 0, tr('這個專案在每個掛載點上最多能用多少；0 = 不限（改用掛載點給專案的預設）。掛載點上個別設定的優先',
+        'How much the project may use on each mount point; 0 = no limit (the mount point\'s default for projects applies instead). What is set for it on a mount point goes first')),
+      descriptionField(g.description));
+    save = async (v) => {
+      const patch = {};
+      if ((v.description || '') !== (g.description || '')) patch.description = v.description || '';
+      if (quotaBytes(v.quota || '0') !== (g.quota || 0)) patch.quota = quotaBytes(v.quota || '0');
+      if (v.display_name !== (g.display_name || '')) patch.display_name = v.display_name;
+      if (v.visibility !== g.visibility) patch.visibility = v.visibility;
+      if (v.name !== g.name) { checkGroupId(v.name); patch.name = v.name; }
+      if (v.gid !== g.gid) patch.gid = v.gid;
+      if (!Object.keys(patch).length) throw new Error(tr('沒有變更', 'No changes'));
+      await api('PATCH', `/groups/${g.id}`, patch);
+    };
+  } else if (owner) {
+    fields.push(nameField, visField, descriptionField(g.description));
+    fact(tr('容量上限', 'Quota'), quotaText(g.quota));
+    save = async (v) => api('PATCH', `/groups/${g.id}`, { display_name: v.display_name, visibility: v.visibility, description: v.description || '' });
+  }
+  if (!save) {
+    if (!isUserGroup) fact(tr('可見度', 'Visibility'), VISIBILITY[p.visibility] ?? p.visibility);
+    if (!isUserGroup) fact(tr('容量上限', 'Quota'), quotaText(p.quota));
+    if (p.description) fact(tr('用途說明', 'What it is for'), h('div', { class: 'pre-wrap' }, p.description));
+  }
+  fact('Team', link(`/teams/${t.id}/groups`, t.name));
+  return panel(tr('專案設定', 'Project settings'), null,
+    h('dl', { class: 'facts' }, ...facts),
+    save ? makeForm({ columns: 1, fields, onSubmit: async (v) => { await save(v); toast(tr('已儲存', 'Saved')); await refresh(); } }) : null);
+}
+
+/** Who is in it: the owner first. A draft's members become the group's when it is made. */
+function projectMembers({ g, d, manager, dl }) {
+  const ownerName = (g || d).owner;
+  const list = d ? [d.owner, ...d.members] : g.members;
+  const editable = d ? d.may.edit : manager;
+  const chips = h('div', { class: 'chips' }, list.length ? list.map((name) => {
+    const fixed = d && name === d.owner;
+    return h('span', { class: 'chip' + (editable && !fixed ? '' : ' static') }, name,
+      name === ownerName ? h('span', { class: 'muted small' }, ' owner') : null,
+      editable && !fixed ? h('button', { type: 'button', title: tr('移除', 'Remove'), onclick: () => act(() => (d
+        ? api('PUT', `/drafts/${d.id}/members`, { users: d.members.filter((x) => x !== name) })
+        : api('PUT', `/groups/${g.id}/members`, { users: g.members.filter((x) => x !== name) })), tr(`已移除 ${name}`, `Removed ${name}`)) }, '×') : null);
+  }) : h('span', { class: 'muted' }, tr('（沒有人）', '(nobody)')));
+  const add = editable ? inlineAdd({ placeholder: 'username', list: dl, label: tr('加入 user', 'Add user'),
+    onAdd: (name) => act(() => (d
+      ? api('PUT', `/drafts/${d.id}/members`, { users: [...d.members, name] })
+      : api('PUT', `/groups/${g.id}/members`, { users: [...g.members, name] })), tr(`已加入 ${name}`, `Added ${name}`)) }) : null;
+  const n = list.length;
+  return panel(tr('成員', 'Members'), {
+    sub: d ? tr(`${n} 人；建立後成為節點上這個群組的成員`, `${n} ${n === 1 ? 'member' : 'members'}; members of the group on the nodes once it is made`)
+      : tr(`${n} 人；節點上這個群組的成員`, `${n} ${n === 1 ? 'member' : 'members'}; members of this group on the nodes`),
+  }, chips, add);
+}
+
+/** Where a project's volume may go for the asker, worked out by the server (§2.9). */
+async function projectPlaces(t) {
+  const list = await api('GET', `/teams/${t.id}/places`);
+  return list.map((x) => ({ storage: x.storage, volume: x.volume || null }));
+}
+
+/** The volumes: a draft's planned ones, a group's real ones; the same way to add one. */
+function projectVolumes({ g, d, t, volumes, storages, templates, manager }) {
+  if (d) {
+    const byVolume = new Map(d.problems.filter((x) => x.volume != null).map((x) => [x.volume, x]));
+    const rows = d.volumes.map((v) => {
+      const problem = byVolume.get(v.id);
+      return h('tr', null,
+        h('td', null, v.storage ? mono(`${v.storage.name}:/${v.path || v.name}`) : mono(v.name)),
+        h('td', null, v.template === '' ? h('span', { class: 'faint' }, tr('不用', 'none')) : v.template ? mono(v.template) : h('span', { class: 'faint' }, tr('位置的預設', 'the place\'s default'))),
+        h('td', null, problem ? badge(PROBLEM[problem.code] || problem.detail, 'danger') : badge(tr('可以建立', 'fine'), 'ok')),
+        h('td', { class: 'actions' }, d.may.edit ? [
+          h('button', { class: 'small', type: 'button', onclick: () => formDialog({
+            title: tr('改名', 'Rename'), columns: 1, submitText: tr('改名', 'Rename'),
+            fields: [{ name: 'name', label: tr('名稱', 'Name'), value: v.name, required: true, wide: true }],
+            onSubmit: async (f) => { await api('PATCH', `/drafts/${d.id}/volumes/${v.id}`, { name: f.name }); await refresh(); },
+          }) }, tr('改名', 'Rename')),
+          h('button', { class: 'small danger', type: 'button', onclick: () => act(() => api('DELETE', `/drafts/${d.id}/volumes/${v.id}`), tr('已移除', 'Removed')) }, tr('移除', 'Remove'))] : null));
+    });
+    const add = d.may.edit ? h('button', { class: 'primary', type: 'button', onclick: async () => draftVolumeDialog(d, t, await projectPlaces(t), templates) }, tr('規劃存放區', 'Plan a volume')) : null;
+    return panel(tr('存放區', 'Volumes'), { flush: true, actions: add, sub: tr('專案建立時一起建立', 'Made together with the project') },
+      table([tr('位置', 'Where'), tr('模板', 'Template'), tr('狀態', 'Status'), ''], rows, tr('還沒有規劃存放區。', 'No volumes planned yet.')));
+  }
+  const add = manager ? [
+    h('button', { class: 'primary', type: 'button', onclick: async () => {
+      const places = await projectPlaces(t);
+      if (!places.length) return toast(tr('沒有你可以建立存放區的位置；請管理員在分類上開放「可建立下層」。', 'There is no place you may create a volume in; ask an admin to allow creating below a category.'), 'error');
+      createVolumeDialog({ t, places, groups: [g], templates, group: g, onlyGroup: true });
+    } }, tr('建立存放區', 'Create volume')),
+    h('button', { class: 'ghost small', type: 'button', title: tr('到瀏覽頁挑任何一個你能建立的位置', 'Pick any place you may create in on the browse page'),
+      onclick: () => { creatingFor = g; go('/browse'); } }, tr('其他位置…', 'Elsewhere…')),
+  ] : null;
+  return volumesPanel({ g, volumes, storages, add });
 }
 
 // Volumes as a tree: each under its parent; one whose parent is not in the list (another
@@ -2667,14 +2770,15 @@ const templateDirs = (subs, prefix = '') => (subs || []).flatMap((x) => [prefix 
  * Creating a volume: where, whose, its name, with which template. `group` preselects whose
  * it is. The name follows the group and the template follows the place until they are typed.
  */
-function createVolumeDialog({ t, places, groups, templates, group, name, onCreated }) {
+function createVolumeDialog({ t, places, groups, templates, group, name, onCreated, onlyGroup = false }) {
   const NEW = 'new';
   const mine = myUserIn(t.id);
   const own = mine ? groups.find((x) => x.kind === 'user' && x.owner_user_id === mine.id) : null;
   const projects = groups.filter((x) => x.kind !== 'user' && x.status === 'active' && managesGroup(t, x.id));
   // Where new projects are reviewed, one cannot be made and used in the same breath.
   const reviewed = t.group_approval && !teamAdmin(t);
-  const groupOptions = [
+  // From a project's own page the volume is that project's.
+  const groupOptions = onlyGroup && group ? [[group.id, groupLabel(group)]] : [
     ...(own ? [[own.id, tr(`我自己（${own.name}）`, `Myself (${own.name})`)]] : []),
     ...projects.map((x) => [x.id, groupLabel(x)]),
     ...(reviewed ? [] : [[NEW, tr('＋ 建立新的專案群組…', '+ New project group…')]]),
@@ -2755,21 +2859,18 @@ function createVolumeDialog({ t, places, groups, templates, group, name, onCreat
   el.name.select();
 }
 
-function volumesPanel({ g, t, volumes, storages, templates, manager }) {
+function volumesPanel({ g, volumes, storages, add }) {
   const holder = h('div');
   const archivedCount = volumes.filter((v) => v.archived_at).length;
   const toggle = h('input', { type: 'checkbox' });
   const draw = () => holder.replaceChildren(volumeTree(volumes, { showArchived: toggle.checked, storages }));
   toggle.addEventListener('change', draw);
   draw();
-  // Where it goes is chosen by walking there: the list of places could be very long.
-  const create = manager ? h('button', { class: 'primary', type: 'button', disabled: !storages.length, onclick: () => { creatingFor = g; go('/browse'); } }, tr('建立存放區', 'Create volume')) : null;
   return panel(tr('存放區', 'Volumes'), {
     flush: true,
-    sub: !storages.length ? tr('這個 team 還沒有 storage', 'This team has no storage yet')
-      : tr(`${volumes.length - archivedCount} 個使用中${archivedCount ? `、${archivedCount} 個已封存` : ''}`,
-        `${volumes.length - archivedCount} in use${archivedCount ? `, ${archivedCount} archived` : ''}`),
-    actions: [archivedCount ? h('label', { class: 'check small' }, toggle, h('span', null, tr('顯示已封存', 'Show archived'))) : null, create],
+    sub: tr(`${volumes.length - archivedCount} 個使用中${archivedCount ? `、${archivedCount} 個已封存` : ''}`,
+      `${volumes.length - archivedCount} in use${archivedCount ? `, ${archivedCount} archived` : ''}`),
+    actions: [archivedCount ? h('label', { class: 'check small' }, toggle, h('span', null, tr('顯示已封存', 'Show archived'))) : null, ...(add || [])],
   }, holder);
 }
 
@@ -2791,17 +2892,6 @@ const PROBLEM = {
   volume_taken: tr('這個位置已經有同名的存放區', 'a volume of that name is there already'),
   volume_twice: tr('同一個位置規劃了兩次', 'planned twice'),
 };
-
-/** Where a draft's volume may go: the storages' top levels and the volumes open to the asker. */
-async function draftPlaces(t) {
-  const storages = await api('GET', `/teams/${t.id}/storages`).catch(() => []);
-  const per = await Promise.all(storages.map(async (st) => {
-    const storage = await api('GET', `/storages/${st.id}`).catch(() => st);
-    const page = await api('GET', `/storages/${st.id}/volumes?open=1&limit=200`).catch(() => ({ items: [] }));
-    return [{ storage }, ...page.items.map((volume) => ({ storage, volume }))];
-  }));
-  return per.flat().filter((place) => canCreateIn(t, place));
-}
 
 function draftVolumeDialog(d, t, places, templates) {
   if (!places.length) {
@@ -2844,109 +2934,6 @@ function draftVolumeDialog(d, t, places, templates) {
   form.querySelector('.form-error').before(h('label', { class: 'field' }, h('span', null, tr('NAS 上的位置', 'Location on the NAS')), preview));
   form.addEventListener('input', (ev) => sync(ev.target.name));
   sync('place');
-}
-
-async function pageDraft(id) {
-  const d = await api('GET', `/drafts/${id}`);
-  const t = await team(d.team_id);
-  const [users, templates] = await Promise.all([
-    d.may.edit ? api('GET', `/teams/${t.id}/users`).catch(() => []) : [],
-    api('GET', '/volume-templates').catch(() => []),
-  ]);
-  const dl = 'dl-draft-users';
-  const general = d.problems.filter((p) => p.volume == null);
-  const byVolume = new Map(d.problems.filter((p) => p.volume != null).map((p) => [p.volume, p]));
-  const problemText = (p) => PROBLEM[p.code] || p.detail;
-  const post = (what, done) => act(async () => {
-    const r = await api('POST', `/drafts/${d.id}/${what}`, {});
-    if (r && r.gid !== undefined) { await loadMe(); go(`/groups/${r.id}`); }
-  }, done);
-
-  const actions = [
-    notesButton([t]),
-    d.may.submit ? h('button', { class: 'primary', type: 'button', disabled: d.problems.length > 0, onclick: () => post('submit', tr('已提交審核', 'Submitted for review')) }, tr('提交審核', 'Submit for review')) : null,
-    d.may.create ? h('button', { class: 'primary', type: 'button', disabled: d.problems.length > 0, onclick: () => post('create', tr('已建立', 'Created')) }, tr('建立', 'Create')) : null,
-    d.may.withdraw ? h('button', { type: 'button', onclick: () => post('withdraw', tr('已撤回，可以修改', 'Withdrawn; it can be changed')) }, tr('撤回修改', 'Withdraw to change')) : null,
-    d.may.decide ? h('button', { class: 'primary', type: 'button', disabled: d.problems.length > 0, onclick: () => approveDialog(d) }, tr('同意', 'Approve')) : null,
-    d.may.decide && d.status === 'submitted' ? h('button', { class: 'danger', type: 'button', onclick: () => rejectDialog(d) }, tr('退回', 'Send back')) : null,
-    d.may.delete ? h('button', { class: 'ghost danger', type: 'button', onclick: () => confirmAction({
-      title: tr(`刪除草稿 ${groupLabel(d)}？`, `Delete the draft ${groupLabel(d)}?`), confirmText: tr('刪除', 'Delete'),
-      message: tr('草稿與它規劃的存放區都會刪除；NAS 上沒有任何東西要動。', 'The draft and the volumes it plans are deleted; nothing on the NAS is touched.'),
-      onConfirm: async () => { await api('DELETE', `/drafts/${d.id}`); toast(tr('已刪除草稿', 'Draft deleted')); go('/'); },
-    }) }, tr('刪除草稿', 'Delete draft')) : null,
-  ];
-  const out = [
-    h('datalist', { id: dl }, users.map((u) => h('option', { value: u.username }, u.full_name || ''))),
-    pageHead(groupLabel(d), { crumbs: [link(`/teams/${t.id}`, t.name), link(`/teams/${t.id}/groups`, tr('專案群組', 'Project groups'))],
-      sub: [mono(d.name), tr(` · ${d.owner} 的專案`, ` · ${d.owner}'s project`)], actions: [draftBadge(d)] }),
-  ];
-  if (d.status === 'rejected') {
-    out.push(h('div', { class: 'notice warn' }, tr(`審核沒有通過${d.reason ? `：${d.reason}` : '。'}修改後可以再提交。`, `It was sent back${d.reason ? `: ${d.reason}` : '.'} Change it and submit it again.`)));
-  }
-  if (d.problems.length) {
-    out.push(h('div', { class: 'notice warn' },
-      h('strong', null, tr('現在還不能建立：', 'It cannot become a project as it stands:')),
-      h('ul', null, d.problems.map((p) => {
-        const v = d.volumes.find((x) => x.id === p.volume);
-        return h('li', null, v ? `${v.path || v.name}：` : null, problemText(p));
-      })),
-      d.may.decide ? h('div', { class: 'muted small' }, tr('可以直接在下面修改，或退回讓申請人修改。', 'Change it below, or send it back for whoever asked to change it.')) : null));
-  }
-  out.push(h('div', { class: 'row' }, ...actions.filter(Boolean)));
-
-  // The project group it is to be.
-  const settings = d.may.edit
-    ? makeForm({
-      columns: 1,
-      fields: [
-        { name: 'display_name', label: tr('名稱', 'Name'), value: d.display_name, wide: true },
-        { name: 'name', label: 'id', value: d.name, wide: true },
-        { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: d.visibility, options: VIS_OPTIONS, wide: true },
-        quotaField(d.quota),
-        descriptionField(d.description),
-      ],
-      onSubmit: async (v) => {
-        checkGroupId(v.name);
-        await api('PATCH', `/drafts/${d.id}`, { display_name: v.display_name, name: v.name, visibility: v.visibility,
-          quota: quotaBytes(v.quota || '0'), description: v.description || '' });
-        toast(tr('已儲存', 'Saved'));
-        await refresh();
-      },
-    })
-    : h('dl', { class: 'facts' },
-      h('dt', null, 'id'), h('dd', null, mono(d.name)),
-      h('dt', null, tr('可見度', 'Visibility')), h('dd', null, VISIBILITY[d.visibility] ?? d.visibility),
-      h('dt', null, tr('容量上限', 'Quota')), h('dd', null, quotaText(d.quota)),
-      d.description ? [h('dt', null, tr('用途說明', 'What it is for')), h('dd', { class: 'pre-wrap' }, d.description)] : null,
-      general.length ? null : null);
-  const members = [d.owner, ...d.members];
-  const memberPanel = panel(tr('成員', 'Members'), null,
-    h('div', { class: 'chips' }, members.map((name, k) => h('span', { class: 'chip' + (d.may.edit && k ? '' : ' static') }, name,
-      k === 0 ? h('span', { class: 'muted small' }, ' owner') : null,
-      d.may.edit && k ? h('button', { type: 'button', title: tr('移除', 'Remove'), onclick: () => act(() => api('PUT', `/drafts/${d.id}/members`, { users: d.members.filter((x) => x !== name) }), tr(`已移除 ${name}`, `Removed ${name}`)) }, '×') : null))),
-    d.may.edit ? inlineAdd({ placeholder: 'username', list: dl, label: tr('加入 user', 'Add user'),
-      onAdd: (name) => act(() => api('PUT', `/drafts/${d.id}/members`, { users: [...d.members, name] }), tr(`已加入 ${name}`, `Added ${name}`)) }) : null);
-  out.push(h('div', { class: 'grid2' }, panel(tr('專案設定', 'Project settings'), null, settings), memberPanel));
-
-  // The volumes it is to get.
-  const rows = d.volumes.map((v) => {
-    const p = byVolume.get(v.id);
-    return h('tr', null,
-      h('td', null, v.storage ? mono(`${v.storage.name}:/${v.path || v.name}`) : mono(v.name)),
-      h('td', null, v.template === '' ? h('span', { class: 'faint' }, tr('不用', 'none')) : v.template ? mono(v.template) : h('span', { class: 'faint' }, tr('位置的預設', 'the place\'s default'))),
-      h('td', null, p ? badge(problemText(p), 'danger') : badge(tr('可以建立', 'fine'), 'ok')),
-      h('td', { class: 'actions' }, d.may.edit ? [
-        h('button', { class: 'small', type: 'button', onclick: () => formDialog({
-          title: tr('改名', 'Rename'), columns: 1, submitText: tr('改名', 'Rename'),
-          fields: [{ name: 'name', label: tr('名稱', 'Name'), value: v.name, required: true, wide: true }],
-          onSubmit: async (f) => { await api('PATCH', `/drafts/${d.id}/volumes/${v.id}`, { name: f.name }); await refresh(); },
-        }) }, tr('改名', 'Rename')),
-        h('button', { class: 'small danger', type: 'button', onclick: () => act(() => api('DELETE', `/drafts/${d.id}/volumes/${v.id}`), tr('已移除', 'Removed')) }, tr('移除', 'Remove'))] : null));
-  });
-  const add = d.may.edit ? h('button', { type: 'button', onclick: async () => draftVolumeDialog(d, t, await draftPlaces(t), templates) }, tr('規劃存放區', 'Plan a volume')) : null;
-  out.push(panel(tr('存放區', 'Volumes'), { flush: true, actions: add },
-    table([tr('位置', 'Where'), tr('模板', 'Template'), tr('狀態', 'Status'), ''], rows, tr('還沒有規劃存放區。', 'No volumes planned yet.'))));
-  return h('div', { class: 'page' }, ...out);
 }
 
 // ---- volume ----------------------------------------------------------------------------

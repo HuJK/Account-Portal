@@ -6402,3 +6402,56 @@ async fn default_identity_is_everybody() {
     let snap = t.get("/sync/v1/snapshot", &node01).await.ok().body;
     assert!(snap.get("machines").is_none());
 }
+
+/// Where a project's volume may go (§2.9): the storage's top for those who may create there,
+/// and the places open to more than their managers whose new volumes are a project's; not the
+/// folders a template opens for people's own subfolders.
+#[tokio::test]
+async fn places_for_a_project() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice) = t.member(team, "alice").await;
+    let tree = t.tree(team).await;
+    let g = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &alice,
+            json!({ "name": "speech" }),
+        )
+        .await
+        .ok()
+        .id();
+    // a dataset under Audio: its template opens a folder for everyone's own subfolders
+    t.volume(&tree.audio, &alice, json!({ "name": "Speech", "group": g }))
+        .await;
+    let paths = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|p| match p["volume"].as_object() {
+                Some(v) => v["path"].as_str().unwrap().to_string(),
+                None => "/".to_string(),
+            })
+            .collect()
+    };
+    let all = t.get(&format!("/api/v1/teams/{team}/places"), &t.root).await.ok().body;
+    let mine = t.get(&format!("/api/v1/teams/{team}/places"), &alice).await.ok().body;
+    let volumes = t.get(&format!("/api/v1/groups/{g}/volumes"), &t.root).await.ok().body;
+    let opened: Vec<String> = volumes
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["child_policy"] != "managers")
+        .map(|v| {
+            format!(
+                "{} ({})",
+                v["path"].as_str().unwrap(),
+                v["child_owner"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert!(!opened.is_empty(), "the template opens something below the dataset");
+    assert!(opened.iter().all(|o| o.ends_with("(creator)")), "{opened:?}");
+    assert_eq!(paths(&all), ["/", "Code", "Dataset/Audio"]);
+    assert_eq!(paths(&mine), ["Code", "Dataset/Audio"]);
+}
