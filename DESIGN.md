@@ -298,10 +298,10 @@ POST /me/notifications/read                       # {ids?}：不給 ids 就是�
 | 新增、刪除身分；改名稱、說明、是否公開 | ✅ | ✅ | | | |
 | 指派身分 admin | ✅ | ✅ | | | |
 | 加入或移除成員、設到期日、審核身分申請 | ✅ | ✅ | ✅（自己管的身分） | | |
-| 把資源歸給身分（GPU 節點、掛載點） | ✅ | ✅ | | | |
+| 把資源歸給身分（GPU 節點、掛載點） | ✅ | ✅ | | ✅（只限 GPU 與節點，自己有的身分，§11.1） | |
 | 申請公開的身分 | | | | | ✅ |
 
-- **team admin 沒有特權**：team admin 自己有哪些身分，就只看得到、管得到那些身分的資源，也不能給任何人身分。要讓某位 team admin 管某個身分的成員，由 org admin 另外把他設成那個身分的 admin。
+- **team admin 沒有特權**：team admin 自己有哪些身分，就只看得到、管得到那些身分的資源，也不能給任何人身分。他有某個身分時，可以改屬於那個身分的 GPU 與節點的設定，包括改歸自己有的其他身分或改成不限（§11.1）。要讓某位 team admin 管某個身分的成員，由 org admin 另外把他設成那個身分的 admin。
 - **身分 admin** 只管成員名單（`identity_admins`，每個身分各一份），不會因此成為成員；看得到哪些資源照成員資格。他可以把自己加進成員。
 - **org admin**（與 system admin）看得到 org 內所有身分與資源，因為資源要由他歸給身分。
 
@@ -321,7 +321,7 @@ POST /me/notifications/read                       # {ids?}：不給 ids 就是�
 
 **資源怎麼看身分**
 
-- 資源可以屬於**一個**身分（`identity_id`；NULL 是不限），由 org admin 設定。
+- 資源可以屬於**一個**身分（`identity_id`；NULL 是不限），由 org admin 設定；GPU 與節點也可以由有那個身分的 team admin 設定（§11.1）。
 - 規則：資源屬於身分 X，就只有 X 的成員（未到期）拿得到、看得到；org admin 看得到也管得到。team admin、審核員、專案群組的成員都沒有例外。看不到的資源，用 id 打開一律 404。
 - 目前會用到的資源是 GPU 節點與單張 GPU（§11）。掛載點的隔離先記下設計，暫時不做（見下）。
 
@@ -399,13 +399,14 @@ CREATE UNIQUE INDEX identity_requests_pending ON identity_requests(identity_id, 
 | 把存放區轉給別的 group | ✅ | ✅ | ✅ | ✅（兩邊都是 owner） | | |
 | 自己 user group 的 members | | | | | | ✅（身為 owner） |
 | 改自己密碼 / ssh keys / 基本資料 | | | | | | ✅ |
-| 新增或刪除身分、指派身分 admin、把資源歸給身分（§2.11） | ✅ | ✅ | | | | |
+| 新增或刪除身分、指派身分 admin（§2.11） | ✅ | ✅ | | | | |
+| 把資源歸給身分；改 GPU 與節點的設定（§11.1） | ✅ | ✅ | ✅（只限 GPU 與節點，自己有的身分） | | | |
 | 管理身分成員（身分 admin 也可以，限自己管的身分） | ✅ | ✅ | | | | |
 
 設計決策：**ranges 由 org admin 設定**（team 建立/編輯時），team admin 只能在範圍內操作——
 range 是 org 分配給 team 的資源，讓 team admin 自己改等於沒有隔離。
 
-**身分和 team admin 分開**（v0.27）：team admin 對身分沒有特權，只看得到自己身分的資源，也不能給人身分；身分的成員由各身分的 admin 管（§2.11）。
+**身分和 team admin 分開**（v0.27）：team admin 對身分沒有特權，只看得到自己身分的資源，也不能給人身分；身分的成員由各身分的 admin 管（§2.11）。他有某個身分時，可以改屬於那個身分的 GPU 與節點的設定（§11.1）。
 
 角色儲存：`accounts.is_system_admin` flag + `org_admins(org_id, account_id)` +
 `team_admins(team_id, account_id)`；group owner/admins 參照 **User**（他們本來就得是 team 成員），
@@ -2030,8 +2031,8 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 - **節點就是一個 machine token**（§6.1）：每台節點本來就有自己的 token，以主機名稱命名。token 第一次回報時建立節點（`nodes`），節點屬於 token 的 team。它歸哪個身分是 org 層的設定（§2.11）。
 - **agent 回報**：`portal-agent` 同步時順便回報主機名稱、`nvidia-smi` 看到的 GPU（UUID、編號、型號、記憶體），以及本機的 NFS 掛載（本機路徑對應位址與匯出路徑，給掛載點隔離用）。有變化才送，另外每小時送一次當作心跳。
 - **GPU 以 UUID 認**：編號在重開機或換卡之後可能變，UUID 不會。網頁顯示編號，給 hub 的是 UUID。回報裡不見了的 GPU 標成「不在」，歷史申請保留。
-- **身分**（§2.11）：節點可以屬於一個身分，底下的 GPU 預設跟著它；單張 GPU 也可以另外指定。由 org admin 設定。
-- **模式**：每台節點一個，決定沒人申請的 GPU 給誰。由 org admin 設定。
+- **身分**（§2.11）：節點可以屬於一個身分，底下的 GPU 預設跟著它；單張 GPU 也可以另外指定。
+- **模式**：每台節點一個，決定沒人申請的 GPU 給誰。
 
 | 模式 | 沒人申請的 GPU | 用途 |
 |---|---|---|
@@ -2040,6 +2041,12 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 | `reserved` | 沒人拿得到，只有申請的專案能用 | 全面改成申請制 |
 
 - 從 `shared` 切到 `mixed`，只要還沒有生效中的申請，就沒有人會少掉 GPU。
+- **誰能改**（模式、節點的身分、單張 GPU 的身分）：org admin，以及節點所屬 team 裡有那個身分的 team admin。
+  - 單張 GPU：team admin 要有這張 GPU 目前的身分；沒有身分的 GPU，那個 team 的 team admin 都可以改。
+  - 整台節點的設定（模式、節點的身分）：team admin 要看得到這台節點上的每一張 GPU，因為改了會影響全部。
+  - 改身分時，team admin 只能改成自己有的身分，或改成不限。改成自己沒有的身分，等於把它交給自己不在的身分，之後看不到也改不回來，這要由 org admin 做。
+  - 型號、記憶體、UUID 是 agent 回報的，不能改。
+  - 每次修改都記 audit。
 
 ### 11.2 申請
 
@@ -2097,8 +2104,8 @@ GET  /sync/v1/gpus?wait=50[&since=<version>]   # 整份：{"version": 12, "users
 
 ```
 GET    /teams/{team}/nodes                       # 看得到的節點：[{id, hostname, seen_at, gpu_mode, identity, gpus: [{id, uuid, index, model, memory_mb, present, identity}]}]
-PATCH  /nodes/{n}                                # {gpu_mode?, identity?}：org admin
-PATCH  /gpus/{g}                                 # {identity?}：org admin；null = 跟著節點
+PATCH  /nodes/{n}                                # {gpu_mode?, identity?}：org admin，或看得到整台節點的 team admin（§11.1）
+PATCH  /gpus/{g}                                 # {identity?}：org admin，或有這張 GPU 身分的 team admin；null = 跟著節點
 GET    /nodes/{n}/schedule?from=&to=             # 這段時間每張 GPU 的申請（看得到的）
 GET    /groups/{g}/gpu-requests                  # 這個專案的申請
 POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose}：專案的 owner、admin

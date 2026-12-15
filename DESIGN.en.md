@@ -344,10 +344,10 @@ An **identity** is a special kind of group at the org level, such as master's st
 | Add or delete identities; change their names, description, whether public | ✅ | ✅ | | | |
 | Appoint identity admins | ✅ | ✅ | | | |
 | Add or remove members, set end dates, decide identity requests | ✅ | ✅ | ✅ (the identities they manage) | | |
-| Give resources to an identity (GPU nodes, mount points) | ✅ | ✅ | | | |
+| Give resources to an identity (GPU nodes, mount points) | ✅ | ✅ | | ✅ (GPUs and nodes only, to identities they hold, §11.1) | |
 | Ask for a public identity | | | | | ✅ |
 
-- **Team admins get nothing extra**: a team admin sees and manages only the resources of the identities they hold themselves, and cannot give anybody an identity. For a team admin to manage an identity's members, the org admin also makes them an admin of that identity.
+- **Team admins get nothing extra**: a team admin sees and manages only the resources of the identities they hold themselves, and cannot give anybody an identity. When they hold an identity, they can change the settings of the GPUs and nodes that belong to it, including moving them to another identity they hold or opening them to anybody (§11.1). For a team admin to manage an identity's members, the org admin also makes them an admin of that identity.
 - **An identity admin** only manages the member list (`identity_admins`, one list per identity) and does not become a member by it; which resources they see still follows membership. They may add themselves as a member.
 - **The org admin** (and the system admin) sees every identity and resource of the org, since they are the ones who give resources to identities.
 
@@ -367,7 +367,7 @@ An **identity** is a special kind of group at the org level, such as master's st
 
 **How resources use identities**
 
-- A resource can belong to **one** identity (`identity_id`; NULL means anybody), set by the org admin.
+- A resource can belong to **one** identity (`identity_id`; NULL means anybody), set by the org admin; for GPUs and nodes, also by a team admin who holds that identity (§11.1).
 - The rule: a resource of identity X can be had and seen only by X's members (whose membership has not ended); the org admin sees and manages it. Team admins, reviewers and members of project groups get no exception. Opening one you may not see by its id is always a 404.
 - The resources that use it now are GPU nodes and single GPUs (§11). Isolation of mount points is designed below but not built yet.
 
@@ -446,7 +446,8 @@ levels below within their scope.
 | Hand a volume to another group | ✅ | ✅ | ✅ | ✅ (owner of both groups) | | |
 | Members of one's own user group | | | | | | ✅ (as owner) |
 | Change own password / ssh keys / profile | | | | | | ✅ |
-| Add or delete identities, appoint identity admins, give resources to an identity (§2.11) | ✅ | ✅ | | | | |
+| Add or delete identities, appoint identity admins (§2.11) | ✅ | ✅ | | | | |
+| Give resources to an identity; change the settings of GPUs and nodes (§11.1) | ✅ | ✅ | ✅ (GPUs and nodes only, identities they hold) | | | |
 | Manage an identity's members (identity admins too, for the identities they manage) | ✅ | ✅ | | | | |
 
 Design decision: **ranges are set by the org admin** (at team creation/edit);
@@ -456,7 +457,8 @@ isolation.
 
 **Identities are kept apart from team admins** (v0.27): a team admin gets nothing extra for
 identities; they see only the resources of their own identities and cannot give anybody an
-identity. Each identity's members are managed by its own admins (§2.11).
+identity. Each identity's members are managed by its own admins (§2.11). When they hold an
+identity, they can change the settings of the GPUs and nodes that belong to it (§11.1).
 
 Role storage: `accounts.is_system_admin` flag + `org_admins(org_id,
 account_id)` + `team_admins(team_id, account_id)`. Group owner/admins reference
@@ -2310,8 +2312,8 @@ Projects ask for the GPUs of compute nodes and use them for a set time. The port
 - **A node is a machine token** (§6.1): every node already has its own token, named after the host. The node (`nodes`) is made the first time its token reports, and belongs to the token's team. Which identity it belongs to is an org-level setting (§2.11).
 - **The agent reports**: when it syncs, `portal-agent` also reports the hostname, the GPUs `nvidia-smi` sees (UUID, index, model, memory), and the host's NFS mounts (each local path with its address and exported path, for mount point isolation). It sends them when they change, and once an hour as a heartbeat.
 - **GPUs are known by UUID**: the index can change after a reboot or a card swap; the UUID does not. The web shows the index, the hub gets the UUID. A GPU missing from the report is marked absent, and its past requests are kept.
-- **Identity** (§2.11): a node can belong to an identity, and its GPUs follow it unless a GPU is given its own. Set by the org admin.
-- **Mode**: one per node, saying who gets the GPUs nobody asked for. Set by the org admin.
+- **Identity** (§2.11): a node can belong to an identity, and its GPUs follow it unless a GPU is given its own.
+- **Mode**: one per node, saying who gets the GPUs nobody asked for.
 
 | Mode | GPUs nobody asked for | When |
 |---|---|---|
@@ -2320,6 +2322,12 @@ Projects ask for the GPUs of compute nodes and use them for a set time. The port
 | `reserved` | nobody; only projects that asked get GPUs | requests only |
 
 - Going from `shared` to `mixed` takes no GPU from anybody as long as no request is active.
+- **Who may change them** (the mode, the node's identity, a single GPU's identity): the org admin, and team admins of the node's team who hold that identity.
+  - A single GPU: the team admin must hold the GPU's current identity; a GPU with no identity can be changed by any team admin of that team.
+  - A whole node (mode, the node's identity): the team admin must be able to see every GPU on the node, since the change touches all of them.
+  - When changing an identity, a team admin can only pick one they hold, or none. Picking one they do not hold would hand the resource to an identity they are not in, which they could then neither see nor undo; that is for the org admin.
+  - Model, memory and UUID come from the agent and cannot be changed.
+  - Every change is audited.
 
 ### 11.2 Requests
 
@@ -2377,8 +2385,8 @@ GET  /sync/v1/gpus?wait=50[&since=<version>]   # everything: {"version": 12, "us
 
 ```
 GET    /teams/{team}/nodes                       # the nodes one may see: [{id, hostname, seen_at, gpu_mode, identity, gpus: [{id, uuid, index, model, memory_mb, present, identity}]}]
-PATCH  /nodes/{n}                                # {gpu_mode?, identity?}: org admin
-PATCH  /gpus/{g}                                 # {identity?}: org admin; null = follow the node
+PATCH  /nodes/{n}                                # {gpu_mode?, identity?}: org admin, or a team admin who sees the whole node (§11.1)
+PATCH  /gpus/{g}                                 # {identity?}: org admin, or a team admin who holds the GPU's identity; null = follow the node
 GET    /nodes/{n}/schedule?from=&to=             # each GPU's requests in that time (those one may see)
 GET    /groups/{g}/gpu-requests                  # the project's requests
 POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose}: the project's owner, admins
