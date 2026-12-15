@@ -502,21 +502,32 @@ impl SqliteStore<'_> {
 impl Store for SqliteStore<'_> {
     // ---- orgs ---------------------------------------------------------------------------
     fn org_get(&self, id: OrgId) -> Result<Org> {
-        self.one("SELECT id, name FROM orgs WHERE id = ?1", [id.0], |r| {
-            Ok(Org {
-                id: OrgId(r.get(0)?),
-                name: r.get(1)?,
-            })
-        })
+        self.one(
+            "SELECT id, name, default_identity_id FROM orgs WHERE id = ?1",
+            [id.0],
+            org,
+        )
         .map_err(missing("org", id.0))
     }
     fn org_list(&self) -> Result<Vec<Org>> {
-        self.rows("SELECT id, name FROM orgs ORDER BY name", [], |r| {
-            Ok(Org {
-                id: OrgId(r.get(0)?),
-                name: r.get(1)?,
-            })
-        })
+        self.rows("SELECT id, name, default_identity_id FROM orgs ORDER BY name", [], org)
+    }
+    fn org_set_default_identity(&mut self, id: OrgId, identity: Option<IdentityId>) -> Result<()> {
+        self.exec_one(
+            "UPDATE orgs SET default_identity_id = ?2 WHERE id = ?1",
+            params![id.0, identity.map(|i| i.0)],
+            "org",
+            id.0,
+        )?;
+        // Nodes and mount points of no identity are the default's: say it once.
+        if let Some(i) = identity {
+            self.exec("UPDATE nodes SET identity_id = NULL WHERE identity_id = ?1", [i.0])?;
+            self.exec(
+                "UPDATE mount_points SET identity_id = NULL WHERE identity_id = ?1",
+                [i.0],
+            )?;
+        }
+        Ok(())
     }
     fn org_insert(&mut self, name: &str) -> Result<OrgId> {
         self.insert("INSERT INTO orgs (name) VALUES (?1)", [name]).map(OrgId)
@@ -2548,6 +2559,14 @@ fn ssh_key(r: &Row<'_>) -> rusqlite::Result<SshKey> {
 }
 
 // ---- identities, nodes and GPUs (DESIGN §2.11, §11) --------------------------------------
+
+fn org(r: &Row<'_>) -> rusqlite::Result<Org> {
+    Ok(Org {
+        id: OrgId(r.get(0)?),
+        name: r.get(1)?,
+        default_identity: r.get::<_, Option<i64>>(2)?.map(IdentityId),
+    })
+}
 
 const IDENTITY: &str = "id, org_id, key, gid, name_zh, name_en, description, public, created_at";
 

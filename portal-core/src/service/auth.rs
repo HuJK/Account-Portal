@@ -85,6 +85,11 @@ impl AuthService {
                 .map(|m| (m.identity, m.expires_at))
                 .collect(),
             identity_admin_of: store.identities_administered(account.id)?.into_iter().collect(),
+            default_identities: users
+                .iter()
+                .map(|u| store.team_get(u.team_id).and_then(|t| store.org_get(t.org_id)))
+                .filter_map(|o| o.map(|o| o.default_identity).transpose())
+                .collect::<Result<_>>()?,
         })
     }
 

@@ -321,6 +321,7 @@ fn management() -> Router<AppRef> {
         // identities (DESIGN §2.11)
         .route("/orgs/{org}/identities", get(access::list).post(access::create))
         .route("/orgs/{org}/identity-range", put(access::set_range))
+        .route("/orgs/{org}/default-identity", put(access::set_default))
         .route(
             "/identities/{identity}",
             get(access::get).patch(access::update).delete(access::delete),

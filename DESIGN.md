@@ -305,6 +305,7 @@ POST /me/notifications/read                       # {ids?}：不給 ids 就是�
 - **屬於誰**：身分與它的成員都在 org 層。成員是 portal 帳號（Account），不是某個 team 的 User，所以一個人在 org 內每個 team 都帶著同樣的身分。用 `users.account_id` 對到 User；沒有綁帳號的 User 沒有任何身分。
 - **gid**：每個身分有一個 gid，從 org 的身分範圍分配（`org_ranges`，org admin 在組織頁設定，不能和 org 內任何 team 的 range 重疊，資料庫 trigger 也擋）。在節點與 NAS 上的名稱是 `id-<key>`；`id-` 開頭保留給身分，不能當 username 或 group name。目前只有 portal 用到它，掛載點的 NAS 隔離（見下）做的時候才同步到節點。
 - **到期**：成員可以設到期日（畢業、合作結束）。過了就不算成員，不必有人去刪。到期前 14 天通知本人與這個身分的 admin，可以續期。
+- **預設身分**（v0.27）：org admin 可以把一個身分設成組織的預設身分（例如 `lab`）。所有組織成員（在組織的任何 team 有 user 的帳號）都帶著它，不必也不能另外加人、申請，註冊表單也不列它。主機與掛載點沒有指定身分時就是它（設成它等於不指定），網頁上顯示它的名字，不再寫「不限」；單張 GPU 可以明確指定它，例如把 phd 節點上的一張卡開給所有人。
 
 **誰管什麼**：和 team admin 分開。
 
@@ -364,6 +365,7 @@ GET    /identities/{i}/requests                  # 待審的身分申請：org a
 POST   /identity-requests/{r}/approve            # {expires_at?}
 POST   /identity-requests/{r}/reject             # {reason?}
 PUT    /orgs/{org}/identity-range                # {lo, hi}：org admin；不能和 org 內 team 的 range 重疊
+PUT    /orgs/{org}/default-identity              # {identity: id | null}：org admin；GET /orgs/{org}/identities 多了 default
 GET    /me                                       # 多了 identities: [id]（現在有的）、identity_admin_of: [id]
 GET    /me/identities                            # {managed, held, requests, open}：管理的、有的、申請過的、可以申請的公開身分
 DELETE /identity-requests/{r}                    # 撤回自己還在等的申請

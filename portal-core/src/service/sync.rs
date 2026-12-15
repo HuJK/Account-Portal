@@ -55,6 +55,8 @@ impl SyncService {
         // only its members may log in (§2.11); the rest go by the users as listed.
         let mut machines: BTreeMap<String, MachineRules> = BTreeMap::new();
         let mut members_of: BTreeMap<IdentityId, Vec<String>> = BTreeMap::new();
+        // Every member of the org holds its default identity: no machine is closed by it.
+        let default = store.org_get(team.org_id)?.default_identity;
         for node in store.node_list(team.id)? {
             let mut rules = MachineRules::default();
             if node.own_host_groups {
@@ -66,7 +68,7 @@ impl SyncService {
                 }
                 rules.host_groups = Some(own);
             }
-            if let Some(i) = node.identity {
+            if let Some(i) = node.identity.filter(|i| Some(*i) != default) {
                 if let std::collections::btree_map::Entry::Vacant(slot) = members_of.entry(i) {
                     let accounts: Vec<AccountId> = store
                         .identity_members(i)?

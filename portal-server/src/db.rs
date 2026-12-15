@@ -63,6 +63,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0023_node_host_groups",
         include_str!("../migrations/0023_node_host_groups.sql"),
     ),
+    (
+        "0024_default_identity",
+        include_str!("../migrations/0024_default_identity.sql"),
+    ),
 ];
 
 /// Read connections kept around; more are opened on demand and dropped afterwards.

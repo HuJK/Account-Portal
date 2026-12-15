@@ -37,6 +37,8 @@ id!(
 pub struct Org {
     pub id: OrgId,
     pub name: String,
+    /// Every member of the org holds it (DESIGN §2.11).
+    pub default_identity: Option<IdentityId>,
 }
 
 #[derive(Debug, Clone)]

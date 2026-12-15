@@ -251,7 +251,10 @@ impl MountService {
             }
             None => None,
         };
-        cx.store.mount_set_identity(id, identity)?;
+        // The default identity is what no identity means for a mount point (§2.11).
+        let default = cx.store.org_get(scope.org)?.default_identity;
+        cx.store
+            .mount_set_identity(id, identity.filter(|i| Some(*i) != default))?;
         cx.audit(
             actor,
             AuditScope::Team(scope),

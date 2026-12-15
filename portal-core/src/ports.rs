@@ -148,6 +148,9 @@ pub trait Store {
     fn org_rename(&mut self, id: OrgId, name: &str) -> Result<()>;
     /// Refused while the org has teams (DESIGN §2.5).
     fn org_delete(&mut self, id: OrgId) -> Result<()>;
+    /// The identity every member of the org holds; nodes and mount points given it so far
+    /// go back to no identity, which is the default's (DESIGN §2.11).
+    fn org_set_default_identity(&mut self, id: OrgId, identity: Option<IdentityId>) -> Result<()>;
     fn org_admins(&self, id: OrgId) -> Result<Vec<Account>>;
     fn org_set_admins(&mut self, id: OrgId, accounts: &[AccountId]) -> Result<()>;
 

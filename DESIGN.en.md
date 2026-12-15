@@ -351,6 +351,7 @@ An **identity** is a special kind of group at the org level, such as master's st
 - **Where it lives**: identities and their members are at the org level. Members are portal accounts (Account), not the Users of some team, so a person carries the same identities in every team of the org. They reach Users through `users.account_id`; a User with no account has no identity.
 - **gid**: every identity has a gid from the org's identity range (`org_ranges`, set by the org admin on the organization page; it may not overlap any range of a team in the org, which triggers in the database also enforce). On nodes and on the NAS it is named `id-<key>`; names starting with `id-` are kept for identities and cannot be usernames or group names. For now only the portal uses it; it goes to the nodes when the NAS side of mount point isolation (below) is built.
 - **Expiry**: a membership can have an end date (graduation, the end of a collaboration). After it the person is no longer a member, with nobody having to remove them. 14 days before, the person and the identity's admins are told, and it can be extended.
+- **Default identity** (v0.27): the org admin can make one identity the organization's default (`lab`, say). Every member of the organization (an account with a user in any of its teams) holds it; nobody is added to it or asks for it, and the registration form does not list it. A machine or mount point given no identity is the default's (giving it the default is giving it none), and the pages show its name instead of "anybody"; a single GPU can be given it explicitly, to open one card of a PhD node to everybody, say.
 
 **Who manages what**: kept apart from team admins.
 
@@ -410,6 +411,7 @@ GET    /identities/{i}/requests                  # pending identity requests: or
 POST   /identity-requests/{r}/approve            # {expires_at?}
 POST   /identity-requests/{r}/reject             # {reason?}
 PUT    /orgs/{org}/identity-range                # {lo, hi}: org admin; may not overlap the ranges of the org's teams
+PUT    /orgs/{org}/default-identity              # {identity: id | null}: org admin; GET /orgs/{org}/identities gains default
 GET    /me                                       # adds identities: [id] (held now), identity_admin_of: [id]
 GET    /me/identities                            # {managed, held, requests, open}: managed, held, asked for, public ones one may ask for
 DELETE /identity-requests/{r}                    # take back one's own waiting request

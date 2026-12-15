@@ -192,8 +192,17 @@ impl GpuService {
                 });
             }
         }
+        let default = cx.store.org_get(cx.store.team_get(team)?.org_id)?.default_identity;
         for (id, k) in keys {
             let mut held = BTreeMap::new();
+            if Some(id) == default {
+                // Everybody in the org holds it.
+                for u in &users {
+                    held.insert(u.username.as_str().to_string(), None);
+                }
+                plan.identities.insert(k, held);
+                continue;
+            }
             for m in cx.store.identity_members(id)? {
                 if m.current(cx.now) {
                     for name in names.get(&m.account).into_iter().flatten() {
@@ -297,7 +306,9 @@ impl GpuService {
         let mut node = view.node;
         if let Some(i) = identity {
             Self::check_target(cx, actor, scope, i)?;
-            node.identity = i;
+            // The default identity is what no identity means for a node (§2.11).
+            let default = cx.store.org_get(scope.org)?.default_identity;
+            node.identity = i.filter(|i| Some(*i) != default);
         }
         if let Some(m) = mode {
             node.gpu_mode = m;

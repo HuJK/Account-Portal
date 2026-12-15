@@ -1695,6 +1695,8 @@ function mountsPanel(t, mounts, storages, idents = []) {
   // mount point is for, the org admin's (DESIGN §2.11).
   const admin = isSys();
   const byId = new Map(idents.map((i) => [i.id, i]));
+  // No identity on a mount point is the org's default identity (DESIGN §2.11).
+  const dflt = idents.find((i) => i.default) || null;
   const rows = mounts.map((m) => {
     const covered = storages.filter((x) => x.mount_path === m.nfs_path && x.nfs_host === m.nfs_host);
     return h('tr', null,
@@ -1704,13 +1706,13 @@ function mountsPanel(t, mounts, storages, idents = []) {
         : admin ? link(`/quotas/${m.id}`, tr('設定 dataset…', 'Set the dataset…')) : h('span', { class: 'muted' }, '—')),
       h('td', null, covered.length ? covered.map((x, i) => [i ? '、' : null, link(`/storages/${x.id}`, x.name)])
         : h('span', { class: 'muted' }, tr('目前沒有 storage 在它底下', 'No storage is below it yet'))),
-      h('td', null, m.identity ? identBadge(byId.get(m.identity) || { name_zh: `#${m.identity}`, name_en: `#${m.identity}`, key: '' }) : h('span', { class: 'muted' }, tr('不限', 'anybody'))),
+      h('td', null, identBadge(m.identity ? byId.get(m.identity) || { name_zh: `#${m.identity}`, name_en: `#${m.identity}`, key: '' } : dflt) || '—'),
       h('td', { class: 'actions' }, orgAdmin(t.org_id) ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
         title: tr(`${m.nfs_path} 的身分`, `Identity of ${m.nfs_path}`), columns: 1,
         intro: tr('屬於某個身分的掛載點，只有那個身分的成員看得到它、它上面的 storage、存放區與用量；team admin 也一樣。（容器內的掛載與 NAS 上的權限之後才套用。）',
           'A mount point of an identity, with its storages, volumes and usage, is only seen by members of that identity, team admins included. (Mounts in containers and permissions on the NAS follow later.)'),
         fields: [{ name: 'identity', label: tr('身分', 'Identity'), type: 'select', value: m.identity ? String(m.identity) : '', wide: true,
-          options: [['', tr('不限（誰都可以）', 'anybody')], ...idents.map((i) => [String(i.id), identName(i)])] }],
+          options: [['', dflt ? identName(dflt) : '—'], ...idents.filter((i) => i !== dflt).map((i) => [String(i.id), identName(i)])] }],
         onSubmit: (v) => act(() => api('PATCH', `/mounts/${m.id}`, { identity: v.identity ? Number(v.identity) : null }), tr('已儲存', 'Saved')),
       }) }, tr('身分', 'Identity')) : null,
         admin ? h('button', { class: 'small danger', type: 'button', onclick: () => confirmAction({
@@ -4008,9 +4010,10 @@ async function identitiesPanel(orgId) {
   if (!r || (!r.may_manage && !r.identities.length)) return null;
   const rows = r.identities.map((i) => rowLink(`/identities/${i.id}`,
     h('td', null, link(`/identities/${i.id}`, identName(i)), h('div', { class: 'muted small' }, mono(`id-${i.key}`), ` · gid ${i.gid}`)),
-    h('td', null, i.public ? badge(tr('公開', 'public'), 'ok') : badge(tr('不公開', 'not public'))),
-    h('td', null, i.member ? badge(i.expires_at ? tr(`你有，到 ${fmtTime(i.expires_at)}`, `yours until ${fmtTime(i.expires_at)}`) : tr('你有', 'yours'), 'accent') : null,
-      i.admin ? badge(tr('你管理成員', 'you manage members'), 'accent') : null,
+    h('td', null, i.default ? badge(tr('預設：所有組織成員', 'default: every member of the organization'), 'accent')
+      : i.public ? badge(tr('公開', 'public'), 'ok') : badge(tr('不公開', 'not public'))),
+    h('td', null, i.default ? null : i.member ? badge(i.expires_at ? tr(`你有，到 ${fmtTime(i.expires_at)}`, `yours until ${fmtTime(i.expires_at)}`) : tr('你有', 'yours'), 'accent') : null,
+      i.admin && !i.default ? badge(tr('你管理成員', 'you manage members'), 'accent') : null,
       i.requested ? badge(tr('申請中', 'asked for'), 'warn') : null),
     h('td', { class: 'pre-wrap muted' }, i.description || '')));
   const add = r.may_manage ? h('button', { class: 'primary', type: 'button', onclick: () => formDialog({
@@ -4031,14 +4034,19 @@ async function identitiesPanel(orgId) {
   }) }, tr('新增身分', 'Add identity')) : null;
   const range = r.may_manage ? makeForm({
     columns: 2,
-    fields: [{ name: 'range', label: tr('身分的 gid 範圍', 'gid range of identities'), value: r.range ? `${r.range[0]}-${r.range[1]}` : '', placeholder: '10000-10999',
-      hint: tr('不能和組織內任何 team 的範圍重疊', 'May not overlap a range of any team in the organization') }],
-    submitText: tr('儲存範圍', 'Save range'),
-    onSubmit: async (v) => {
+    fields: [
+      { name: 'range', label: tr('身分的 gid 範圍', 'gid range of identities'), value: r.range ? `${r.range[0]}-${r.range[1]}` : '', placeholder: '10000-10999',
+        hint: tr('不能和組織內任何 team 的範圍重疊', 'May not overlap a range of any team in the organization') },
+      { name: 'default', label: tr('預設身分', 'Default identity'), type: 'select', value: r.default ? String(r.default) : '',
+        options: [['', '—'], ...r.identities.map((i) => [String(i.id), identName(i)])],
+        hint: tr('所有組織成員都帶著它；主機與掛載點沒有指定身分時就是它', 'Every member of the organization holds it; a machine or mount point given no identity is its') },
+    ],
+    submitText: tr('儲存', 'Save'),
+    onSubmit: (v) => act(async () => {
       const [lo, hi] = parseRanges(v.range)[0] || [];
       await api('PUT', `/orgs/${orgId}/identity-range`, { range: lo ? [lo, hi] : null });
-      toast(tr('已儲存', 'Saved'));
-    },
+      if (String(r.default || '') !== v.default) await api('PUT', `/orgs/${orgId}/default-identity`, { identity: v.default ? Number(v.default) : null });
+    }, tr('已儲存', 'Saved')),
   }) : null;
   return panel(tr('身分', 'Identities'), { flush: !range, actions: add,
     sub: tr('碩士生、博士生、合作者……：資源可以只給某個身分', 'Master\'s students, PhD students, collaborators…: a resource can be for one identity only') },
@@ -4053,7 +4061,10 @@ async function pageIdentity(id) {
   const out = [pageHead(identName(i), { crumbs: [h('span', null, tr('身分', 'Identities'))],
     sub: [mono(`id-${i.key}`), ` · gid ${i.gid}`], actions: [i.public ? badge(tr('公開', 'public'), 'ok') : badge(tr('不公開', 'not public'))] })];
   if (i.description) out.push(h('p', { class: 'pre-wrap' }, i.description));
-  if (members) {
+  if (i.default) {
+    out.push(h('div', { class: 'notice' }, tr('這是組織的預設身分：所有組織成員都帶著它，不必也不能另外加人。主機與掛載點沒有指定身分時就是它。',
+      'This is the organization\'s default identity: every member of the organization holds it, and nobody is added to it. A machine or mount point given no identity is its.')));
+  } else if (members) {
     const now = Date.now() / 1000;
     const rows = i.members.map((m) => h('tr', null,
       h('td', null, mono(m.login), m.display_name ? h('div', { class: 'muted small' }, m.display_name) : null),
@@ -4090,7 +4101,7 @@ async function pageIdentity(id) {
   }
   if (manage) {
     out.push(h('div', { class: 'grid2' },
-      panel(tr('身分 admin', 'Identity admins'), { sub: tr('可以加入、移除這個身分的成員，審核申請。和 team admin 無關。', 'Add and remove members of this identity and decide requests. Unrelated to team admins.') },
+      i.default ? null : panel(tr('身分 admin', 'Identity admins'), { sub: tr('可以加入、移除這個身分的成員，審核申請。和 team admin 無關。', 'Add and remove members of this identity and decide requests. Unrelated to team admins.') },
         loginChips(i.admins || [], true, (logins) => api('PUT', `/identities/${id}/admins`, { accounts: logins }))),
       panel(tr('設定', 'Settings'), null, makeForm({
         fields: [
@@ -4198,9 +4209,11 @@ function gpuTimeline(node, sched) {
 }
 
 function identityOptions(list, mine) {
-  // The org admin gives any identity; a team admin only the ones they hold.
-  const usable = list.filter((i) => mine || i.member);
-  return [['', tr('不限（誰都可以）', 'anybody')], ...usable.map((i) => [String(i.id), identName(i)])];
+  // The org admin gives any identity; a team admin only the ones they hold. No identity is
+  // the org's default one (DESIGN §2.11), so it comes first and stands for ''.
+  const dflt = list.find((i) => i.default);
+  const usable = list.filter((i) => !i.default && (mine || i.member));
+  return [['', dflt ? identName(dflt) : '—'], ...usable.map((i) => [String(i.id), identName(i)])];
 }
 
 async function teamGpus(t, admin) {
@@ -4243,18 +4256,18 @@ async function teamGpus(t, admin) {
         h('td', { class: 'num' }, g.index),
         h('td', null, g.model || '—', h('div', { class: 'muted small' }, mono(g.uuid))),
         h('td', { class: 'num' }, g.memory_mb ? `${Math.round(g.memory_mb / 1024)} GB` : '—'),
-        h('td', null, g.identity ? identBadge(g.identity) : h('span', { class: 'muted' }, tr('不限', 'anybody')),
+        h('td', null, identBadge(g.identity || r.default_identity) || '—',
           g.identity && !g.own_identity ? h('div', { class: 'muted small' }, tr('跟著節點', 'from the node')) : null),
         h('td', null, g.present ? tr(`${holders} 人`, `${holders} ${holders === 1 ? 'person' : 'people'}`) : badge(tr('不在', 'absent'), 'danger')),
         h('td', { class: 'actions' }, g.may_edit ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
           title: tr(`GPU ${g.index} 的身分`, `Identity of GPU ${g.index}`), columns: 1,
           fields: [{ name: 'identity', label: tr('身分', 'Identity'), type: 'select', value: g.own_identity && g.identity ? String(g.identity.id) : '',
-            options: [['', tr('跟著節點', 'follow the node')], ...identityOptions(idents.identities, orgAdminHere).slice(1)], wide: true }],
+            options: [['', tr('跟著節點', 'follow the node')], ...idents.identities.filter((i) => orgAdminHere || i.member).map((i) => [String(i.id), identName(i)])], wide: true }],
           onSubmit: (v) => act(() => api('PATCH', `/gpus/${g.id}`, { identity: v.identity ? Number(v.identity) : null }), tr('已儲存', 'Saved')),
         }) }, tr('身分', 'Identity')) : null));
     });
     out.push(panel(n.hostname, { flush: true, actions: edit,
-      sub: [badge(GPU_MODE_SHORT[n.gpu_mode], 'accent'), ' ', n.identity ? identBadge(n.identity) : null, ' ',
+      sub: [badge(GPU_MODE_SHORT[n.gpu_mode], 'accent'), ' ', identBadge(n.identity || r.default_identity), ' ',
         tr(`最後回報 ${fmtTime(n.seen_at)}`, `last report ${fmtTime(n.seen_at)}`)] },
       table(['#', tr('型號', 'Model'), { label: tr('記憶體', 'Memory'), class: 'num' }, tr('身分', 'Identity'), tr('現在拿得到的人', 'Who has it now'), ''], rows, tr('沒有 GPU。', 'No GPUs.')),
       gpuTimeline(n, sched)));
@@ -4386,7 +4399,7 @@ async function teamServers(t) {
     n.own_host_groups ? tr('改回照預設', 'Use the default') : tr('這台自己設定', 'Give it its own'));
     out.push(panel(n.hostname, { actions: toggle,
       sub: [n.own_host_groups ? badge(tr('自己設定', 'own list'), 'accent') : badge(tr('照預設', 'default')), ' ',
-        n.identity ? [identBadge(n.identity), tr(' 只有這個身分的人能登入 · ', ' only this identity logs in · ')] : null, ' ',
+        n.identity ? [identBadge(n.identity), tr(' 只有這個身分的人能登入 · ', ' only this identity logs in · ')] : identBadge(s.default_identity), ' ',
         n.gpus ? tr(`${n.gpus} 張 GPU · `, `${n.gpus} GPUs · `) : '', tr(`最後回報 ${fmtTime(n.seen_at)}`, `last report ${fmtTime(n.seen_at)}`)] },
       pair(n.docker, n.sudo, n.own_host_groups,
         (list) => api('PUT', `/nodes/${n.id}/host-groups/docker`, { users: list }),

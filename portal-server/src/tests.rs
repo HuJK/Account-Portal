@@ -6297,3 +6297,108 @@ async fn host_groups_per_machine() {
     let snap = t.get("/sync/v1/snapshot", &n1).await.ok().body;
     assert!(snap["machines"].get("node01").is_none());
 }
+
+/// The org's default identity (§2.11): every member of the org holds it, nobody is added to
+/// it, and on a node or mount point it is what no identity means.
+#[tokio::test]
+async fn default_identity_is_everybody() {
+    use portal_types::access::AccessPlan;
+    let t = T::new().await;
+    let (org, team) = t.team().await;
+    let (_, alice) = t.member(team, "alice").await;
+    let tad = t.account("tad").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["tad"] }),
+    )
+    .await
+    .ok();
+    let (phd, _) = identities(&t, org).await;
+    let lab = t
+        .post(
+            &format!("/api/v1/orgs/{org}/identities"),
+            &t.root,
+            json!({ "key": "lab", "name_zh": "Lab 成員", "name_en": "Lab members", "public": true }),
+        )
+        .await
+        .is(201)
+        .id();
+    let default = format!("/api/v1/orgs/{org}/default-identity");
+    t.put(&default, &tad, json!({ "identity": lab })).await.is(403);
+    t.put(&default, &t.root, json!({ "identity": lab })).await.ok();
+
+    // everybody in the org holds it, without being added
+    assert!(t.get("/api/v1/me", &alice).await.ok().body["identities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(lab)));
+    let list = t.get(&format!("/api/v1/orgs/{org}/identities"), &alice).await.ok().body;
+    assert_eq!(list["default"], lab);
+    let row = list["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["key"] == "lab")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (row["member"].clone(), row["default"].clone()),
+        (json!(true), json!(true))
+    );
+    let mine = t.get("/api/v1/me/identities", &alice).await.ok().body;
+    assert_eq!(keys(&mine["held"], "key"), ["lab"]);
+    assert!(mine["open"].as_array().unwrap().iter().all(|i| i["key"] != "lab"));
+    t.put(&format!("/api/v1/identities/{lab}/members/alice"), &t.root, json!({}))
+        .await
+        .is(409);
+    t.post(&format!("/api/v1/identities/{lab}/requests"), &alice, json!({}))
+        .await
+        .is(409);
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "registration_mode": "approval" }),
+    )
+    .await
+    .ok();
+    let form = t.get(&format!("/api/v1/register/{team}"), "").await.ok().body;
+    assert_eq!(keys(&form["identities"], "key"), ["ms"]);
+
+    // on a node it is no identity; one GPU of a PhD node can still be opened to everybody
+    let node01 = t.machine_token(team, "node01").await;
+    let gpu = |i: u32| json!({ "uuid": format!("GPU-{i}"), "index": i });
+    t.post(
+        "/sync/v1/node",
+        &node01,
+        json!({ "hostname": "node01", "gpus": [gpu(0), gpu(1)] }),
+    )
+    .await
+    .is(204);
+    let nodes = t.get(&format!("/api/v1/teams/{team}/nodes"), &t.root).await.ok().body;
+    assert_eq!(nodes["default_identity"]["key"], "lab");
+    let node = nodes["nodes"][0]["id"].as_i64().unwrap();
+    let g1 = nodes["nodes"][0]["gpus"][1]["id"].as_i64().unwrap();
+    let n = t
+        .patch(&format!("/api/v1/nodes/{node}"), &t.root, json!({ "identity": lab }))
+        .await
+        .ok()
+        .body;
+    assert_eq!(n["identity"], Value::Null);
+    t.patch(&format!("/api/v1/nodes/{node}"), &t.root, json!({ "identity": phd }))
+        .await
+        .ok();
+    t.patch(&format!("/api/v1/gpus/{g1}"), &t.root, json!({ "identity": lab }))
+        .await
+        .is(204);
+    let seen = t.get(&format!("/api/v1/teams/{team}/nodes"), &alice).await.ok().body;
+    assert_eq!(seen["nodes"][0]["gpus"].as_array().unwrap().len(), 1);
+    let plan: AccessPlan = serde_json::from_value(t.get("/sync/v1/access", &node01).await.ok().body).unwrap();
+    assert_eq!(plan.gpus_at(unix_now())["alice"], ["GPU-1"]);
+    // and nobody is locked out of a node of the default identity
+    t.patch(&format!("/api/v1/nodes/{node}"), &t.root, json!({ "identity": null }))
+        .await
+        .ok();
+    let snap = t.get("/sync/v1/snapshot", &node01).await.ok().body;
+    assert!(snap.get("machines").is_none());
+}

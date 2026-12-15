@@ -191,11 +191,15 @@ impl IdentityService {
                     },
                 )
                 .is_ok(),
-                member: actor
-                    .identities
-                    .get(&i.id)
-                    .copied()
-                    .filter(|until| until.is_none_or(|u| cx.now < u)),
+                member: if actor.default_identities.contains(&i.id) {
+                    Some(None)
+                } else {
+                    actor
+                        .identities
+                        .get(&i.id)
+                        .copied()
+                        .filter(|until| until.is_none_or(|u| cx.now < u))
+                },
                 requested: mine.contains(&i.id),
                 identity: i,
             })
@@ -291,6 +295,45 @@ impl IdentityService {
         )
     }
 
+    /// Whether `i` is its org's default identity, which every member of the org holds.
+    pub fn is_default(cx: &Cx<'_>, i: &Identity) -> Result<bool> {
+        Ok(cx.store.org_get(i.org_id)?.default_identity == Some(i.id))
+    }
+
+    fn not_default(cx: &Cx<'_>, i: &Identity) -> Result<()> {
+        if Self::is_default(cx, i)? {
+            return conflict(format!(
+                "everybody in the organization holds {}, the default identity; nobody is added to it",
+                i.key
+            ));
+        }
+        Ok(())
+    }
+
+    /// The identity every member of the org holds (§2.11); `None`: none. Nodes and mount
+    /// points given it so far go back to no identity, which is the default's.
+    pub fn set_default(cx: &mut Cx<'_>, actor: &Actor, org: OrgId, identity: Option<IdentityId>) -> Result<()> {
+        authorize(actor, Action::ManageIdentities { org })?;
+        let key = match identity {
+            Some(id) => {
+                let i = Self::load(cx, id)?;
+                if i.org_id != org {
+                    return Err(DomainError::NotFound(format!("identity {}", id.0)));
+                }
+                Some(i.key)
+            }
+            None => None,
+        };
+        cx.store.org_set_default_identity(org, identity)?;
+        cx.audit(
+            actor,
+            AuditScope::Org(org),
+            "identity.default",
+            format!("org:{}", cx.store.org_get(org)?.name),
+            json!({ "identity": key }),
+        )
+    }
+
     pub fn admins(cx: &Cx<'_>, actor: &Actor, id: IdentityId) -> Result<Vec<Account>> {
         Self::manage_members(cx, actor, id)?;
         cx.store.identity_admins(id)
@@ -344,6 +387,7 @@ impl IdentityService {
         note: &str,
     ) -> Result<()> {
         let i = Self::manage_members(cx, actor, id)?;
+        Self::not_default(cx, &i)?;
         let account = Self::account(cx, login)?;
         check_text("note", note, 500)?;
         if expires_at.is_some_and(|e| e <= cx.now) {
@@ -449,6 +493,7 @@ impl IdentityService {
         if !i.public {
             return Err(DomainError::NotFound(format!("identity {}", i.key)));
         }
+        Self::not_default(cx, i)?;
         check_text("note", note, 500)?;
         if cx
             .store
@@ -518,6 +563,7 @@ impl IdentityService {
         if r.status != RequestStatus::Pending {
             return conflict(format!("request {} was decided already", request.0));
         }
+        Self::not_default(cx, &i)?;
         if expires_at.is_some_and(|e| e <= cx.now) {
             return invalid("the end of the membership has to be in the future");
         }
@@ -602,8 +648,15 @@ impl IdentityService {
     }
 
     /// The public identities of a team's org, for its registration form.
+    /// Everybody holds the default one already.
     pub fn public_of_org(cx: &Cx<'_>, org: OrgId) -> Result<Vec<Identity>> {
-        Ok(cx.store.identity_list(org)?.into_iter().filter(|i| i.public).collect())
+        let default = cx.store.org_get(org)?.default_identity;
+        Ok(cx
+            .store
+            .identity_list(org)?
+            .into_iter()
+            .filter(|i| i.public && Some(i.id) != default)
+            .collect())
     }
 
     pub fn mine(cx: &Cx<'_>, actor: &Actor) -> Result<MyIdentities> {
@@ -616,8 +669,25 @@ impl IdentityService {
             });
         };
         let mut held = Vec::new();
+        for id in &actor.default_identities {
+            let a = cx.store.account_get(account)?;
+            held.push((
+                Self::load(cx, *id)?,
+                IdentityMember {
+                    identity: *id,
+                    account,
+                    login: a.login,
+                    display_name: a.display_name,
+                    expires_at: None,
+                    note: String::new(),
+                    added_by: None,
+                    added_at: 0,
+                    warned_at: None,
+                },
+            ));
+        }
         for m in cx.store.identity_memberships(account)? {
-            if m.current(cx.now) {
+            if m.current(cx.now) && !actor.default_identities.contains(&m.identity) {
                 held.push((Self::load(cx, m.identity)?, m));
             }
         }

@@ -26,6 +26,8 @@ pub struct Actor {
     pub identities: std::collections::BTreeMap<IdentityId, Option<i64>>,
     /// Identities whose members the account manages.
     pub identity_admin_of: BTreeSet<IdentityId>,
+    /// The default identities of the orgs the account is a member of: held without end.
+    pub default_identities: BTreeSet<IdentityId>,
 }
 
 /// One thing that can be done in a team (DESIGN §3.1). Roles are sets of these; a team
@@ -83,9 +85,11 @@ impl Actor {
 
     /// Whether the account holds `identity` at `now`.
     pub fn holds(&self, identity: IdentityId, now: i64) -> bool {
-        self.identities
-            .get(&identity)
-            .is_some_and(|until| until.is_none_or(|u| now < u))
+        self.default_identities.contains(&identity)
+            || self
+                .identities
+                .get(&identity)
+                .is_some_and(|until| until.is_none_or(|u| now < u))
     }
 
     /// Whether a resource of `identity` (in `org`) is for this account: nobody's identity,

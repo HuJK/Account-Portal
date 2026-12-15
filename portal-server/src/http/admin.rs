@@ -111,7 +111,9 @@ pub async fn me(State(app): State<AppRef>, headers: HeaderMap) -> Api {
             // Identities held now, and those whose members the account manages (DESIGN §2.11).
             "identities": who.actor.identities.iter()
                 .filter(|(_, until)| until.is_none_or(|u| cx.now < u))
-                .map(|(i, _)| i.0).collect::<Vec<_>>(),
+                .map(|(i, _)| i.0)
+                .chain(who.actor.default_identities.iter().map(|i| i.0))
+                .collect::<std::collections::BTreeSet<_>>(),
             "identity_admin_of": who.actor.identity_admin_of.iter().map(|i| i.0).collect::<Vec<_>>(),
         })))
     })

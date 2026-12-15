@@ -41,8 +41,10 @@ pub async fn list(State(app): State<AppRef>, headers: HeaderMap, Path(org): Path
     app.read_as(&headers, move |cx, who| {
         let views = IdentityService::list(cx, &who.actor, OrgId(org))?;
         let range = IdentityService::range(cx, &who.actor, OrgId(org)).ok().flatten();
+        let default = cx.store.org_get(OrgId(org))?.default_identity;
         Ok(Json(json!({
             "range": range.map(|(lo, hi)| [lo, hi]),
+            "default": default.map(|d| d.0),
             "may_manage": IdentityService::range(cx, &who.actor, OrgId(org)).is_ok(),
             "identities": views.iter().map(|v| {
                 let mut x = identity(&v.identity);
@@ -50,6 +52,7 @@ pub async fn list(State(app): State<AppRef>, headers: HeaderMap, Path(org): Path
                 x["member"] = json!(v.member.is_some());
                 x["expires_at"] = json!(v.member.flatten());
                 x["requested"] = json!(v.requested);
+                x["default"] = json!(Some(v.identity.id) == default);
                 x
             }).collect::<Vec<_>>(),
         })))
@@ -131,7 +134,29 @@ pub async fn get(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i
             out["may_manage_members"] = json!(true);
         }
         out["may_manage"] = json!(IdentityService::range(cx, &who.actor, i.org_id).is_ok());
+        out["default"] = json!(IdentityService::is_default(cx, &i)?);
         Ok(Json(out))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultReq {
+    /// `null`: no default identity.
+    identity: Option<i64>,
+}
+
+/// The identity every member of the org holds (§2.11): the org admin.
+pub async fn set_default(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(org): Path<i64>,
+    Body(req): Body<DefaultReq>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        IdentityService::set_default(cx, &who.actor, OrgId(org), req.identity.map(IdentityId))?;
+        Ok(Json(json!({ "default": req.identity })))
     })
     .await
 }
@@ -359,6 +384,14 @@ pub async fn mount_update(
 
 // ---- nodes and GPUs --------------------------------------------------------------------------
 
+/// What no identity means on a node, a GPU's node or a mount point: the org's default.
+fn default_identity(cx: &portal_core::service::Cx<'_>, org: OrgId) -> Result<Value, portal_core::DomainError> {
+    Ok(match cx.store.org_get(org)?.default_identity {
+        Some(i) => identity_ref(&cx.store.identity_get(i)?),
+        None => Value::Null,
+    })
+}
+
 fn node(v: &NodeView) -> Value {
     json!({
         "id": v.node.id.0, "team_id": v.node.team_id.0, "hostname": v.node.hostname, "seen_at": v.node.seen_at,
@@ -401,6 +434,7 @@ pub async fn nodes(State(app): State<AppRef>, headers: HeaderMap, Path(team): Pa
         let list = GpuService::nodes(cx, &who.actor, TeamId(team))?;
         let t = cx.store.team_get(TeamId(team))?;
         Ok(Json(json!({
+            "default_identity": default_identity(cx, t.org_id)?,
             "nodes": list.iter().map(node).collect::<Vec<_>>(),
             "max_days": t.gpu_max_days,
             "auto": t.gpu_auto.map(|(g, d)| json!({ "gpus": g, "days": d })),
@@ -650,7 +684,9 @@ pub async fn settings(
 pub async fn servers(State(app): State<AppRef>, headers: HeaderMap, Path(team): Path<i64>) -> Api {
     app.read_as(&headers, move |cx, who| {
         let s = NodeService::servers(cx, &who.actor, TeamId(team))?;
+        let org = cx.store.team_get(TeamId(team))?.org_id;
         Ok(Json(json!({
+            "default_identity": default_identity(cx, org)?,
             "default": { "docker": s.docker, "sudo": s.sudo },
             "servers": s.servers.iter().map(|v| json!({
                 "id": v.node.id.0, "hostname": v.node.hostname, "seen_at": v.node.seen_at,
