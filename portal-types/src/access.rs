@@ -204,6 +204,16 @@ pub struct ReportedGpu {
 pub struct GpuFile {
     pub version: u64,
     pub users: BTreeMap<String, Vec<String>>,
+    /// Index and UUID of every GPU, for a reader whose CDI spec names GPUs by UUID (older
+    /// `nvidia-ctk` does).
+    #[serde(default)]
+    pub gpus: Vec<FileGpu>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileGpu {
+    pub index: u32,
+    pub uuid: String,
 }
 
 /// `/var/lib/account-agent/mounts.json`: the portal's mount points on this node, and which of

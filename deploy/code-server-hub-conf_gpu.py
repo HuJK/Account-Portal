@@ -1,10 +1,15 @@
 # Which GPUs a user's container gets: what the Account Portal says (DESIGN §11.3).
 #
 # Put in /etc/code-server-hub/conf_gpu.py by the portal's node install script, which
-# never overwrites one that is there. portal-agent keeps
-# /var/lib/account-agent/gpus.json up to date: {"version": N, "users": {name: ["0", "3"]}},
-# GPUs by their index on this node. It works requests that start or end out by itself,
-# also while the portal cannot be reached.
+# never overwrites one that is there. portal-agent keeps /var/lib/account-agent/gpus.json
+# up to date:
+#   {"version": N, "users": {name: ["0", "3"]}, "gpus": [{"index": 0, "uuid": "GPU-…"}, …]}
+# It works requests that start or end out by itself, also while the portal cannot be
+# reached.
+#
+# GPUs are named the way this node's NVIDIA CDI spec names them: by index (newer
+# nvidia-ctk), else by UUID (older ones). So a node where everybody may use every GPU gives
+# exactly what "all" gives.
 #
 # Users the portal does not list (local accounts) keep what they had: util/gpuuser.json,
 # or every GPU. Locked users are listed with none.
@@ -14,17 +19,38 @@ import os
 
 STATE = "/var/lib/account-agent/gpus.json"
 LEGACY = "/etc/code-server-hub/util/gpuuser.json"
+NVIDIA = "/var/lib/code-server-hub/nvidia-cdi.json"
+
+
+def _cdi_names():
+    """Device names of the node's NVIDIA CDI spec, None when it cannot be read."""
+    try:
+        with open(NVIDIA) as f:
+            return {d.get("name") for d in json.load(f).get("devices", [])}
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def _portal():
-    """{name: gpus} from the agent, or None when there is no file yet."""
+    """{name: [gpu, …]} from the agent, named as the CDI spec does; None without a file."""
     try:
         with open(STATE) as f:
             data = json.load(f)
         users = data["users"]
-        return users if isinstance(users, dict) else None
+        if not isinstance(users, dict):
+            return None
     except (OSError, ValueError, KeyError, TypeError):
         return None
+    names = _cdi_names()
+    uuid = {str(g.get("index")): g.get("uuid") for g in data.get("gpus") or []}
+
+    def name(index):
+        if names is None or index in names:
+            return index
+        u = uuid.get(index)
+        return u if u in names else index
+
+    return {u: [name(str(g)) for g in gpus] for u, gpus in users.items()}
 
 
 def _legacy(user):
@@ -54,12 +80,14 @@ def watch_gpus(hub):
             key = (st.st_ino, st.st_mtime_ns)
             if key != last:
                 with open(STATE) as f:
-                    data = json.load(f)
-                hub.snapshot(data["users"], data.get("version"))
+                    version = json.load(f).get("version")
+                users = _portal()
+                if users is not None:
+                    hub.snapshot(users, version)
                 last = key
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, KeyError, TypeError) as e:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             hub.log("cannot read", STATE, e)
         hub.stopping.wait(2)
 

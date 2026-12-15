@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use portal_types::access::{AccessPlan, GpuFile, LocalMount, MountFile, NodeReport, ReportedGpu};
+use portal_types::access::{AccessPlan, FileGpu, GpuFile, LocalMount, MountFile, NodeReport, ReportedGpu};
 use serde::{Deserialize, Serialize};
 
 use crate::client::{Client, Pulled};
@@ -230,10 +230,20 @@ fn files(plan: &AccessPlan, mounts: &[Mount], now: i64) -> (GpuFile, MountFile) 
             local: local_paths(mounts, &m.nfs_host, &m.nfs_path),
         })
         .collect();
+    let mut table: Vec<FileGpu> = plan
+        .gpus
+        .iter()
+        .map(|g| FileGpu {
+            index: g.index,
+            uuid: g.uuid.clone(),
+        })
+        .collect();
+    table.sort_by_key(|g| g.index);
     (
         GpuFile {
             version: 0,
             users: gpus,
+            gpus: table,
         },
         MountFile {
             version: 0,
@@ -287,7 +297,15 @@ pub fn apply(dir: &Path, now: i64) -> Result<()> {
     let (gpus, mount_file) = files(&plan, &mounts, now);
     // Without GPUs in the plan (none here, or the node has not been able to report them)
     // there is nothing to say; an empty list for everybody would take GPUs away.
-    if !plan.gpus.is_empty() && write_if_changed(dir, GPU_FILE, gpus, |a, b| a.users == b.users, |f| &mut f.version)? {
+    if !plan.gpus.is_empty()
+        && write_if_changed(
+            dir,
+            GPU_FILE,
+            gpus,
+            |a, b| a.users == b.users && a.gpus == b.gpus,
+            |f| &mut f.version,
+        )?
+    {
         log("GPU allocations changed");
     }
     write_if_changed(
@@ -394,6 +412,8 @@ mod tests {
         );
         let (g, m) = files(&plan(), &mounts, 150);
         assert_eq!(g.users["alice"], ["0"]);
+        assert_eq!(g.gpus[1].uuid, "GPU-b");
+        assert_eq!(g.gpus[1].index, 3);
         assert_eq!(g.users["bob"], ["0", "3"]);
         assert!(g.users["old"].is_empty());
         assert_eq!(m.mounts[0].local, ["/data/.pool2"]);
