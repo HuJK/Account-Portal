@@ -33,6 +33,8 @@ pub fn team(t: &Team, ranges: Option<&RangeSet>, admin: bool) -> Value {
         "registration_mode": format!("{:?}", t.registration_mode).to_lowercase(),
         "max_owned_groups": t.max_owned_groups, "max_groups_per_user": t.max_groups_per_user,
         "group_approval": t.group_approval, "project_notes": t.project_notes,
+        "gpu_max_days": t.gpu_max_days,
+        "gpu_auto": t.gpu_auto.map(|(g, d)| json!({ "gpus": g, "days": d })),
     });
     if let Some(r) = ranges {
         v["uid_ranges"] = json!(pairs(r.uid_ranges()));

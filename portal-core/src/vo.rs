@@ -5,6 +5,23 @@ use crate::error::{DomainError, Result};
 /// Names that would collide with local system groups on compute nodes (DESIGN §2.8).
 pub const RESERVED_NAMES: &[&str] = &["docker", "sudo", "wheel"];
 
+/// What an identity is called on the nodes: `id-<key>` (DESIGN §2.11). Usernames and group
+/// names may not start with it.
+pub const IDENTITY_PREFIX: &str = "id-";
+
+/// The key of an identity: `^[a-z][a-z0-9_-]{0,28}$`, so `id-<key>` is a POSIX group name.
+pub fn check_identity_key(s: &str) -> Result<()> {
+    let mut chars = s.chars();
+    let first_ok = matches!(chars.next(), Some(c) if c.is_ascii_lowercase());
+    let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if !first_ok || !rest_ok || s.len() > 29 {
+        return Err(DomainError::Invalid(format!(
+            "identity key {s:?} must match ^[a-z][a-z0-9_-]{{0,28}}$"
+        )));
+    }
+    Ok(())
+}
+
 /// `^[a-z_][a-z0-9_-]{0,31}$`. The only home of this rule (DESIGN §2.6).
 fn check_posix_name(s: &str, what: &str) -> Result<()> {
     let mut chars = s.chars();
@@ -17,6 +34,11 @@ fn check_posix_name(s: &str, what: &str) -> Result<()> {
     }
     if RESERVED_NAMES.contains(&s) {
         return Err(DomainError::Invalid(format!("{what} {s:?} is reserved")));
+    }
+    if s.starts_with(IDENTITY_PREFIX) {
+        return Err(DomainError::Invalid(format!(
+            "{what} {s:?}: names starting with {IDENTITY_PREFIX} are kept for identities"
+        )));
     }
     Ok(())
 }
@@ -392,6 +414,7 @@ mod tests {
             "docker",
             "sudo",
             "wheel",
+            "id-phd",
         ] {
             assert!(Username::new(bad).is_err(), "{bad}");
         }

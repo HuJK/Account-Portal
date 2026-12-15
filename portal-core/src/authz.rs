@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::entity::{AccountId, ChildPolicy, GroupId, OrgId, TeamId, UserId};
+use crate::entity::{AccountId, ChildPolicy, GroupId, IdentityId, OrgId, TeamId, UserId};
 use crate::error::{DomainError, Result};
 
 /// Who is asking. Built once per request from the session's Account (DESIGN §9.2).
@@ -22,6 +22,10 @@ pub struct Actor {
     pub member_of: BTreeSet<GroupId>,
     /// What the account's roles let it do, per team (DESIGN §3.1).
     pub team_perms: std::collections::BTreeMap<TeamId, BTreeSet<Permission>>,
+    /// Identities the account holds, with the end of each membership (DESIGN §2.11).
+    pub identities: std::collections::BTreeMap<IdentityId, Option<i64>>,
+    /// Identities whose members the account manages.
+    pub identity_admin_of: BTreeSet<IdentityId>,
 }
 
 /// One thing that can be done in a team (DESIGN §3.1). Roles are sets of these; a team
@@ -36,10 +40,11 @@ pub enum Permission {
     TokensManage,
     ImportRun,
     AuditView,
+    GpusApprove,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 8] = [
+    pub const ALL: [Permission; 9] = [
         Permission::UsersManage,
         Permission::UsersHostGroups,
         Permission::GroupsManage,
@@ -48,6 +53,7 @@ impl Permission {
         Permission::TokensManage,
         Permission::ImportRun,
         Permission::AuditView,
+        Permission::GpusApprove,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -60,6 +66,7 @@ impl Permission {
             Permission::TokensManage => "tokens.manage",
             Permission::ImportRun => "import.run",
             Permission::AuditView => "audit.view",
+            Permission::GpusApprove => "gpus.approve",
         }
     }
 
@@ -72,6 +79,22 @@ impl Actor {
     /// The actor's POSIX user in `team`, if any.
     pub fn user_in(&self, team: TeamId) -> Option<UserId> {
         self.posix_users.iter().find(|(t, _)| *t == team).map(|(_, u)| *u)
+    }
+
+    /// Whether the account holds `identity` at `now`.
+    pub fn holds(&self, identity: IdentityId, now: i64) -> bool {
+        self.identities
+            .get(&identity)
+            .is_some_and(|until| until.is_none_or(|u| now < u))
+    }
+
+    /// Whether a resource of `identity` (in `org`) is for this account: nobody's identity,
+    /// one it holds, or the org admin (DESIGN §2.11). Team admins get no exception.
+    pub fn fits(&self, org: OrgId, identity: Option<IdentityId>, now: i64) -> bool {
+        match identity {
+            None => true,
+            Some(i) => self.is_system_admin || self.org_admin_of.contains(&org) || self.holds(i, now),
+        }
     }
 }
 
@@ -94,6 +117,15 @@ pub enum Action {
     ManageTeams {
         org: OrgId,
     },
+    /// Add, change and delete identities, appoint their admins, give resources to them.
+    ManageIdentities {
+        org: OrgId,
+    },
+    /// Add and remove members of one identity, decide requests for it: its own admins too.
+    ManageIdentityMembers {
+        org: OrgId,
+        identity: IdentityId,
+    },
     SetRanges(TeamScope),
     RegisterStorage(TeamScope),
     ManageVolumeTemplates,
@@ -105,6 +137,10 @@ pub enum Action {
     Import(TeamScope),
     DecideRegistration(TeamScope),
     ViewAudit(TeamScope),
+    /// Decide on GPU requests (DESIGN §11.2).
+    ApproveGpus(TeamScope),
+    /// The settings of a team's nodes and GPUs; identities are checked by the service.
+    ManageNodes(TeamScope),
     /// Decide on a project group that waits for approval.
     ApproveGroups(TeamScope),
     /// Give roles to accounts in the team: its admins only.
@@ -163,7 +199,10 @@ pub fn authorize(actor: &Actor, action: Action) -> Result<()> {
 
     let allowed = match action {
         Action::ManageOrgs | Action::ManageAccounts | Action::ManageMountPoints => false,
-        Action::ManageTeams { org } => org_admin(&org),
+        Action::ManageTeams { org } | Action::ManageIdentities { org } => org_admin(&org),
+        Action::ManageIdentityMembers { org, identity } => {
+            org_admin(&org) || actor.identity_admin_of.contains(&identity)
+        }
         // Templates are global rows: any org admin maintains them (§10.3).
         Action::ManageVolumeTemplates => !actor.org_admin_of.is_empty(),
         Action::SetRanges(s) | Action::RegisterStorage(s) => org_admin(&s.org),
@@ -175,6 +214,8 @@ pub fn authorize(actor: &Actor, action: Action) -> Result<()> {
         Action::Import(s) => may(&s, Permission::ImportRun),
         Action::DecideRegistration(s) => may(&s, Permission::RegistrationsDecide),
         Action::ViewAudit(s) => may(&s, Permission::AuditView),
+        Action::ApproveGpus(s) => may(&s, Permission::GpusApprove),
+        Action::ManageNodes(s) => team_admin(&s),
         Action::ApproveGroups(s) => may(&s, Permission::GroupsApprove),
         Action::ManageRoles(s) => team_admin(&s),
         Action::EditGroupAdmins { scope, group } => team_admin(&scope) || owner(&group),

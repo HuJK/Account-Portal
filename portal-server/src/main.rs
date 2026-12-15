@@ -103,9 +103,28 @@ async fn serve(db_path: &str) -> Result<()> {
         .await
         .with_context(|| format!("listen on {listen}"))?;
     eprintln!("portal-server listening on http://{listen} (db: {db_path})");
+    tokio::spawn(reminders(app.clone()));
     let service = http::router(app).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, service).await?;
     Ok(())
+}
+
+/// Once a minute: GPU requests about to end or ended, identities about to end (DESIGN §2.11,
+/// §11.4). A failed round is logged and tried again the next minute.
+async fn reminders(app: http::AppRef) {
+    let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+    loop {
+        every.tick().await;
+        let done = app
+            .write(|cx| {
+                portal_core::service::GpuService::tick(cx)?;
+                portal_core::service::IdentityService::tick(cx)
+            })
+            .await;
+        if let Err(e) = done {
+            eprintln!("portal-server: reminders: {}", e.0);
+        }
+    }
 }
 
 #[tokio::main]

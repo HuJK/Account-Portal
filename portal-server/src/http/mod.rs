@@ -5,6 +5,7 @@
 //! Ids in paths are the numeric ids the API returned earlier. People are named by username
 //! in request bodies, accounts by login.
 
+mod access;
 mod admin;
 mod drafts;
 mod files;
@@ -316,6 +317,42 @@ fn management() -> Router<AppRef> {
         .route("/me/notifications/read", post(notices::read))
         .route("/me/todo", get(notices::todo))
         .route("/me/badges", get(notices::badges))
+        .route("/me/identities", get(access::mine))
+        // identities (DESIGN §2.11)
+        .route("/orgs/{org}/identities", get(access::list).post(access::create))
+        .route("/orgs/{org}/identity-range", put(access::set_range))
+        .route(
+            "/identities/{identity}",
+            get(access::get).patch(access::update).delete(access::delete),
+        )
+        .route("/identities/{identity}/admins", put(access::set_admins))
+        .route("/identities/{identity}/members", get(access::members))
+        .route(
+            "/identities/{identity}/members/{login}",
+            put(access::put_member).delete(access::remove_member),
+        )
+        .route(
+            "/identities/{identity}/requests",
+            get(access::requests).post(access::ask),
+        )
+        .route("/identity-requests/{request}", axum::routing::delete(access::withdraw))
+        .route("/identity-requests/{request}/approve", post(access::approve))
+        .route("/identity-requests/{request}/reject", post(access::reject))
+        // compute nodes and GPUs (DESIGN §11)
+        .route("/teams/{team}/nodes", get(access::nodes))
+        .route("/teams/{team}/gpu-settings", put(access::settings))
+        .route("/nodes/{node}", axum::routing::patch(access::node_update))
+        .route("/nodes/{node}/schedule", get(access::schedule))
+        .route("/gpus/{gpu}", axum::routing::patch(access::gpu_update))
+        .route(
+            "/groups/{group}/gpu-requests",
+            get(access::group_requests).post(access::group_request),
+        )
+        .route("/gpu-requests/{request}/extend", post(access::extend))
+        .route("/gpu-requests/{request}/approve", post(access::gpu_approve))
+        .route("/gpu-requests/{request}/reject", post(access::gpu_reject))
+        .route("/gpu-requests/{request}/withdraw", post(access::gpu_withdraw))
+        .route("/gpu-requests/{request}/release", post(access::gpu_release))
         // accounts (system admin)
         .route("/accounts", get(admin::accounts).post(admin::account_create))
         .route(
@@ -428,7 +465,10 @@ fn management() -> Router<AppRef> {
         )
         .route("/storages/{storage}/tokens", post(storage::storage_token))
         .route("/teams/{team}/mounts", get(storage::mounts).post(storage::mount_add))
-        .route("/mounts/{mount}", axum::routing::delete(storage::mount_remove))
+        .route(
+            "/mounts/{mount}",
+            axum::routing::delete(storage::mount_remove).patch(access::mount_update),
+        )
         .route("/mounts/{mount}/files", get(files::list))
         .route(
             "/mounts/{mount}/quotas",
@@ -479,6 +519,8 @@ fn machines() -> Router<AppRef> {
         .route("/nodes", get(sync::nodes))
         .route("/watch", get(sync::watch))
         .route("/homes", get(sync::homes))
+        .route("/access", get(sync::access))
+        .route("/node", post(sync::node_report))
         .route("/homes/{user}", post(sync::home_report))
         .route("/quotas", get(quota::orders))
         .route("/quotas/{mount}", post(quota::report))

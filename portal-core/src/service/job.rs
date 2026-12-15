@@ -13,6 +13,7 @@ use crate::ports::NewJob;
 use crate::storage::nfs_target;
 
 use super::notice::{Notice, NoticeService};
+use super::volume::MountService;
 use super::{AuditScope, Cx};
 
 /// A running job whose machine has been silent this long may be taken by another machine,
@@ -36,6 +37,15 @@ impl JobService {
         let storage = cx.store.storage_get(volume.storage)?;
         let scope = cx.scope(storage.team_id)?;
         Ok((volume, storage, scope))
+    }
+
+    /// The same for a person: 404 on a mount point of an identity they do not hold.
+    fn load_for(cx: &Cx<'_>, actor: &Actor, volume: VolumeId) -> Result<(Volume, Storage, TeamScope)> {
+        let (v, storage, scope) = Self::load(cx, volume)?;
+        if MountService::hidden(cx, actor, &storage)? {
+            return Err(DomainError::NotFound(format!("volume {}", volume.0)));
+        }
+        Ok((v, storage, scope))
     }
 
     fn parts(path: &str) -> Vec<&str> {
@@ -99,7 +109,7 @@ impl JobService {
     }
 
     pub fn request(cx: &mut Cx<'_>, actor: &Actor, volume: VolumeId, new: NewJobRequest) -> Result<Job> {
-        let (volume, storage, scope) = Self::load(cx, volume)?;
+        let (volume, storage, scope) = Self::load_for(cx, actor, volume)?;
         let Some(group) = volume.group.filter(|_| !volume.is_archived()) else {
             return conflict("the volume is archived");
         };
@@ -171,7 +181,7 @@ impl JobService {
 
     /// Newest first.
     pub fn list(cx: &Cx<'_>, actor: &Actor, volume: VolumeId) -> Result<Vec<Job>> {
-        let (volume, _, scope) = Self::load(cx, volume)?;
+        let (volume, _, scope) = Self::load_for(cx, actor, volume)?;
         authorize(actor, Action::ViewTeam(scope))?;
         cx.store.jobs_of_volume(volume.id, 10)
     }
@@ -180,7 +190,7 @@ impl JobService {
     /// did so far stays done.
     pub fn cancel(cx: &mut Cx<'_>, actor: &Actor, id: JobId) -> Result<Job> {
         let job = cx.store.job_get(id)?;
-        let (volume, _, scope) = Self::load(cx, job.volume)?;
+        let (volume, _, scope) = Self::load_for(cx, actor, job.volume)?;
         match (job.kind, volume.group) {
             // An import asked for by a manager of the volume is theirs to stop as well.
             (JobKind::Import, Some(group)) if job.owner_uid.is_some() => {

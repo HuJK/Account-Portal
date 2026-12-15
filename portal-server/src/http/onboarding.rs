@@ -102,6 +102,9 @@ pub async fn form(State(app): State<AppRef>, Path(team): Path<i64>) -> Api {
             "mode": mode(f.team.registration_mode), "code_required": f.code_required,
             "required": ["username", "password", "full_name", "student_id", "email"],
             "contacts": portal_types::profile::CONTACT_KEYS,
+            // Public identities only, and only what the form shows (DESIGN §2.11).
+            "identities": f.identities.iter().map(|i| json!({ "key": i.key, "name_zh": i.name_zh,
+                "name_en": i.name_en, "description": i.description })).collect::<Vec<_>>(),
         })))
     })
     .await
@@ -124,6 +127,9 @@ pub struct ApplyReq {
     contacts: BTreeMap<String, String>,
     #[serde(default)]
     note: String,
+    /// Keys of public identities to ask for.
+    #[serde(default)]
+    identities: Vec<String>,
 }
 
 /// Applies. With a session the request is filed for that account; without one the account
@@ -156,6 +162,7 @@ pub async fn apply(
                 phone: req.phone,
                 contacts: req.contacts,
                 note: req.note,
+                identities: req.identities,
             };
             RegistrationService::submit(cx, actor.as_ref(), TeamId(team), application)
         })

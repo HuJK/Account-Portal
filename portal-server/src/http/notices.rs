@@ -50,12 +50,17 @@ pub async fn read(State(app): State<AppRef>, headers: HeaderMap, Body(req): Body
 pub async fn todo(State(app): State<AppRef>, headers: HeaderMap) -> Api {
     app.read_as(&headers, move |cx, who| {
         let items = NoticeService::todo(cx, &who.actor)?;
-        Ok(Json(json!({
-            "items": items.iter().map(|t| json!({
-                "kind": t.kind, "team_id": t.team_id.0, "team": t.team, "id": t.id, "name": t.name,
-                "by": t.by, "at": t.at, "detail": t.detail, "link": t.link,
-            })).collect::<Vec<Value>>(),
-        })))
+        let mut out: Vec<Value> = items
+            .iter()
+            .map(|t| {
+                json!({
+                    "kind": t.kind, "team_id": t.team_id.0, "team": t.team, "id": t.id, "name": t.name,
+                    "by": t.by, "at": t.at, "detail": t.detail, "link": t.link,
+                })
+            })
+            .collect();
+        out.extend(super::access::todo_items(cx, &who.actor)?);
+        Ok(Json(json!({ "items": out })))
     })
     .await
 }
@@ -64,7 +69,7 @@ pub async fn todo(State(app): State<AppRef>, headers: HeaderMap) -> Api {
 pub async fn badges(State(app): State<AppRef>, headers: HeaderMap) -> Api {
     app.read_as(&headers, move |cx, who| {
         let (_, unread) = NoticeService::list(cx, &who.actor, 1, None)?;
-        let todo = NoticeService::todo(cx, &who.actor)?.len();
+        let todo = NoticeService::todo(cx, &who.actor)?.len() + super::access::todo_items(cx, &who.actor)?.len();
         Ok(Json(json!({ "unread": unread, "todo": todo })))
     })
     .await

@@ -559,6 +559,9 @@ impl GroupService {
                 "the group still has volumes; hand them over or archive them first: {live:?}"
             ));
         }
+        if super::gpu::GpuService::holds_group(cx, id)? {
+            return conflict("the group has GPU requests that have not ended; release them first");
+        }
         let left = QuotaService::files_left(
             cx,
             team.id,

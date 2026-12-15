@@ -125,7 +125,7 @@ pub async fn list(
     let rel = q.path.clone();
     let (mount, order, admin) = app
         .read_as(&headers, move |cx, who| {
-            let mount = cx.store.mount_get(MountId(mount))?;
+            let mount = portal_core::service::MountService::get_for(cx, &who.actor, MountId(mount))?;
             let scope = cx.scope(mount.team_id)?;
             authorize(&who.actor, Action::ViewTeam(scope))?;
             let admin = authorize(&who.actor, Action::ManageGroups(scope)).is_ok();

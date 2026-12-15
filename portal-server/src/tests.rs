@@ -5647,3 +5647,502 @@ async fn student_ids() {
         .ok();
     assert_eq!(done.body["uid"], 5555);
 }
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+fn keys(v: &Value, field: &str) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x[field].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// An org with an identity range and two identities: `phd` (not public) and `ms` (public).
+async fn identities(t: &T, org: i64) -> (i64, i64) {
+    let range = format!("/api/v1/orgs/{org}/identity-range");
+    let list = format!("/api/v1/orgs/{org}/identities");
+    // the gids come from the org's range, which may not overlap a team's
+    t.post(
+        &list,
+        &t.root,
+        json!({ "key": "phd", "name_zh": "博士生", "name_en": "PhD student" }),
+    )
+    .await
+    .is(409);
+    t.put(&range, &t.root, json!({ "range": [5500, 10099] })).await.is(409);
+    t.put(&range, &t.root, json!({ "range": [10000, 10099] })).await.ok();
+    let phd = t
+        .post(
+            &list,
+            &t.root,
+            json!({ "key": "phd", "name_zh": "博士生", "name_en": "PhD student" }),
+        )
+        .await
+        .is(201);
+    assert_eq!(phd.body["gid"], 10000);
+    let ms = t
+        .post(
+            &list,
+            &t.root,
+            json!({ "key": "ms", "name_zh": "碩士生", "name_en": "Master's student", "public": true }),
+        )
+        .await
+        .is(201);
+    assert_eq!(ms.body["gid"], 10001);
+    (phd.id(), ms.id())
+}
+
+/// Identities are the org admin's; each has its own admins for its members, apart from team
+/// admins, who get nothing extra (§2.11). Public ones can be asked for.
+#[tokio::test]
+async fn identities_and_who_manages_them() {
+    let t = T::new().await;
+    let (org, team) = t.team().await;
+    let (_, alice) = t.member(team, "alice").await;
+    let (_, bob) = t.member(team, "bob").await;
+    let (_, dave) = t.member(team, "dave").await;
+    let tad = t.account("tad").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["tad"] }),
+    )
+    .await
+    .ok();
+    let (phd, ms) = identities(&t, org).await;
+    let list = format!("/api/v1/orgs/{org}/identities");
+    t.post(
+        &list,
+        &t.root,
+        json!({ "key": "Bad Key", "name_zh": "x", "name_en": "x" }),
+    )
+    .await
+    .is(422);
+    t.post(
+        &format!("/api/v1/teams/{team}/groups"),
+        &t.root,
+        json!({ "name": "id-phd" }),
+    )
+    .await
+    .is(422);
+
+    // a team admin cannot make identities, and sees only the public one
+    t.post(&list, &tad, json!({ "key": "x", "name_zh": "x", "name_en": "x" }))
+        .await
+        .is(403);
+    assert_eq!(keys(&t.get(&list, &tad).await.ok().body["identities"], "key"), ["ms"]);
+    t.get(&format!("/api/v1/identities/{phd}"), &tad).await.is(404);
+    t.put(&format!("/api/v1/identities/{phd}/members/bob"), &tad, json!({}))
+        .await
+        .is(404);
+    t.put(&format!("/api/v1/identities/{ms}/members/bob"), &tad, json!({}))
+        .await
+        .is(403);
+
+    // the identity's admin manages its members
+    t.put(
+        &format!("/api/v1/identities/{phd}/admins"),
+        &alice,
+        json!({ "accounts": ["alice"] }),
+    )
+    .await
+    .is(403);
+    t.put(
+        &format!("/api/v1/identities/{phd}/admins"),
+        &t.root,
+        json!({ "accounts": ["alice"] }),
+    )
+    .await
+    .ok();
+    let alice_sees = t.get(&format!("/api/v1/identities/{phd}"), &alice).await.ok().body;
+    assert_eq!(alice_sees["admins"], json!(["alice"]));
+    let later = unix_now() + 30 * 86_400;
+    t.put(
+        &format!("/api/v1/identities/{phd}/members/bob"),
+        &alice,
+        json!({ "expires_at": unix_now() - 10 }),
+    )
+    .await
+    .is(422);
+    t.put(
+        &format!("/api/v1/identities/{phd}/members/bob"),
+        &alice,
+        json!({ "expires_at": later, "note": "graduates in January" }),
+    )
+    .await
+    .is(204);
+    let members = t
+        .get(&format!("/api/v1/identities/{phd}/members"), &alice)
+        .await
+        .ok()
+        .body;
+    assert_eq!(members[0]["login"], "bob");
+    assert_eq!(members[0]["expires_at"], later);
+    t.get(&format!("/api/v1/identities/{phd}/members"), &bob).await.is(403);
+    let me = t.get("/api/v1/me", &bob).await.ok().body;
+    assert_eq!(me["identities"], json!([phd]));
+    let notes = t.get("/api/v1/me/notifications", &bob).await.ok().body;
+    assert_eq!(notes["items"][0]["kind"], "identity.added");
+    let bob_list = t.get(&list, &bob).await.ok().body;
+    assert_eq!(keys(&bob_list["identities"], "key"), ["ms", "phd"]);
+    assert_eq!(bob_list["identities"][1]["member"], true);
+
+    // asking for a public one; a private one is unknown to whoever is not in it
+    t.post(&format!("/api/v1/identities/{phd}/requests"), &dave, json!({}))
+        .await
+        .is(404);
+    let asked = t
+        .post(
+            &format!("/api/v1/identities/{ms}/requests"),
+            &dave,
+            json!({ "note": "M1" }),
+        )
+        .await
+        .is(201)
+        .id();
+    t.post(&format!("/api/v1/identities/{ms}/requests"), &dave, json!({}))
+        .await
+        .is(409);
+    let mine = t.get("/api/v1/me/identities", &dave).await.ok().body;
+    assert_eq!(mine["requests"][0]["status"], "pending");
+    assert_eq!(mine["open"], json!([]));
+    let todo = t.get("/api/v1/me/todo", &t.root).await.ok().body;
+    assert_eq!(todo["items"][0]["kind"], "identity");
+    assert_eq!(todo["items"][0]["detail"]["note"], "M1");
+    assert_eq!(t.get("/api/v1/me/todo", &alice).await.ok().body["items"], json!([]));
+    t.post(&format!("/api/v1/identity-requests/{asked}/approve"), &alice, json!({}))
+        .await
+        .is(403);
+    t.post(
+        &format!("/api/v1/identity-requests/{asked}/approve"),
+        &t.root,
+        json!({}),
+    )
+    .await
+    .is(204);
+    let mine = t.get("/api/v1/me/identities", &dave).await.ok().body;
+    assert_eq!(mine["held"][0]["key"], "ms");
+    assert_eq!(t.get("/api/v1/me", &dave).await.ok().body["identities"], json!([ms]));
+
+    // an identity without resources goes; members and requests go with it
+    t.delete(&format!("/api/v1/identities/{ms}"), &tad).await.is(403);
+    t.delete(&format!("/api/v1/identities/{ms}"), &t.root).await.is(204);
+    assert_eq!(t.get("/api/v1/me", &dave).await.ok().body["identities"], json!([]));
+}
+
+/// The registration form offers public identities only; what is asked for is decided by the
+/// identity's admins, and goes away with a rejected registration (§2.7, §2.11).
+#[tokio::test]
+async fn registration_asks_for_identities() {
+    let t = T::new().await;
+    let (org, team) = t.team().await;
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "registration_mode": "approval" }),
+    )
+    .await
+    .ok();
+    let (_, ms) = identities(&t, org).await;
+    let url = format!("/api/v1/register/{team}");
+    let form = t.get(&url, "").await.ok().body;
+    assert_eq!(keys(&form["identities"], "key"), ["ms"]);
+    assert!(form["identities"][0].get("gid").is_none());
+
+    let mut app = application("carol");
+    app["identities"] = json!(["phd"]);
+    t.post(&url, "", app.clone()).await.is(422);
+    app["identities"] = json!(["ms"]);
+    let applied = t.post(&url, "", app).await.is(201);
+    let request = applied.body["request"]["id"].as_i64().unwrap();
+    let todo = t.get("/api/v1/me/todo", &t.root).await.ok().body;
+    let identity = todo["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "identity")
+        .unwrap()
+        .clone();
+    assert_eq!(identity["by"], "carol");
+    assert_eq!(identity["detail"]["registration"], request);
+    assert_eq!(identity["link"], format!("/identities/{ms}"));
+
+    t.post(
+        &format!("/api/v1/teams/{team}/registrations/{request}"),
+        &t.root,
+        json!({ "action": "reject", "reason": "unknown" }),
+    )
+    .await
+    .ok();
+    let todo = t.get("/api/v1/me/todo", &t.root).await.ok().body;
+    assert!(todo["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["kind"] != "identity"));
+}
+
+/// A mount point of an identity is for its members only: team admins without it do not see
+/// it, nor its storages, volumes and usage (§2.11).
+#[tokio::test]
+async fn mount_points_by_identity() {
+    let t = T::new().await;
+    let (org, team) = t.team().await;
+    let (_, alice) = t.member(team, "alice").await;
+    let tad = t.account("tad").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["tad"] }),
+    )
+    .await
+    .ok();
+    let tree = t.tree(team).await;
+    let m = t
+        .post(
+            &format!("/api/v1/teams/{team}/mounts"),
+            &t.root,
+            json!({ "nfs_host": "10.0.0.7", "nfs_path": "/mnt" }),
+        )
+        .await
+        .is(201)
+        .id();
+    let (phd, _) = identities(&t, org).await;
+    t.patch(&format!("/api/v1/mounts/{m}"), &tad, json!({ "identity": phd }))
+        .await
+        .is(403);
+    t.patch(&format!("/api/v1/mounts/{m}"), &t.root, json!({ "identity": phd }))
+        .await
+        .ok();
+    let storage = tree.storage;
+    let dataset = tree.dataset;
+    for who in [&tad, &alice] {
+        assert_eq!(
+            t.get(&format!("/api/v1/teams/{team}/mounts"), who).await.ok().body,
+            json!([])
+        );
+        assert_eq!(
+            t.get(&format!("/api/v1/teams/{team}/storages"), who).await.ok().body,
+            json!([])
+        );
+        t.get(&format!("/api/v1/storages/{storage}"), who).await.is(404);
+        t.get(&format!("/api/v1/storages/{storage}/volumes"), who).await.is(404);
+        t.get(&format!("/api/v1/volumes/{dataset}"), who).await.is(404);
+        t.get(&format!("/api/v1/mounts/{m}/usage"), who).await.is(404);
+        t.get(&format!("/api/v1/mounts/{m}/quotas"), who).await.is(404);
+        assert_eq!(
+            t.get(&format!("/api/v1/teams/{team}/usage"), who).await.ok().body,
+            json!([])
+        );
+    }
+    t.get("/api/v1/me/volumes", &alice).await.ok();
+    t.post(&tree.code, &alice, json!({ "name": "mine" })).await.is(404);
+
+    // with the identity it is all there again
+    t.put(&format!("/api/v1/identities/{phd}/members/tad"), &t.root, json!({}))
+        .await
+        .is(204);
+    assert_eq!(
+        t.get(&format!("/api/v1/teams/{team}/mounts"), &tad).await.ok().body[0]["id"],
+        m
+    );
+    t.get(&format!("/api/v1/storages/{storage}"), &tad).await.ok();
+    t.get(&format!("/api/v1/volumes/{dataset}"), &tad).await.ok();
+    // an identity something belongs to stays
+    t.delete(&format!("/api/v1/identities/{phd}"), &t.root).await.is(409);
+    t.patch(&format!("/api/v1/mounts/{m}"), &t.root, json!({ "identity": null }))
+        .await
+        .ok();
+    t.get(&format!("/api/v1/storages/{storage}"), &alice).await.ok();
+}
+
+/// Nodes report their GPUs; projects ask for some of them for a while; the node gets a plan
+/// it works the current GPUs out of (§11).
+#[tokio::test]
+async fn gpus_requests_and_the_node_plan() {
+    use portal_types::access::AccessPlan;
+    let t = T::new().await;
+    let (org, team) = t.team().await;
+    let (_, alice) = t.member(team, "alice").await;
+    let (_, bob) = t.member(team, "bob").await;
+    let (_, carol) = t.member(team, "carol").await;
+    let tad = t.account("tad").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["tad"] }),
+    )
+    .await
+    .ok();
+    let (phd, ms) = identities(&t, org).await;
+    let node01 = t.machine_token(team, "node01").await;
+    let gpu = |i: u32| json!({ "uuid": format!("GPU-{i}"), "index": i, "model": "RTX 2080 Ti", "memory_mb": 11264 });
+    t.post(
+        "/sync/v1/node",
+        &node01,
+        json!({ "hostname": "node01", "gpus": [gpu(0), gpu(1), gpu(2)] }),
+    )
+    .await
+    .is(204);
+    let nodes = t.get(&format!("/api/v1/teams/{team}/nodes"), &alice).await.ok().body;
+    let node = nodes["nodes"][0]["id"].as_i64().unwrap();
+    let gpus: Vec<i64> = nodes["nodes"][0]["gpus"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(nodes["nodes"][0]["gpu_mode"], "shared");
+    assert_eq!(gpus.len(), 3);
+    let plan =
+        || async { serde_json::from_value::<AccessPlan>(t.get("/sync/v1/access", &node01).await.ok().body).unwrap() };
+    assert_eq!(plan().await.users, ["alice", "bob", "carol"]);
+
+    // GPU 2 is for PhD students: the others do not see it
+    t.patch(&format!("/api/v1/gpus/{}", gpus[2]), &tad, json!({ "identity": phd }))
+        .await
+        .is(403);
+    t.patch(
+        &format!("/api/v1/gpus/{}", gpus[2]),
+        &t.root,
+        json!({ "identity": phd }),
+    )
+    .await
+    .is(204);
+    let seen = t.get(&format!("/api/v1/teams/{team}/nodes"), &alice).await.ok().body;
+    assert_eq!(seen["nodes"][0]["gpus"].as_array().unwrap().len(), 2);
+    // a team admin changes the node only when they see all of it
+    t.patch(&format!("/api/v1/nodes/{node}"), &tad, json!({ "gpu_mode": "mixed" }))
+        .await
+        .is(403);
+    t.put(&format!("/api/v1/identities/{phd}/members/tad"), &t.root, json!({}))
+        .await
+        .is(204);
+    t.put(&format!("/api/v1/identities/{phd}/members/bob"), &t.root, json!({}))
+        .await
+        .is(204);
+    t.patch(&format!("/api/v1/nodes/{node}"), &tad, json!({ "gpu_mode": "mixed" }))
+        .await
+        .ok();
+    // and only gives an identity they hold
+    t.patch(&format!("/api/v1/gpus/{}", gpus[0]), &tad, json!({ "identity": ms }))
+        .await
+        .is(403);
+
+    // a project asks; the plan has it once approved
+    let g = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &alice,
+            json!({ "name": "speech" }),
+        )
+        .await
+        .ok()
+        .id();
+    t.put(
+        &format!("/api/v1/groups/{g}/members"),
+        &alice,
+        json!({ "users": ["alice", "bob"] }),
+    )
+    .await
+    .ok();
+    let now = unix_now();
+    let asks = format!("/api/v1/groups/{g}/gpu-requests");
+    let body = |ids: &[i64], from: i64, until: i64| json!({ "node": node, "gpus": ids, "start_at": from, "end_at": until, "purpose": "ASR training" });
+    t.post(&asks, &alice, body(&[gpus[2]], now, now + 3600)).await.is(404);
+    t.post(&asks, &carol, body(&[gpus[0]], now, now + 3600)).await.is(403);
+    t.post(&asks, &alice, body(&[gpus[0]], now, now + 30 * 86_400))
+        .await
+        .is(422);
+    let r = t
+        .post(&asks, &alice, body(&[gpus[0], gpus[1]], now, now + 3600))
+        .await
+        .is(201);
+    assert_eq!(r.body["status"], "pending");
+    let r = r.id();
+    let todo = t.get("/api/v1/me/todo", &t.root).await.ok().body;
+    assert_eq!(todo["items"][0]["kind"], "gpu");
+    assert_eq!(todo["items"][0]["detail"]["gpus"][1]["index"], 1);
+    assert_eq!(t.get("/api/v1/me/todo", &alice).await.ok().body["items"], json!([]));
+    t.post(&format!("/api/v1/gpu-requests/{r}/approve"), &alice, json!({}))
+        .await
+        .is(403);
+    t.post(&format!("/api/v1/gpu-requests/{r}/approve"), &t.root, json!({}))
+        .await
+        .is(204);
+    t.post(&asks, &alice, body(&[gpus[1]], now + 600, now + 1200))
+        .await
+        .is(409);
+    let p = plan().await;
+    assert_eq!(p.grants[0].users, ["alice", "bob"]);
+    let at = p.gpus_at(now + 60);
+    assert_eq!(at["alice"], ["GPU-0", "GPU-1"]);
+    assert_eq!(at["bob"], ["GPU-0", "GPU-1", "GPU-2"]);
+    assert!(at["carol"].is_empty());
+    assert_eq!(p.gpus_at(now + 7200)["carol"], ["GPU-0", "GPU-1"]);
+    let mine = t.get(&asks, &bob).await.ok().body;
+    assert_eq!(mine[0]["state"], "active");
+    let sched = t.get(&format!("/api/v1/nodes/{node}/schedule"), &carol).await.ok().body;
+    assert_eq!(sched["requests"][0]["group"]["label"], "speech");
+    assert_eq!(sched["now"]["alice"], json!(["GPU-0", "GPU-1"]));
+
+    // extending is asked for and decided the same way
+    let x = t
+        .post(
+            &format!("/api/v1/gpu-requests/{r}/extend"),
+            &alice,
+            json!({ "end_at": now + 7200 }),
+        )
+        .await
+        .is(201)
+        .id();
+    assert_eq!(t.get(&asks, &alice).await.ok().body[0]["extension"]["id"], x);
+    t.post(&format!("/api/v1/gpu-requests/{x}/approve"), &t.root, json!({}))
+        .await
+        .is(204);
+    assert_eq!(t.get(&asks, &alice).await.ok().body[0]["end_at"], now + 7200);
+
+    // the project stays while it holds GPUs
+    t.delete(&format!("/api/v1/groups/{g}"), &t.root).await.is(409);
+    t.post(&format!("/api/v1/gpu-requests/{r}/release"), &alice, json!({}))
+        .await
+        .is(204);
+    assert!(plan().await.grants.is_empty());
+
+    // small requests can go through on their own
+    t.put(
+        &format!("/api/v1/teams/{team}/gpu-settings"),
+        &alice,
+        json!({ "max_days": 2 }),
+    )
+    .await
+    .is(403);
+    t.put(
+        &format!("/api/v1/teams/{team}/gpu-settings"),
+        &tad,
+        json!({ "max_days": 2, "auto": { "gpus": 1, "days": 1 } }),
+    )
+    .await
+    .ok();
+    let auto = t.post(&asks, &alice, body(&[gpus[0]], now, now + 3600)).await.is(201);
+    assert_eq!(auto.body["status"], "approved");
+    t.post(&asks, &alice, body(&[gpus[1]], now, now + 3 * 86_400))
+        .await
+        .is(422);
+
+    // the agent's watch tells it when the plan changed
+    let r = t.get("/sync/v1/access", &node01).await.ok();
+    let tag = r.headers[ETAG].to_str().unwrap().trim_matches('"').to_string();
+    let w = t
+        .get(&format!("/sync/v1/watch?accounts=x&nodes=y&access={tag}"), &node01)
+        .await
+        .ok();
+    assert_eq!(w.body["access"], tag);
+    t.delete(&format!("/api/v1/groups/{g}"), &t.root).await.is(409);
+}

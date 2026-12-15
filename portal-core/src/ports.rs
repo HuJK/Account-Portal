@@ -427,4 +427,84 @@ pub trait Store {
     // ---- audit --------------------------------------------------------------------------
     fn audit_insert(&mut self, entry: &NewAudit<'_>) -> Result<()>;
     fn audit_list(&self, filter: &AuditFilter) -> Result<Vec<AuditEntry>>;
+
+    // ---- identities (DESIGN §2.11) --------------------------------------------------------
+    /// The org's identity gid range.
+    fn org_identity_range(&self, org: OrgId) -> Result<Option<(u32, u32)>>;
+    fn org_set_identity_range(&mut self, org: OrgId, range: Option<(u32, u32)>) -> Result<()>;
+    fn identity_list(&self, org: OrgId) -> Result<Vec<Identity>>;
+    fn identity_get(&self, id: IdentityId) -> Result<Identity>;
+    fn identity_find(&self, org: OrgId, key: &str) -> Result<Option<Identity>>;
+    fn identity_insert(&mut self, i: &Identity) -> Result<IdentityId>;
+    fn identity_update(&mut self, i: &Identity) -> Result<()>;
+    fn identity_delete(&mut self, id: IdentityId) -> Result<()>;
+    /// What still belongs to it: nodes, GPUs, mount points.
+    fn identity_resources(&self, id: IdentityId) -> Result<u64>;
+    fn identity_admins(&self, id: IdentityId) -> Result<Vec<Account>>;
+    fn identity_set_admins(&mut self, id: IdentityId, accounts: &[AccountId]) -> Result<()>;
+    /// The identities this account is an admin of.
+    fn identities_administered(&self, account: AccountId) -> Result<Vec<IdentityId>>;
+    fn identity_members(&self, id: IdentityId) -> Result<Vec<IdentityMember>>;
+    /// Every membership of the account, ended ones too.
+    fn identity_memberships(&self, account: AccountId) -> Result<Vec<IdentityMember>>;
+    /// Adds the member, or changes the end and note of one who is.
+    fn identity_member_put(
+        &mut self,
+        id: IdentityId,
+        account: AccountId,
+        expires_at: Option<i64>,
+        note: &str,
+        by: Option<AccountId>,
+        now: i64,
+    ) -> Result<()>;
+    fn identity_member_remove(&mut self, id: IdentityId, account: AccountId) -> Result<()>;
+    /// Memberships ending between `from` and `to` that nobody was told about.
+    fn identity_members_ending(&self, from: i64, to: i64) -> Result<Vec<IdentityMember>>;
+    fn identity_member_warned(&mut self, id: IdentityId, account: AccountId, now: i64) -> Result<()>;
+    fn identity_request_insert(
+        &mut self,
+        id: IdentityId,
+        account: AccountId,
+        registration: Option<RegistrationId>,
+        note: &str,
+        now: i64,
+    ) -> Result<IdentityRequestId>;
+    fn identity_request_get(&self, id: IdentityRequestId) -> Result<IdentityRequest>;
+    /// Of one identity, or of every identity of the org; pending ones only when asked.
+    fn identity_requests(&self, identity: IdentityId, pending_only: bool) -> Result<Vec<IdentityRequest>>;
+    fn identity_requests_of_account(&self, account: AccountId) -> Result<Vec<IdentityRequest>>;
+    fn identity_request_decide(
+        &mut self,
+        id: IdentityRequestId,
+        status: RequestStatus,
+        reason: &str,
+        by: Option<AccountId>,
+        now: i64,
+    ) -> Result<()>;
+    /// The pending requests sent with a registration.
+    fn identity_requests_of_registration(&self, registration: RegistrationId) -> Result<Vec<IdentityRequest>>;
+    fn mount_set_identity(&mut self, id: MountId, identity: Option<IdentityId>) -> Result<()>;
+
+    // ---- compute nodes and GPUs (DESIGN §11) ----------------------------------------------
+    fn node_of_token(&self, token: TokenId) -> Result<Option<Node>>;
+    fn node_insert(&mut self, team: TeamId, token: TokenId, hostname: &str, now: i64) -> Result<NodeId>;
+    fn node_seen(&mut self, id: NodeId, hostname: &str, now: i64) -> Result<()>;
+    fn node_get(&self, id: NodeId) -> Result<Node>;
+    fn node_list(&self, team: TeamId) -> Result<Vec<Node>>;
+    fn node_update(&mut self, node: &Node) -> Result<()>;
+    fn gpus_of_node(&self, node: NodeId) -> Result<Vec<Gpu>>;
+    fn gpu_get(&self, id: GpuId) -> Result<Gpu>;
+    /// Adds GPUs seen for the first time, refreshes the rest, marks those missing absent.
+    fn gpus_sync(&mut self, node: NodeId, seen: &[portal_types::access::ReportedGpu]) -> Result<()>;
+    fn gpu_set_identity(&mut self, id: GpuId, identity: Option<IdentityId>) -> Result<()>;
+    fn gpu_request_insert(&mut self, r: &GpuRequest) -> Result<GpuRequestId>;
+    fn gpu_request_get(&self, id: GpuRequestId) -> Result<GpuRequest>;
+    fn gpu_request_update(&mut self, r: &GpuRequest) -> Result<()>;
+    fn gpu_request_delete(&mut self, id: GpuRequestId) -> Result<()>;
+    fn gpu_requests_of_group(&self, group: GroupId) -> Result<Vec<GpuRequest>>;
+    /// Requests on the node that end after `from`, whatever their state.
+    fn gpu_requests_of_node(&self, node: NodeId, from: i64) -> Result<Vec<GpuRequest>>;
+    fn gpu_requests_pending(&self, team: TeamId) -> Result<Vec<GpuRequest>>;
+    /// Approved requests with reminders still to send: ending before `to`, `told` below 3.
+    fn gpu_requests_to_tell(&self, to: i64) -> Result<Vec<GpuRequest>>;
 }

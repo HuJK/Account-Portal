@@ -108,6 +108,11 @@ pub async fn me(State(app): State<AppRef>, headers: HeaderMap) -> Api {
             "team_perms": who.actor.team_perms.iter()
                 .map(|(t, ps)| (t.0.to_string(), ps.iter().map(|p| p.as_str()).collect::<Vec<_>>()))
                 .collect::<std::collections::BTreeMap<_, _>>(),
+            // Identities held now, and those whose members the account manages (DESIGN §2.11).
+            "identities": who.actor.identities.iter()
+                .filter(|(_, until)| until.is_none_or(|u| cx.now < u))
+                .map(|(i, _)| i.0).collect::<Vec<_>>(),
+            "identity_admin_of": who.actor.identity_admin_of.iter().map(|i| i.0).collect::<Vec<_>>(),
         })))
     })
     .await

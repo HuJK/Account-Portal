@@ -79,6 +79,12 @@ impl AuthService {
             admin_of: roles.admin_of,
             member_of: roles.member_of,
             team_perms,
+            identities: store
+                .identity_memberships(account.id)?
+                .into_iter()
+                .map(|m| (m.identity, m.expires_at))
+                .collect(),
+            identity_admin_of: store.identities_administered(account.id)?.into_iter().collect(),
         })
     }
 

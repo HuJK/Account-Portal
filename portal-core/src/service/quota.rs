@@ -128,7 +128,7 @@ impl QuotaService {
     /// The dataset is the system admin's, like the mount point; mode and defaults are the
     /// team's.
     pub fn configure(cx: &mut Cx<'_>, actor: &Actor, id: MountId, new: QuotaSettings) -> Result<MountPoint> {
-        let mut mount = cx.store.mount_get(id)?;
+        let mut mount = MountService::get_for(cx, actor, id)?;
         let scope = cx.scope(mount.team_id)?;
         if let Some(dataset) = new.dataset {
             authorize(actor, Action::ManageMountPoints)?;
@@ -183,7 +183,7 @@ impl QuotaService {
 
     /// A limit of its own for one user or one project group of the mount point's team.
     pub fn set(cx: &mut Cx<'_>, actor: &Actor, id: MountId, kind: QuotaKind, subject: i64, limit: Limit) -> Result<()> {
-        let mount = cx.store.mount_get(id)?;
+        let mount = MountService::get_for(cx, actor, id)?;
         let scope = cx.scope(mount.team_id)?;
         authorize(actor, Action::ManageGroups(scope))?;
         let name = match kind {
@@ -331,7 +331,7 @@ impl QuotaService {
     /// A team admin sees everybody. Anybody else sees the groups they may see on the group
     /// list (DESIGN §2.9) and, of the users, only themselves.
     pub fn view(cx: &Cx<'_>, actor: &Actor, id: MountId) -> Result<QuotaView> {
-        let mount = cx.store.mount_get(id)?;
+        let mount = MountService::get_for(cx, actor, id)?;
         let (all, rows) = Self::visible(cx, actor, &mount)?;
         Ok(QuotaView { mount, all, rows })
     }
@@ -391,7 +391,7 @@ impl QuotaService {
     }
 
     pub fn mount_summary(cx: &Cx<'_>, actor: &Actor, id: MountId) -> Result<UsageSummary> {
-        let mount = cx.store.mount_get(id)?;
+        let mount = MountService::get_for(cx, actor, id)?;
         Self::summary(cx, actor, mount)
     }
 
@@ -403,6 +403,7 @@ impl QuotaService {
         cx.store
             .mount_list(team)?
             .into_iter()
+            .filter(|m| actor.fits(scope.org, m.identity, cx.now))
             .map(|m| Self::summary(cx, actor, m))
             .collect()
     }
@@ -410,7 +411,7 @@ impl QuotaService {
     /// One page of the users or the groups of a mount point the asker may see, largest
     /// first, so thousands of projects never go out at once.
     pub fn page(cx: &Cx<'_>, actor: &Actor, id: MountId, ask: UsageAsk) -> Result<UsagePage> {
-        let mount = cx.store.mount_get(id)?;
+        let mount = MountService::get_for(cx, actor, id)?;
         let (_, rows) = Self::visible(cx, actor, &mount)?;
         if !Self::measured(&mount) {
             return Ok(UsagePage {
@@ -458,6 +459,9 @@ impl QuotaService {
         let personal = matches!(g.kind, GroupKind::User { .. });
         let mut out = Vec::new();
         for mount in cx.store.mount_list(g.team_id)? {
+            if !actor.fits(scope.org, mount.identity, cx.now) {
+                continue;
+            }
             let covered = if personal {
                 mount.quota_user_groups
             } else {
@@ -541,7 +545,11 @@ impl QuotaService {
         let mut out = Vec::new();
         for (team, _) in &actor.posix_users {
             for mount in cx.store.mount_list(*team)? {
-                if mount.dataset.is_some() && mount.quota_mode != QuotaMode::Off {
+                let org = cx.scope(*team)?.org;
+                if mount.dataset.is_some()
+                    && mount.quota_mode != QuotaMode::Off
+                    && actor.fits(org, mount.identity, cx.now)
+                {
                     let mut view = Self::view(cx, actor, mount.id)?;
                     let me = actor.user_in(*team);
                     view.rows.retain(|r| match r.kind {

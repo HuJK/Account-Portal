@@ -1,0 +1,671 @@
+//! Identities (DESIGN §2.11) and the GPUs of compute nodes (§11).
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use portal_core::entity::*;
+use portal_core::service::{
+    GpuService, IdentityPatch, IdentityService, MountService, NewGpuRequest, NewIdentity, NodeView, RequestView,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{nullable, Api, AppRef, Body};
+
+fn identity(i: &Identity) -> Value {
+    json!({ "id": i.id.0, "org_id": i.org_id.0, "key": i.key, "gid": i.gid, "name_zh": i.name_zh,
+            "name_en": i.name_en, "description": i.description, "public": i.public, "created_at": i.created_at })
+}
+
+/// Just enough to name it.
+fn identity_ref(i: &Identity) -> Value {
+    json!({ "id": i.id.0, "key": i.key, "name_zh": i.name_zh, "name_en": i.name_en })
+}
+
+fn member(m: &IdentityMember, now: i64) -> Value {
+    json!({ "login": m.login, "display_name": m.display_name, "expires_at": m.expires_at, "note": m.note,
+            "added_by": m.added_by, "added_at": m.added_at, "current": m.current(now) })
+}
+
+fn request(r: &IdentityRequest) -> Value {
+    json!({ "id": r.id.0, "identity_id": r.identity.0, "login": r.login, "display_name": r.display_name,
+            "note": r.note, "status": r.status.as_str(), "reason": r.reason, "created_at": r.created_at,
+            "decided_at": r.decided_at, "registration": r.registration.map(|x| x.0) })
+}
+
+// ---- identities ------------------------------------------------------------------------------
+
+/// The org's identities the asker may know of; its range for the org admin.
+pub async fn list(State(app): State<AppRef>, headers: HeaderMap, Path(org): Path<i64>) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        let views = IdentityService::list(cx, &who.actor, OrgId(org))?;
+        let range = IdentityService::range(cx, &who.actor, OrgId(org)).ok().flatten();
+        Ok(Json(json!({
+            "range": range.map(|(lo, hi)| [lo, hi]),
+            "may_manage": IdentityService::range(cx, &who.actor, OrgId(org)).is_ok(),
+            "identities": views.iter().map(|v| {
+                let mut x = identity(&v.identity);
+                x["admin"] = json!(v.admin);
+                x["member"] = json!(v.member.is_some());
+                x["expires_at"] = json!(v.member.flatten());
+                x["requested"] = json!(v.requested);
+                x
+            }).collect::<Vec<_>>(),
+        })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateReq {
+    key: String,
+    name_zh: String,
+    name_en: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    public: bool,
+}
+
+pub async fn create(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(org): Path<i64>,
+    Body(req): Body<CreateReq>,
+) -> Api<(StatusCode, Json<Value>)> {
+    app.write_as(&headers, move |cx, who| {
+        let i = IdentityService::create(
+            cx,
+            &who.actor,
+            OrgId(org),
+            NewIdentity {
+                key: req.key,
+                name_zh: req.name_zh,
+                name_en: req.name_en,
+                description: req.description,
+                public: req.public,
+            },
+        )?;
+        Ok((StatusCode::CREATED, Json(identity(&i))))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RangeReq {
+    /// `null`: none (only while the org has no identities).
+    range: Option<(u32, u32)>,
+}
+
+pub async fn set_range(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(org): Path<i64>,
+    Body(req): Body<RangeReq>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        IdentityService::set_range(cx, &who.actor, OrgId(org), req.range)?;
+        Ok(Json(json!({ "range": req.range.map(|(lo, hi)| [lo, hi]) })))
+    })
+    .await
+}
+
+/// One identity; its admins, members and waiting requests for whoever manages them.
+pub async fn get(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i64>) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        let i = IdentityService::get(cx, &who.actor, IdentityId(id))?;
+        let mut out = identity(&i);
+        if let Ok(members) = IdentityService::members(cx, &who.actor, i.id) {
+            out["members"] = json!(members.iter().map(|m| member(m, cx.now)).collect::<Vec<_>>());
+            out["admins"] = json!(IdentityService::admins(cx, &who.actor, i.id)?
+                .iter()
+                .map(|a| a.login.clone())
+                .collect::<Vec<_>>());
+            out["requests"] = json!(IdentityService::requests(cx, &who.actor, i.id)?
+                .iter()
+                .map(request)
+                .collect::<Vec<_>>());
+            out["may_manage_members"] = json!(true);
+        }
+        out["may_manage"] = json!(IdentityService::range(cx, &who.actor, i.org_id).is_ok());
+        Ok(Json(out))
+    })
+    .await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PatchReq {
+    name_zh: Option<String>,
+    name_en: Option<String>,
+    description: Option<String>,
+    public: Option<bool>,
+}
+
+pub async fn update(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<PatchReq>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        let i = IdentityService::update(
+            cx,
+            &who.actor,
+            IdentityId(id),
+            IdentityPatch {
+                name_zh: req.name_zh,
+                name_en: req.name_en,
+                description: req.description,
+                public: req.public,
+            },
+        )?;
+        Ok(Json(identity(&i)))
+    })
+    .await
+}
+
+pub async fn delete(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i64>) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        IdentityService::delete(cx, &who.actor, IdentityId(id))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminsReq {
+    accounts: Vec<String>,
+}
+
+pub async fn set_admins(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<AdminsReq>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        let logins = IdentityService::set_admins(cx, &who.actor, IdentityId(id), &req.accounts)?;
+        Ok(Json(json!({ "accounts": logins })))
+    })
+    .await
+}
+
+pub async fn members(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i64>) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        let list = IdentityService::members(cx, &who.actor, IdentityId(id))?;
+        Ok(Json(json!(list.iter().map(|m| member(m, cx.now)).collect::<Vec<_>>())))
+    })
+    .await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MemberReq {
+    expires_at: Option<i64>,
+    #[serde(default)]
+    note: String,
+}
+
+pub async fn put_member(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path((id, login)): Path<(i64, String)>,
+    Body(req): Body<MemberReq>,
+) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        IdentityService::put_member(cx, &who.actor, IdentityId(id), &login, req.expires_at, &req.note)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+pub async fn remove_member(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path((id, login)): Path<(i64, String)>,
+) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        IdentityService::remove_member(cx, &who.actor, IdentityId(id), &login)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AskReq {
+    #[serde(default)]
+    note: String,
+}
+
+pub async fn ask(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<AskReq>,
+) -> Api<(StatusCode, Json<Value>)> {
+    app.write_as(&headers, move |cx, who| {
+        let r = IdentityService::request(cx, &who.actor, IdentityId(id), &req.note)?;
+        Ok((StatusCode::CREATED, Json(json!({ "id": r.0 }))))
+    })
+    .await
+}
+
+pub async fn requests(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i64>) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        let list = IdentityService::requests(cx, &who.actor, IdentityId(id))?;
+        Ok(Json(json!(list.iter().map(request).collect::<Vec<_>>())))
+    })
+    .await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct DecideReq {
+    expires_at: Option<i64>,
+    #[serde(default)]
+    reason: String,
+}
+
+pub async fn approve(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<DecideReq>,
+) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        IdentityService::approve(cx, &who.actor, IdentityRequestId(id), req.expires_at)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+pub async fn reject(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<DecideReq>,
+) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        IdentityService::reject(cx, &who.actor, IdentityRequestId(id), &req.reason)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+pub async fn withdraw(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i64>) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        IdentityService::withdraw(cx, &who.actor, IdentityRequestId(id))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// The asker's identities, their requests, and the public ones they may ask for.
+pub async fn mine(State(app): State<AppRef>, headers: HeaderMap) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        let m = IdentityService::mine(cx, &who.actor)?;
+        Ok(Json(json!({
+            "held": m.held.iter().map(|(i, x)| {
+                let mut v = identity_ref(i);
+                v["expires_at"] = json!(x.expires_at);
+                v["description"] = json!(i.description);
+                v
+            }).collect::<Vec<_>>(),
+            "requests": m.requests.iter().map(|(i, r)| {
+                let mut v = request(r);
+                v["identity"] = identity_ref(i);
+                v
+            }).collect::<Vec<_>>(),
+            "open": m.open.iter().map(|i| {
+                let mut v = identity_ref(i);
+                v["description"] = json!(i.description);
+                v
+            }).collect::<Vec<_>>(),
+        })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MountReq {
+    #[serde(deserialize_with = "nullable")]
+    identity: Option<Option<i64>>,
+}
+
+/// Gives a mount point to an identity, or to nobody (`null`): the org admin.
+pub async fn mount_update(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<MountReq>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        let m = match req.identity {
+            Some(i) => MountService::set_identity(cx, &who.actor, MountId(id), i.map(IdentityId))?,
+            None => MountService::get_for(cx, &who.actor, MountId(id))?,
+        };
+        Ok(Json(json!({ "id": m.id.0, "identity": m.identity.map(|i| i.0) })))
+    })
+    .await
+}
+
+// ---- nodes and GPUs --------------------------------------------------------------------------
+
+fn node(v: &NodeView) -> Value {
+    json!({
+        "id": v.node.id.0, "team_id": v.node.team_id.0, "hostname": v.node.hostname, "seen_at": v.node.seen_at,
+        "gpu_mode": v.node.gpu_mode.as_str(), "identity": v.identity.as_ref().map(identity_ref),
+        "may_edit": v.may_edit,
+        "gpus": v.gpus.iter().map(|g| json!({
+            "id": g.gpu.id.0, "uuid": g.gpu.uuid, "index": g.gpu.index, "model": g.gpu.model,
+            "memory_mb": g.gpu.memory_mb, "present": g.gpu.present,
+            "identity": g.identity.as_ref().map(identity_ref), "own_identity": g.gpu.identity.is_some(),
+            "may_edit": g.may_edit,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `pending`, `scheduled`, `active`, `ended`, `rejected`, `withdrawn` or `released`.
+fn state(r: &GpuRequest, now: i64) -> &'static str {
+    match r.status {
+        GpuRequestStatus::Approved if now < r.start_at => "scheduled",
+        GpuRequestStatus::Approved if now < r.end_at => "active",
+        GpuRequestStatus::Approved => "ended",
+        other => other.as_str(),
+    }
+}
+
+fn gpu_request(v: &RequestView, now: i64) -> Value {
+    let r = &v.request;
+    json!({
+        "id": r.id.0, "team_id": r.team_id.0, "node": { "id": r.node.0, "hostname": v.hostname },
+        "group": v.group.as_ref().map(|(id, label)| json!({ "id": id.0, "label": label })),
+        "gpus": v.gpus.iter().map(|(id, index)| json!({ "id": id.0, "index": index })).collect::<Vec<_>>(),
+        "start_at": r.start_at, "end_at": r.end_at, "purpose": r.purpose, "status": r.status.as_str(),
+        "state": state(r, now), "requested_by": v.requested_by, "reason": r.reason,
+        "created_at": r.created_at, "decided_at": r.decided_at, "extends": r.extends.map(|e| e.0),
+        "extension": v.extension.as_ref().map(|x| json!({ "id": x.id.0, "end_at": x.end_at })),
+    })
+}
+
+pub async fn nodes(State(app): State<AppRef>, headers: HeaderMap, Path(team): Path<i64>) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        let list = GpuService::nodes(cx, &who.actor, TeamId(team))?;
+        let t = cx.store.team_get(TeamId(team))?;
+        Ok(Json(json!({
+            "nodes": list.iter().map(node).collect::<Vec<_>>(),
+            "max_days": t.gpu_max_days,
+            "auto": t.gpu_auto.map(|(g, d)| json!({ "gpus": g, "days": d })),
+        })))
+    })
+    .await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NodeReq {
+    gpu_mode: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    identity: Option<Option<i64>>,
+}
+
+pub async fn node_update(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<NodeReq>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        let mode = match req.gpu_mode.as_deref() {
+            None => None,
+            Some(m) => Some(
+                GpuMode::parse(m)
+                    .ok_or_else(|| portal_core::DomainError::Invalid("gpu_mode is shared, mixed or reserved".into()))?,
+            ),
+        };
+        let v = GpuService::set_node(
+            cx,
+            &who.actor,
+            NodeId(id),
+            mode,
+            req.identity.map(|i| i.map(IdentityId)),
+        )?;
+        Ok(Json(node(&v)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuReq {
+    /// `null`: follow the node.
+    identity: Option<i64>,
+}
+
+pub async fn gpu_update(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<GpuReq>,
+) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        GpuService::set_gpu(cx, &who.actor, GpuId(id), req.identity.map(IdentityId))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize, Default)]
+pub struct WindowQuery {
+    from: Option<i64>,
+    to: Option<i64>,
+}
+
+/// The node's requests in a time window (default: now to 14 days on), and who has which
+/// GPUs right now.
+pub async fn schedule(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(q): Query<WindowQuery>,
+) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        let from = q.from.unwrap_or(cx.now);
+        let to = q.to.unwrap_or(from + 14 * 86_400);
+        let list = GpuService::schedule(cx, &who.actor, NodeId(id), from, to)?;
+        let now = GpuService::now_on(cx, &who.actor, NodeId(id))?;
+        Ok(Json(json!({
+            "from": from, "to": to,
+            "requests": list.iter().map(|v| gpu_request(v, cx.now)).collect::<Vec<_>>(),
+            "now": now,
+        })))
+    })
+    .await
+}
+
+pub async fn group_requests(State(app): State<AppRef>, headers: HeaderMap, Path(group): Path<i64>) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        let list = GpuService::of_group(cx, &who.actor, GroupId(group))?;
+        Ok(Json(json!(list
+            .iter()
+            .map(|v| gpu_request(v, cx.now))
+            .collect::<Vec<_>>())))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskGpuReq {
+    node: i64,
+    gpus: Vec<i64>,
+    start_at: i64,
+    end_at: i64,
+    #[serde(default)]
+    purpose: String,
+}
+
+pub async fn group_request(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(group): Path<i64>,
+    Body(req): Body<AskGpuReq>,
+) -> Api<(StatusCode, Json<Value>)> {
+    app.write_as(&headers, move |cx, who| {
+        let r = GpuService::request(
+            cx,
+            &who.actor,
+            GroupId(group),
+            NewGpuRequest {
+                node: NodeId(req.node),
+                gpus: req.gpus.into_iter().map(GpuId).collect(),
+                start_at: req.start_at,
+                end_at: req.end_at,
+                purpose: req.purpose,
+            },
+        )?;
+        Ok((
+            StatusCode::CREATED,
+            Json(json!({ "id": r.id.0, "status": r.status.as_str(), "start_at": r.start_at, "end_at": r.end_at })),
+        ))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtendReq {
+    end_at: i64,
+}
+
+pub async fn extend(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<ExtendReq>,
+) -> Api<(StatusCode, Json<Value>)> {
+    app.write_as(&headers, move |cx, who| {
+        let r = GpuService::extend(cx, &who.actor, GpuRequestId(id), req.end_at)?;
+        Ok((
+            StatusCode::CREATED,
+            Json(json!({ "id": r.id.0, "status": r.status.as_str(), "end_at": r.end_at })),
+        ))
+    })
+    .await
+}
+
+pub async fn gpu_approve(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i64>) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        GpuService::approve(cx, &who.actor, GpuRequestId(id))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ReasonReq {
+    #[serde(default)]
+    reason: String,
+}
+
+pub async fn gpu_reject(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<ReasonReq>,
+) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        GpuService::reject(cx, &who.actor, GpuRequestId(id), &req.reason)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+pub async fn gpu_withdraw(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i64>) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        GpuService::withdraw(cx, &who.actor, GpuRequestId(id))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+pub async fn gpu_release(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i64>) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        GpuService::release(cx, &who.actor, GpuRequestId(id))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoReq {
+    gpus: u32,
+    days: u32,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct GpuSettingsReq {
+    max_days: Option<u32>,
+    #[serde(default, deserialize_with = "nullable")]
+    auto: Option<Option<AutoReq>>,
+}
+
+/// How long requests may be and what is approved without anybody looking: team admins.
+pub async fn settings(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(team): Path<i64>,
+    Body(req): Body<GpuSettingsReq>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        let t = GpuService::set_team(
+            cx,
+            &who.actor,
+            TeamId(team),
+            req.max_days,
+            req.auto.map(|a| a.map(|a| (a.gpus, a.days))),
+        )?;
+        Ok(Json(json!({
+            "max_days": t.gpu_max_days,
+            "auto": t.gpu_auto.map(|(g, d)| json!({ "gpus": g, "days": d })),
+        })))
+    })
+    .await
+}
+
+/// What waits for the asker on identities and GPUs, in the shape of the to-do list.
+pub fn todo_items(
+    cx: &portal_core::service::Cx<'_>,
+    actor: &portal_core::authz::Actor,
+) -> Result<Vec<Value>, portal_core::DomainError> {
+    let mut out = Vec::new();
+    for (i, r) in IdentityService::pending(cx, actor)? {
+        out.push(json!({
+            "kind": "identity", "team_id": null, "team": null, "id": r.id.0, "name": r.login,
+            "by": r.login, "at": r.created_at,
+            "detail": { "identity": identity_ref(&i), "note": r.note, "display_name": r.display_name,
+                        "registration": r.registration.map(|x| x.0) },
+            "link": format!("/identities/{}", i.id.0),
+        }));
+    }
+    for v in GpuService::pending(cx, actor)? {
+        let team = cx.store.team_get(v.request.team_id)?;
+        out.push(json!({
+            "kind": "gpu", "team_id": team.id.0, "team": team.name, "id": v.request.id.0,
+            "name": v.group.as_ref().map(|(_, l)| l.clone()).unwrap_or_default(),
+            "by": v.requested_by, "at": v.request.created_at,
+            "detail": gpu_request(&v, cx.now),
+            "link": match &v.group { Some((g, _)) => format!("/groups/{}", g.0), None => format!("/teams/{}/gpus", team.id.0) },
+        }));
+    }
+    Ok(out)
+}

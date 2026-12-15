@@ -14,8 +14,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use portal_core::entity::{JobId, MachineToken, TeamId, UserId};
 use portal_core::ports::Store;
-use portal_core::service::{Cx, HomeService, JobService, SyncService, TokenService};
+use portal_core::service::{Cx, GpuService, HomeService, JobService, SyncService, TokenService};
 use portal_core::DomainError;
+use portal_types::access::NodeReport;
 use portal_types::homes::HomeReport;
 use portal_types::jobs::{JobAck, JobClaim, JobReport};
 use serde::{Deserialize, Serialize};
@@ -161,6 +162,8 @@ pub async fn nodes(State(app): State<AppRef>, headers: HeaderMap, Query(q): Quer
 pub struct WatchQuery {
     accounts: Option<String>,
     nodes: Option<String>,
+    /// The tag of the access plan; agents that do not send it are not woken for it.
+    access: Option<String>,
     wait: Option<u64>,
 }
 
@@ -173,16 +176,25 @@ pub async fn watch(State(app): State<AppRef>, headers: HeaderMap, Query(q): Quer
     loop {
         let mut rx = app.db.subscribe();
         let (app2, token2) = (app.clone(), token.clone());
-        let (accounts, nodes) = app
+        let asks_access = q.access.is_some();
+        let (accounts, nodes, access) = app
             .read(move |cx| {
                 let machine = sync_machine(&*cx.store, &token2)?;
                 let a = current(&app2, &*cx.store, machine.team_id, Kind::Accounts)?;
                 let n = current(&app2, &*cx.store, machine.team_id, Kind::Nodes)?;
-                Ok((a.tag, n.tag))
+                let access = if asks_access {
+                    Some(tagged(&GpuService::plan(cx, &machine)?)?.0)
+                } else {
+                    None
+                };
+                Ok((a.tag, n.tag, access))
             })
             .await?;
-        if q.accounts.as_deref() != Some(accounts.as_str()) || q.nodes.as_deref() != Some(nodes.as_str()) {
-            return Ok(Json(json!({ "accounts": accounts, "nodes": nodes })).into_response());
+        if q.accounts.as_deref() != Some(accounts.as_str())
+            || q.nodes.as_deref() != Some(nodes.as_str())
+            || (asks_access && q.access != access)
+        {
+            return Ok(Json(json!({ "accounts": accounts, "nodes": nodes, "access": access })).into_response());
         }
         if !changed(&mut rx, until).await {
             return Ok(StatusCode::NOT_MODIFIED.into_response());
@@ -216,6 +228,48 @@ pub async fn homes(State(app): State<AppRef>, headers: HeaderMap, Query(q): Quer
             return Ok((StatusCode::NOT_MODIFIED, etag).into_response());
         }
     }
+}
+
+// ---- who may use which GPUs and mount points on the node (DESIGN §11.3) ---------------------
+
+/// The node's access plan; `?wait=N` holds a machine that has it until it changes.
+pub async fn access(State(app): State<AppRef>, headers: HeaderMap, Query(q): Query<WaitQuery>) -> Api<Response> {
+    let token = bearer(&headers).ok_or(DomainError::Unauthenticated)?;
+    let known = known_tag(&headers);
+    let until = deadline(q.wait);
+    loop {
+        let mut rx = app.db.subscribe();
+        let token2 = token.clone();
+        let plan = app
+            .read(move |cx| {
+                let machine = sync_machine(&*cx.store, &token2)?;
+                GpuService::plan(cx, &machine)
+            })
+            .await?;
+        let (tag, body) = tagged(&plan)?;
+        let etag = [(ETAG, format!("\"{tag}\""))];
+        if known.as_deref() != Some(tag.as_str()) {
+            return Ok((etag, [(CONTENT_TYPE, "application/json")], body).into_response());
+        }
+        if !changed(&mut rx, until).await {
+            return Ok((StatusCode::NOT_MODIFIED, etag).into_response());
+        }
+    }
+}
+
+/// The node says what it is and which GPUs it has; the first report makes the node.
+pub async fn node_report(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Body(report): Body<NodeReport>,
+) -> Api<StatusCode> {
+    let token = bearer(&headers);
+    app.write(move |cx| {
+        let machine = machine(cx, token)?;
+        GpuService::report(cx, &machine, &report)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 pub async fn home_report(

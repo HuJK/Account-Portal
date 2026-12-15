@@ -25,7 +25,12 @@ id!(
     RegistrationId,
     JobId,
     MountId,
-    DraftId
+    DraftId,
+    IdentityId,
+    IdentityRequestId,
+    NodeId,
+    GpuId,
+    GpuRequestId
 );
 
 #[derive(Debug, Clone)]
@@ -57,6 +62,11 @@ pub struct Team {
     pub home_mode: String,
     /// What the team tells its people about projects, Markdown per language (`zh`, `en`).
     pub project_notes: std::collections::BTreeMap<String, String>,
+    /// The longest a GPU request may be (DESIGN §11.2).
+    pub gpu_max_days: u32,
+    /// Requests of at most this many GPUs for at most this many days are approved without
+    /// anybody looking; `None`: every request needs somebody to approve it.
+    pub gpu_auto: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,6 +511,8 @@ pub struct MountPoint {
     pub quota_problem: String,
     /// The dataset as a whole at the last report; `None`: not read yet.
     pub space: Option<portal_types::quota::DatasetSpace>,
+    /// Only for the members of this identity (DESIGN §2.11); `None`: anybody of the team.
+    pub identity: Option<IdentityId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -542,4 +554,172 @@ pub struct Notification {
     pub link: String,
     pub created_at: i64,
     pub read_at: Option<i64>,
+}
+
+// ---- identities (DESIGN §2.11) -----------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Identity {
+    pub id: IdentityId,
+    pub org_id: OrgId,
+    /// `^[a-z][a-z0-9_-]{0,28}$`; `id-<key>` on the nodes.
+    pub key: String,
+    pub gid: u32,
+    pub name_zh: String,
+    pub name_en: String,
+    pub description: String,
+    /// Offered on the registration form and the account page.
+    pub public: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct IdentityMember {
+    pub identity: IdentityId,
+    pub account: AccountId,
+    pub login: String,
+    pub display_name: String,
+    /// `None`: no end.
+    pub expires_at: Option<i64>,
+    pub note: String,
+    /// Login of whoever added them.
+    pub added_by: Option<String>,
+    pub added_at: i64,
+    pub warned_at: Option<i64>,
+}
+
+impl IdentityMember {
+    pub fn current(&self, now: i64) -> bool {
+        self.expires_at.is_none_or(|e| now < e)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Cancelled,
+}
+
+impl RequestStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RequestStatus::Pending => "pending",
+            RequestStatus::Approved => "approved",
+            RequestStatus::Rejected => "rejected",
+            RequestStatus::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IdentityRequest {
+    pub id: IdentityRequestId,
+    pub identity: IdentityId,
+    pub account: AccountId,
+    pub login: String,
+    pub display_name: String,
+    pub registration: Option<RegistrationId>,
+    pub note: String,
+    pub status: RequestStatus,
+    pub reason: String,
+    pub decided_by: Option<AccountId>,
+    pub created_at: i64,
+    pub decided_at: Option<i64>,
+}
+
+// ---- compute nodes and GPUs (DESIGN §11) -------------------------------------------------
+
+pub use portal_types::access::GpuMode;
+
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub id: NodeId,
+    pub team_id: TeamId,
+    pub token_id: TokenId,
+    pub hostname: String,
+    pub seen_at: Option<i64>,
+    pub gpu_mode: GpuMode,
+    pub identity: Option<IdentityId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Gpu {
+    pub id: GpuId,
+    pub node: NodeId,
+    pub uuid: String,
+    pub index: u32,
+    pub model: String,
+    pub memory_mb: u64,
+    pub present: bool,
+    /// Its own identity; `None`: the node's.
+    pub identity: Option<IdentityId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuRequestStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Withdrawn,
+    Released,
+}
+
+impl GpuRequestStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GpuRequestStatus::Pending => "pending",
+            GpuRequestStatus::Approved => "approved",
+            GpuRequestStatus::Rejected => "rejected",
+            GpuRequestStatus::Withdrawn => "withdrawn",
+            GpuRequestStatus::Released => "released",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "pending" => GpuRequestStatus::Pending,
+            "approved" => GpuRequestStatus::Approved,
+            "rejected" => GpuRequestStatus::Rejected,
+            "withdrawn" => GpuRequestStatus::Withdrawn,
+            "released" => GpuRequestStatus::Released,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuRequest {
+    pub id: GpuRequestId,
+    pub team_id: TeamId,
+    pub group: GroupId,
+    pub node: NodeId,
+    pub gpus: Vec<GpuId>,
+    pub start_at: i64,
+    pub end_at: i64,
+    pub purpose: String,
+    pub status: GpuRequestStatus,
+    /// A request to move the end of this one later.
+    pub extends: Option<GpuRequestId>,
+    pub requested_by: Option<AccountId>,
+    pub decided_by: Option<AccountId>,
+    pub reason: String,
+    pub created_at: i64,
+    pub decided_at: Option<i64>,
+    pub released_at: Option<i64>,
+    /// Reminders sent: 1 a day before the end, 2 an hour before, 3 ended.
+    pub told: u8,
+}
+
+impl GpuRequest {
+    /// Approved and running at `t`.
+    pub fn active(&self, t: i64) -> bool {
+        self.status == GpuRequestStatus::Approved && self.start_at <= t && t < self.end_at
+    }
+
+    /// Approved and not ended at `t`.
+    pub fn live(&self, t: i64) -> bool {
+        self.status == GpuRequestStatus::Approved && t < self.end_at
+    }
 }

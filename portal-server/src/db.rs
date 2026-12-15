@@ -55,6 +55,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0021_project_drafts",
         include_str!("../migrations/0021_project_drafts.sql"),
     ),
+    (
+        "0022_identities_gpus",
+        include_str!("../migrations/0022_identities_gpus.sql"),
+    ),
 ];
 
 /// Read connections kept around; more are opened on demand and dropped afterwards.

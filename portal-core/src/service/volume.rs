@@ -34,14 +34,31 @@ impl StorageService {
         Ok((host, path))
     }
 
+    /// The team's storages, but not those on a mount point of an identity the actor does
+    /// not hold (DESIGN §2.11).
     pub fn list(cx: &Cx<'_>, actor: &Actor, team: TeamId) -> Result<Vec<Storage>> {
         authorize(actor, Action::ViewTeam(cx.scope(team)?))?;
-        cx.store.storage_list(team)
+        let mut out = Vec::new();
+        for s in cx.store.storage_list(team)? {
+            if !MountService::hidden(cx, actor, &s)? {
+                out.push(s);
+            }
+        }
+        Ok(out)
     }
 
     pub fn get(cx: &Cx<'_>, actor: &Actor, id: ResourceId) -> Result<Storage> {
-        let storage = cx.store.storage_get(id)?;
+        let storage = Self::load_for(cx, actor, id)?;
         authorize(actor, Action::ViewTeam(cx.scope(storage.team_id)?))?;
+        Ok(storage)
+    }
+
+    /// The storage, or 404 when it is on a mount point the actor's identities do not fit.
+    pub(crate) fn load_for(cx: &Cx<'_>, actor: &Actor, id: ResourceId) -> Result<Storage> {
+        let storage = cx.store.storage_get(id)?;
+        if MountService::hidden(cx, actor, &storage)? {
+            return Err(DomainError::NotFound(format!("storage {}", id.0)));
+        }
         Ok(storage)
     }
 
@@ -81,7 +98,7 @@ impl StorageService {
         host: Option<&str>,
         path: Option<&str>,
     ) -> Result<Storage> {
-        let mut storage = cx.store.storage_get(id)?;
+        let mut storage = Self::load_for(cx, actor, id)?;
         let scope = cx.scope(storage.team_id)?;
         authorize(actor, Action::RegisterStorage(scope))?;
         let old = storage.name.clone();
@@ -116,7 +133,7 @@ impl StorageService {
         policy: Option<ChildPolicy>,
         template: Option<Option<String>>,
     ) -> Result<Storage> {
-        let mut storage = cx.store.storage_get(id)?;
+        let mut storage = Self::load_for(cx, actor, id)?;
         let scope = cx.scope(storage.team_id)?;
         authorize(actor, Action::ManageGroups(scope))?;
         if let Some(policy) = policy {
@@ -145,7 +162,7 @@ impl StorageService {
     /// Refused while a volume on it is still live (DESIGN §10.6 invariant 3). Records of
     /// archived volumes go with it; nothing on the NAS is touched.
     pub fn delete(cx: &mut Cx<'_>, actor: &Actor, id: ResourceId) -> Result<()> {
-        let storage = cx.store.storage_get(id)?;
+        let storage = Self::load_for(cx, actor, id)?;
         let scope = cx.scope(storage.team_id)?;
         authorize(actor, Action::RegisterStorage(scope))?;
         let mut volumes = cx.store.volumes_of_storage(id)?;
@@ -183,9 +200,66 @@ impl MountService {
         path.split('/').filter(|p| !p.is_empty()).collect()
     }
 
+    /// The team's mount points the actor's identities fit (DESIGN §2.11).
     pub fn list(cx: &Cx<'_>, actor: &Actor, team: TeamId) -> Result<Vec<MountPoint>> {
-        authorize(actor, Action::ViewTeam(cx.scope(team)?))?;
-        cx.store.mount_list(team)
+        let scope = cx.scope(team)?;
+        authorize(actor, Action::ViewTeam(scope))?;
+        Ok(cx
+            .store
+            .mount_list(team)?
+            .into_iter()
+            .filter(|m| actor.fits(scope.org, m.identity, cx.now))
+            .collect())
+    }
+
+    /// The mount point, or 404 when it belongs to an identity the actor does not hold.
+    pub fn get_for(cx: &Cx<'_>, actor: &Actor, id: MountId) -> Result<MountPoint> {
+        let m = cx.store.mount_get(id)?;
+        let scope = cx.scope(m.team_id)?;
+        if !actor.fits(scope.org, m.identity, cx.now) {
+            return Err(DomainError::NotFound(format!("mount point {}", id.0)));
+        }
+        Ok(m)
+    }
+
+    /// Whether the storage is on a mount point of an identity the actor does not hold.
+    pub fn hidden(cx: &Cx<'_>, actor: &Actor, storage: &Storage) -> Result<bool> {
+        let Some(m) = Self::covering(cx, storage)? else {
+            return Ok(false);
+        };
+        let scope = cx.scope(m.team_id)?;
+        Ok(!actor.fits(scope.org, m.identity, cx.now))
+    }
+
+    /// Gives the mount point to an identity of the team's org, or to nobody: the org admin.
+    pub fn set_identity(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        id: MountId,
+        identity: Option<IdentityId>,
+    ) -> Result<MountPoint> {
+        let m = cx.store.mount_get(id)?;
+        let scope = cx.scope(m.team_id)?;
+        authorize(actor, Action::ManageIdentities { org: scope.org })?;
+        let key = match identity {
+            Some(i) => {
+                let identity = cx.store.identity_get(i)?;
+                if identity.org_id != scope.org {
+                    return Err(DomainError::NotFound(format!("identity {}", i.0)));
+                }
+                Some(identity.key)
+            }
+            None => None,
+        };
+        cx.store.mount_set_identity(id, identity)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "mount.identity",
+            format!("mount:{}:{}", m.nfs_host, m.nfs_path),
+            json!({ "identity": key }),
+        )?;
+        cx.store.mount_get(id)
     }
 
     pub fn add(cx: &mut Cx<'_>, actor: &Actor, team: TeamId, host: &str, path: &str) -> Result<MountPoint> {
@@ -470,6 +544,16 @@ impl VolumeService {
         Ok((volume, storage, scope))
     }
 
+    /// The same for a person: 404 when the volume is on a mount point of an identity they
+    /// do not hold (DESIGN §2.11).
+    pub(crate) fn load_for(cx: &Cx<'_>, actor: &Actor, id: VolumeId) -> Result<(Volume, Storage, TeamScope)> {
+        let (volume, storage, scope) = Self::load(cx, id)?;
+        if MountService::hidden(cx, actor, &storage)? {
+            return Err(DomainError::NotFound(format!("volume {}", id.0)));
+        }
+        Ok((volume, storage, scope))
+    }
+
     fn live_group(volume: &Volume) -> Result<GroupId> {
         match volume.group {
             Some(g) if !volume.is_archived() => Ok(g),
@@ -607,11 +691,17 @@ impl VolumeService {
         let scope = cx.scope(g.team_id)?;
         authorize(actor, Action::ViewTeam(scope))?;
         GroupService::check_visible(actor, scope, &g)?;
-        cx.store.volumes_of_group(group)
+        let mut out = Vec::new();
+        for v in cx.store.volumes_of_group(group)? {
+            if !MountService::hidden(cx, actor, &cx.store.storage_get(v.storage)?)? {
+                out.push(v);
+            }
+        }
+        Ok(out)
     }
 
     pub fn get(cx: &Cx<'_>, actor: &Actor, id: VolumeId) -> Result<(Volume, Storage)> {
-        let (volume, storage, scope) = Self::load(cx, id)?;
+        let (volume, storage, scope) = Self::load_for(cx, actor, id)?;
         authorize(actor, Action::ViewTeam(scope))?;
         Ok((volume, storage))
     }
@@ -631,6 +721,9 @@ impl VolumeService {
             Place::Below(_) => "parent_gone",
         };
         let spot = match Self::spot(cx, place) {
+            Ok(s) if MountService::hidden(cx, actor, &s.storage).unwrap_or(true) => {
+                return Err((gone, "the place is gone".into()))
+            }
             Ok(s) if s.scope.team == team => s,
             Ok(_) => return Err((gone, "the place is not in this team".into())),
             Err(DomainError::NotFound(what)) => return Err((gone, format!("{what} is gone"))),
@@ -669,6 +762,9 @@ impl VolumeService {
     /// right here.
     pub fn create(cx: &mut Cx<'_>, actor: &Actor, place: Place, new: NewVolume) -> Result<Vec<Volume>> {
         let spot = Self::spot(cx, place)?;
+        if MountService::hidden(cx, actor, &spot.storage)? {
+            return Err(DomainError::NotFound("the place to create in".into()));
+        }
         let scope = spot.scope;
         authorize(
             actor,
@@ -804,7 +900,7 @@ impl VolumeService {
     /// Modes and what goes for volumes below it: its managers. Handing it to another group:
     /// the owners of both groups.
     pub fn update(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId, patch: VolumePatch) -> Result<Volume> {
-        let (volume, storage, scope) = Self::load(cx, id)?;
+        let (volume, storage, scope) = Self::load_for(cx, actor, id)?;
         let old_group = Self::live_group(&volume)?;
         authorize(
             actor,
@@ -913,7 +1009,7 @@ impl VolumeService {
     /// directory, and the record follows once it has (DESIGN §10.4). A volume directly in
     /// the storage (a partition) is renamed by a team admin only: many depend on its path.
     pub fn rename(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId, name: &str) -> Result<Job> {
-        let (volume, storage, scope) = Self::load(cx, id)?;
+        let (volume, storage, scope) = Self::load_for(cx, actor, id)?;
         let group = Self::live_group(&volume)?;
         if volume.parent.is_none() {
             authorize(actor, Action::ManageGroups(scope))?;
@@ -941,7 +1037,7 @@ impl VolumeService {
     /// empty directory, so nothing in it can be lost; one with something in it is archived
     /// instead. The managers of its group may.
     pub fn remove(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId) -> Result<Job> {
-        let (volume, storage, scope) = Self::load(cx, id)?;
+        let (volume, storage, scope) = Self::load_for(cx, actor, id)?;
         let group = Self::live_group(&volume)?;
         authorize(actor, Action::ManageVolumes { scope, group })?;
         let below: Vec<String> = cx.store.volume_children(id)?.into_iter().map(|c| c.name).collect();
@@ -964,7 +1060,7 @@ impl VolumeService {
     /// Archives a volume: the machine moves its directory into the storage's trash, with
     /// everything in it, and the name is free again (DESIGN §10.4). Nothing is deleted.
     pub fn archive(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId) -> Result<Job> {
-        let (volume, storage, scope) = Self::load(cx, id)?;
+        let (volume, storage, scope) = Self::load_for(cx, actor, id)?;
         let group = Self::live_group(&volume)?;
         authorize(actor, Action::ManageVolumes { scope, group })?;
         let live: Vec<String> = cx
@@ -999,7 +1095,7 @@ impl VolumeService {
         group: Option<GroupId>,
         name: Option<&str>,
     ) -> Result<Job> {
-        let (volume, storage, scope) = Self::load(cx, id)?;
+        let (volume, storage, scope) = Self::load_for(cx, actor, id)?;
         if !volume.is_archived() {
             return conflict("the volume is not archived");
         }
@@ -1048,7 +1144,7 @@ impl VolumeService {
     /// with everything in it, then the record goes. Team admins only; this is the one place
     /// where data is deleted (DESIGN §10.4).
     pub fn purge(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId) -> Result<Job> {
-        let (volume, storage, scope) = Self::load(cx, id)?;
+        let (volume, storage, scope) = Self::load_for(cx, actor, id)?;
         authorize(actor, Action::ManageGroups(scope))?;
         if !volume.is_archived() {
             return conflict("archive the volume first");
@@ -1070,7 +1166,7 @@ impl VolumeService {
 
     /// One level of a storage, or a search through it, a page at a time (DESIGN §10.9).
     pub fn page(cx: &Cx<'_>, actor: &Actor, storage: ResourceId, ask: Browse) -> Result<Page> {
-        let storage = cx.store.storage_get(storage)?;
+        let storage = StorageService::load_for(cx, actor, storage)?;
         authorize(actor, Action::ViewTeam(cx.scope(storage.team_id)?))?;
         let text = ask.text.as_deref().map(str::trim).filter(|t| !t.is_empty());
         let place = match (ask.parent, text) {
@@ -1128,7 +1224,7 @@ impl VolumeService {
     /// One volume as its own page shows it, with the levels above it, the storage's top
     /// level first.
     pub fn one(cx: &Cx<'_>, actor: &Actor, id: VolumeId) -> Result<(Listed, Storage, Vec<Volume>)> {
-        let (volume, storage, scope) = Self::load(cx, id)?;
+        let (volume, storage, scope) = Self::load_for(cx, actor, id)?;
         authorize(actor, Action::ViewTeam(scope))?;
         let mut above = Vec::new();
         let mut next = volume.parent;
@@ -1164,7 +1260,7 @@ impl VolumeService {
 
     /// Keeps a volume on the asker's overview, or takes it off again.
     pub fn pin(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId, on: bool) -> Result<()> {
-        let (_, _, scope) = Self::load(cx, id)?;
+        let (_, _, scope) = Self::load_for(cx, actor, id)?;
         authorize(actor, Action::ViewTeam(scope))?;
         let account = actor.account_id.ok_or(DomainError::Unauthenticated)?;
         if on {
@@ -1210,6 +1306,9 @@ impl VolumeService {
         volumes.sort_by(|a, b| (a.storage, &a.path).cmp(&(b.storage, &b.path)));
         let mut out = Vec::with_capacity(volumes.len());
         for volume in volumes {
+            if MountService::hidden(cx, actor, &cx.store.storage_get(volume.storage)?)? {
+                continue;
+            }
             let group = match volume.group {
                 Some(g) => Some(cx.store.group_get(g)?),
                 None => None,

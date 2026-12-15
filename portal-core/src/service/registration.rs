@@ -13,6 +13,7 @@ use crate::entity::*;
 use crate::error::{conflict, invalid, DomainError, Result};
 use crate::vo::{check_password, check_text, normalize_login, CryptHash, Username};
 
+use super::identity::IdentityService;
 use super::notice::{Notice, NoticeService};
 use super::user::{apply_profile, check_student_id, AccountLink, NewUser, ProfilePatch, UserService};
 use super::{AuditScope, Cx};
@@ -25,6 +26,8 @@ pub struct RegistrationForm {
     pub team: Team,
     pub org_name: String,
     pub code_required: bool,
+    /// The org's public identities, to ask for with the registration (DESIGN §2.11).
+    pub identities: Vec<Identity>,
 }
 
 /// One filled form.
@@ -42,6 +45,8 @@ pub struct Application {
     pub contacts: BTreeMap<String, String>,
     /// To the admins; ends up in `admin_extra.note`.
     pub note: String,
+    /// Keys of public identities of the team's org to ask for (DESIGN §2.11).
+    pub identities: Vec<String>,
 }
 
 pub struct Submitted {
@@ -101,6 +106,7 @@ impl RegistrationService {
         Ok(RegistrationForm {
             org_name: cx.store.org_get(team.org_id)?.name,
             code_required: team.registration_code.as_deref().is_some_and(|c| !c.is_empty()),
+            identities: IdentityService::public_of_org(cx, team.org_id)?,
             team,
         })
     }
@@ -184,6 +190,17 @@ impl RegistrationService {
             },
         )?;
         check_text("note", &app.note, 2000)?;
+        // Only public identities of the team's org; anything else is as unknown as a typo.
+        let public = IdentityService::public_of_org(cx, team.org_id)?;
+        let mut asked: Vec<Identity> = Vec::new();
+        for key in &app.identities {
+            let Some(i) = public.iter().find(|i| i.key == key.trim()) else {
+                return invalid(format!("unknown identity {}", key.trim()));
+            };
+            if !asked.iter().any(|a| a.id == i.id) {
+                asked.push(i.clone());
+            }
+        }
 
         let (account, new_account) = match actor.and_then(|a| a.account_id) {
             Some(a) => {
@@ -231,6 +248,22 @@ impl RegistrationService {
             format!("team:{}/user:{}", team.name, username.as_str()),
             json!({ "request": id.0, "new_account": new_account }),
         )?;
+        // Decided by each identity's admins, not by whoever decides the registration.
+        for i in &asked {
+            let held = cx
+                .store
+                .identity_memberships(account)?
+                .iter()
+                .any(|m| m.identity == i.id && m.current(cx.now));
+            let waiting = cx
+                .store
+                .identity_requests(i.id, true)?
+                .iter()
+                .any(|r| r.account == account);
+            if !held && !waiting {
+                IdentityService::ask(cx, i, account, Some(id), "")?;
+            }
+        }
 
         let user = if team.registration_mode == RegistrationMode::Open {
             // Approved on the spot, through the same path an admin's approval takes. Nobody
@@ -373,6 +406,7 @@ impl RegistrationService {
             actor.account_id,
             cx.now,
         )?;
+        IdentityService::cancel_for_registration(cx, id)?;
         cx.audit(
             actor,
             AuditScope::Team(scope),

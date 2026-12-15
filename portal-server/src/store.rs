@@ -77,7 +77,7 @@ fn placeholders(n: usize) -> String {
 
 const TEAM: &str = "id, org_id, name, serial, home_pattern, default_shell, registration_mode, registration_code, \
                     max_owned_groups, max_groups_per_user, group_approval, home_nfs, home_skel, home_mode, \
-                    project_notes";
+                    project_notes, gpu_max_days, gpu_auto_gpus, gpu_auto_days";
 
 fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
     let mode: String = r.get(6)?;
@@ -102,6 +102,11 @@ fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
         home_skel: r.get(12)?,
         project_notes: serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or_default(),
         home_mode: r.get(13)?,
+        gpu_max_days: r.get(15)?,
+        gpu_auto: match (r.get::<_, Option<u32>>(16)?, r.get::<_, Option<u32>>(17)?) {
+            (Some(g), Some(d)) => Some((g, d)),
+            _ => None,
+        },
     })
 }
 
@@ -282,7 +287,7 @@ fn volume(r: &Row<'_>) -> rusqlite::Result<Volume> {
 
 const MOUNT: &str = "id, team_id, nfs_host, nfs_path, dataset, quota_mode, quota_user_default, quota_group_default, \
                      quota_seen_at, quota_problem, quota_users, quota_projects, quota_user_groups, \
-                     space_used, space_available, space_snapshots";
+                     space_used, space_available, space_snapshots, identity_id";
 
 fn mount_point(r: &Row<'_>) -> rusqlite::Result<MountPoint> {
     let bytes = |v: Option<i64>| v.map(|b| b.max(0) as u64);
@@ -313,6 +318,7 @@ fn mount_point(r: &Row<'_>) -> rusqlite::Result<MountPoint> {
             }),
             _ => None,
         },
+        identity: r.get::<_, Option<i64>>(16)?.map(IdentityId),
     })
 }
 
@@ -566,7 +572,8 @@ impl Store for SqliteStore<'_> {
         self.exec_one(
             "UPDATE teams SET name = ?2, home_pattern = ?3, default_shell = ?4, registration_mode = ?5, \
              registration_code = ?6, max_owned_groups = ?7, max_groups_per_user = ?8, group_approval = ?9, \
-             home_nfs = ?10, home_skel = ?11, home_mode = ?12, project_notes = ?13 WHERE id = ?1",
+             home_nfs = ?10, home_skel = ?11, home_mode = ?12, project_notes = ?13, gpu_max_days = ?14, \
+             gpu_auto_gpus = ?15, gpu_auto_days = ?16 WHERE id = ?1",
             params![
                 t.id.0,
                 t.name,
@@ -580,7 +587,10 @@ impl Store for SqliteStore<'_> {
                 t.home_nfs,
                 t.home_skel,
                 t.home_mode,
-                serde_json::to_string(&t.project_notes).unwrap_or_else(|_| "{}".into())
+                serde_json::to_string(&t.project_notes).unwrap_or_else(|_| "{}".into()),
+                t.gpu_max_days,
+                t.gpu_auto.map(|a| a.0),
+                t.gpu_auto.map(|a| a.1)
             ],
             "team",
             t.id.0,
@@ -2064,6 +2074,400 @@ impl Store for SqliteStore<'_> {
             })
         })
     }
+
+    // ---- identities (DESIGN §2.11) --------------------------------------------------------
+    fn org_identity_range(&self, org: OrgId) -> Result<Option<(u32, u32)>> {
+        self.one("SELECT lo, hi FROM org_ranges WHERE org_id = ?1", [org.0], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .map_err(db)
+    }
+    fn org_set_identity_range(&mut self, org: OrgId, range: Option<(u32, u32)>) -> Result<()> {
+        match range {
+            None => self
+                .exec("DELETE FROM org_ranges WHERE org_id = ?1", [org.0])
+                .map(|_| ()),
+            Some((lo, hi)) => self
+                .exec(
+                    "INSERT INTO org_ranges (org_id, lo, hi) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (org_id) DO UPDATE SET lo = excluded.lo, hi = excluded.hi",
+                    params![org.0, lo, hi],
+                )
+                .map(|_| ()),
+        }
+    }
+    fn identity_list(&self, org: OrgId) -> Result<Vec<Identity>> {
+        self.rows(
+            &format!("SELECT {IDENTITY} FROM identities WHERE org_id = ?1 ORDER BY key"),
+            [org.0],
+            identity,
+        )
+    }
+    fn identity_get(&self, id: IdentityId) -> Result<Identity> {
+        self.one(
+            &format!("SELECT {IDENTITY} FROM identities WHERE id = ?1"),
+            [id.0],
+            identity,
+        )
+        .map_err(missing("identity", id.0))
+    }
+    fn identity_find(&self, org: OrgId, key: &str) -> Result<Option<Identity>> {
+        self.one(
+            &format!("SELECT {IDENTITY} FROM identities WHERE org_id = ?1 AND key = ?2"),
+            params![org.0, key],
+            identity,
+        )
+        .optional()
+        .map_err(db)
+    }
+    fn identity_insert(&mut self, i: &Identity) -> Result<IdentityId> {
+        self.insert(
+            "INSERT INTO identities (org_id, key, gid, name_zh, name_en, description, public, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                i.org_id.0,
+                i.key,
+                i.gid,
+                i.name_zh,
+                i.name_en,
+                i.description,
+                i.public,
+                i.created_at
+            ],
+        )
+        .map(IdentityId)
+    }
+    fn identity_update(&mut self, i: &Identity) -> Result<()> {
+        self.exec_one(
+            "UPDATE identities SET name_zh = ?2, name_en = ?3, description = ?4, public = ?5 WHERE id = ?1",
+            params![i.id.0, i.name_zh, i.name_en, i.description, i.public],
+            "identity",
+            i.id.0,
+        )
+    }
+    fn identity_delete(&mut self, id: IdentityId) -> Result<()> {
+        self.exec_one("DELETE FROM identities WHERE id = ?1", [id.0], "identity", id.0)
+    }
+    fn identity_resources(&self, id: IdentityId) -> Result<u64> {
+        self.one(
+            "SELECT (SELECT count(*) FROM nodes WHERE identity_id = ?1) + (SELECT count(*) FROM gpus WHERE identity_id = ?1) \
+             + (SELECT count(*) FROM mount_points WHERE identity_id = ?1)",
+            [id.0],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n as u64)
+        .map_err(db)
+    }
+    fn identity_admins(&self, id: IdentityId) -> Result<Vec<Account>> {
+        self.rows(
+            &format!(
+                "SELECT {ACCOUNT} FROM identity_admins x JOIN accounts a ON a.id = x.account_id \
+                 WHERE x.identity_id = ?1 ORDER BY a.login"
+            ),
+            [id.0],
+            account,
+        )
+    }
+    fn identity_set_admins(&mut self, id: IdentityId, accounts: &[AccountId]) -> Result<()> {
+        let ids: Vec<i64> = accounts.iter().map(|a| a.0).collect();
+        self.set_links("identity_admins", "identity_id", "account_id", id.0, &ids)
+    }
+    fn identities_administered(&self, account: AccountId) -> Result<Vec<IdentityId>> {
+        self.rows(
+            "SELECT identity_id FROM identity_admins WHERE account_id = ?1",
+            [account.0],
+            |r| Ok(IdentityId(r.get(0)?)),
+        )
+    }
+    fn identity_members(&self, id: IdentityId) -> Result<Vec<IdentityMember>> {
+        self.rows(
+            &format!("{MEMBER_SELECT} WHERE m.identity_id = ?1 ORDER BY a.login"),
+            [id.0],
+            member,
+        )
+    }
+    fn identity_memberships(&self, account: AccountId) -> Result<Vec<IdentityMember>> {
+        self.rows(
+            &format!("{MEMBER_SELECT} WHERE m.account_id = ?1 ORDER BY m.identity_id"),
+            [account.0],
+            member,
+        )
+    }
+    fn identity_member_put(
+        &mut self,
+        id: IdentityId,
+        account: AccountId,
+        expires_at: Option<i64>,
+        note: &str,
+        by: Option<AccountId>,
+        now: i64,
+    ) -> Result<()> {
+        self.exec(
+            "INSERT INTO identity_members (identity_id, account_id, expires_at, note, added_by, added_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (identity_id, account_id) DO UPDATE SET \
+             expires_at = excluded.expires_at, note = excluded.note, warned_at = NULL",
+            params![id.0, account.0, expires_at, note, by.map(|a| a.0), now],
+        )
+        .map(|_| ())
+    }
+    fn identity_member_remove(&mut self, id: IdentityId, account: AccountId) -> Result<()> {
+        self.exec_one(
+            "DELETE FROM identity_members WHERE identity_id = ?1 AND account_id = ?2",
+            params![id.0, account.0],
+            "member of identity",
+            id.0,
+        )
+    }
+    fn identity_members_ending(&self, from: i64, to: i64) -> Result<Vec<IdentityMember>> {
+        self.rows(
+            &format!(
+                "{MEMBER_SELECT} WHERE m.expires_at IS NOT NULL AND m.expires_at > ?1 AND m.expires_at <= ?2 \
+                 AND m.warned_at IS NULL"
+            ),
+            params![from, to],
+            member,
+        )
+    }
+    fn identity_member_warned(&mut self, id: IdentityId, account: AccountId, now: i64) -> Result<()> {
+        self.exec(
+            "UPDATE identity_members SET warned_at = ?3 WHERE identity_id = ?1 AND account_id = ?2",
+            params![id.0, account.0, now],
+        )
+        .map(|_| ())
+    }
+    fn identity_request_insert(
+        &mut self,
+        id: IdentityId,
+        account: AccountId,
+        registration: Option<RegistrationId>,
+        note: &str,
+        now: i64,
+    ) -> Result<IdentityRequestId> {
+        self.insert(
+            "INSERT INTO identity_requests (identity_id, account_id, registration_id, note, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id.0, account.0, registration.map(|r| r.0), note, now],
+        )
+        .map(IdentityRequestId)
+    }
+    fn identity_request_get(&self, id: IdentityRequestId) -> Result<IdentityRequest> {
+        self.one(&format!("{REQUEST_SELECT} WHERE q.id = ?1"), [id.0], identity_request)
+            .map_err(missing("identity request", id.0))
+    }
+    fn identity_requests(&self, identity: IdentityId, pending_only: bool) -> Result<Vec<IdentityRequest>> {
+        self.rows(
+            &format!(
+                "{REQUEST_SELECT} WHERE q.identity_id = ?1 AND (?2 = 0 OR q.status = 'pending') ORDER BY q.id DESC LIMIT 500"
+            ),
+            params![identity.0, pending_only],
+            identity_request,
+        )
+    }
+    fn identity_requests_of_account(&self, account: AccountId) -> Result<Vec<IdentityRequest>> {
+        self.rows(
+            &format!("{REQUEST_SELECT} WHERE q.account_id = ?1 ORDER BY q.id DESC LIMIT 100"),
+            [account.0],
+            identity_request,
+        )
+    }
+    fn identity_request_decide(
+        &mut self,
+        id: IdentityRequestId,
+        status: RequestStatus,
+        reason: &str,
+        by: Option<AccountId>,
+        now: i64,
+    ) -> Result<()> {
+        self.exec_one(
+            "UPDATE identity_requests SET status = ?2, reason = ?3, decided_by = ?4, decided_at = ?5 \
+             WHERE id = ?1 AND status = 'pending'",
+            params![id.0, status.as_str(), reason, by.map(|a| a.0), now],
+            "pending identity request",
+            id.0,
+        )
+    }
+    fn identity_requests_of_registration(&self, registration: RegistrationId) -> Result<Vec<IdentityRequest>> {
+        self.rows(
+            &format!("{REQUEST_SELECT} WHERE q.registration_id = ?1 AND q.status = 'pending'"),
+            [registration.0],
+            identity_request,
+        )
+    }
+    fn mount_set_identity(&mut self, id: MountId, identity: Option<IdentityId>) -> Result<()> {
+        self.exec_one(
+            "UPDATE mount_points SET identity_id = ?2 WHERE id = ?1",
+            params![id.0, identity.map(|i| i.0)],
+            "mount point",
+            id.0,
+        )
+    }
+
+    // ---- compute nodes and GPUs (DESIGN §11) ----------------------------------------------
+    fn node_of_token(&self, token: TokenId) -> Result<Option<Node>> {
+        self.one(
+            &format!("SELECT {NODE} FROM nodes WHERE token_id = ?1"),
+            [token.0],
+            node,
+        )
+        .optional()
+        .map_err(db)
+    }
+    fn node_insert(&mut self, team: TeamId, token: TokenId, hostname: &str, now: i64) -> Result<NodeId> {
+        self.insert(
+            "INSERT INTO nodes (team_id, token_id, hostname, seen_at) VALUES (?1, ?2, ?3, ?4)",
+            params![team.0, token.0, hostname, now],
+        )
+        .map(NodeId)
+    }
+    fn node_seen(&mut self, id: NodeId, hostname: &str, now: i64) -> Result<()> {
+        self.exec_one(
+            "UPDATE nodes SET hostname = ?2, seen_at = ?3 WHERE id = ?1",
+            params![id.0, hostname, now],
+            "node",
+            id.0,
+        )
+    }
+    fn node_get(&self, id: NodeId) -> Result<Node> {
+        self.one(&format!("SELECT {NODE} FROM nodes WHERE id = ?1"), [id.0], node)
+            .map_err(missing("node", id.0))
+    }
+    fn node_list(&self, team: TeamId) -> Result<Vec<Node>> {
+        self.rows(
+            &format!("SELECT {NODE} FROM nodes WHERE team_id = ?1 ORDER BY hostname"),
+            [team.0],
+            node,
+        )
+    }
+    fn node_update(&mut self, n: &Node) -> Result<()> {
+        self.exec_one(
+            "UPDATE nodes SET gpu_mode = ?2, identity_id = ?3 WHERE id = ?1",
+            params![n.id.0, n.gpu_mode.as_str(), n.identity.map(|i| i.0)],
+            "node",
+            n.id.0,
+        )
+    }
+    fn gpus_of_node(&self, node_id: NodeId) -> Result<Vec<Gpu>> {
+        self.rows(
+            &format!("SELECT {GPU} FROM gpus WHERE node_id = ?1 ORDER BY present DESC, idx"),
+            [node_id.0],
+            gpu,
+        )
+    }
+    fn gpu_get(&self, id: GpuId) -> Result<Gpu> {
+        self.one(&format!("SELECT {GPU} FROM gpus WHERE id = ?1"), [id.0], gpu)
+            .map_err(missing("GPU", id.0))
+    }
+    fn gpus_sync(&mut self, node_id: NodeId, seen: &[portal_types::access::ReportedGpu]) -> Result<()> {
+        self.exec("UPDATE gpus SET present = 0 WHERE node_id = ?1", [node_id.0])?;
+        for g in seen {
+            // A card moved to another node keeps its row (and its identity) and follows.
+            self.exec(
+                "INSERT INTO gpus (node_id, uuid, idx, model, memory_mb, present) VALUES (?1, ?2, ?3, ?4, ?5, 1) \
+                 ON CONFLICT (uuid) DO UPDATE SET node_id = excluded.node_id, idx = excluded.idx, \
+                 model = excluded.model, memory_mb = excluded.memory_mb, present = 1",
+                params![node_id.0, g.uuid, g.index, g.model, g.memory_mb as i64],
+            )?;
+        }
+        Ok(())
+    }
+    fn gpu_set_identity(&mut self, id: GpuId, identity: Option<IdentityId>) -> Result<()> {
+        self.exec_one(
+            "UPDATE gpus SET identity_id = ?2 WHERE id = ?1",
+            params![id.0, identity.map(|i| i.0)],
+            "GPU",
+            id.0,
+        )
+    }
+    fn gpu_request_insert(&mut self, r: &GpuRequest) -> Result<GpuRequestId> {
+        self.insert(
+            "INSERT INTO gpu_requests (team_id, group_id, node_id, gpus, start_at, end_at, purpose, status, extends, \
+             requested_by, decided_by, reason, created_at, decided_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                r.team_id.0,
+                r.group.0,
+                r.node.0,
+                gpu_ids(&r.gpus),
+                r.start_at,
+                r.end_at,
+                r.purpose,
+                r.status.as_str(),
+                r.extends.map(|e| e.0),
+                r.requested_by.map(|a| a.0),
+                r.decided_by.map(|a| a.0),
+                r.reason,
+                r.created_at,
+                r.decided_at
+            ],
+        )
+        .map(GpuRequestId)
+    }
+    fn gpu_request_get(&self, id: GpuRequestId) -> Result<GpuRequest> {
+        self.one(
+            &format!("SELECT {GPU_REQUEST} FROM gpu_requests WHERE id = ?1"),
+            [id.0],
+            gpu_request,
+        )
+        .map_err(missing("GPU request", id.0))
+    }
+    fn gpu_request_update(&mut self, r: &GpuRequest) -> Result<()> {
+        self.exec_one(
+            "UPDATE gpu_requests SET gpus = ?2, start_at = ?3, end_at = ?4, purpose = ?5, status = ?6, decided_by = ?7, \
+             reason = ?8, decided_at = ?9, released_at = ?10, told = ?11 WHERE id = ?1",
+            params![
+                r.id.0,
+                gpu_ids(&r.gpus),
+                r.start_at,
+                r.end_at,
+                r.purpose,
+                r.status.as_str(),
+                r.decided_by.map(|a| a.0),
+                r.reason,
+                r.decided_at,
+                r.released_at,
+                r.told
+            ],
+            "GPU request",
+            r.id.0,
+        )
+    }
+    fn gpu_request_delete(&mut self, id: GpuRequestId) -> Result<()> {
+        self.exec_one("DELETE FROM gpu_requests WHERE id = ?1", [id.0], "GPU request", id.0)
+    }
+    fn gpu_requests_of_group(&self, group: GroupId) -> Result<Vec<GpuRequest>> {
+        self.rows(
+            &format!(
+                "SELECT {GPU_REQUEST} FROM gpu_requests WHERE group_id = ?1 ORDER BY start_at DESC, id DESC LIMIT 200"
+            ),
+            [group.0],
+            gpu_request,
+        )
+    }
+    fn gpu_requests_of_node(&self, node_id: NodeId, from: i64) -> Result<Vec<GpuRequest>> {
+        self.rows(
+            &format!("SELECT {GPU_REQUEST} FROM gpu_requests WHERE node_id = ?1 AND end_at > ?2 ORDER BY start_at, id"),
+            params![node_id.0, from],
+            gpu_request,
+        )
+    }
+    fn gpu_requests_pending(&self, team: TeamId) -> Result<Vec<GpuRequest>> {
+        self.rows(
+            &format!("SELECT {GPU_REQUEST} FROM gpu_requests WHERE team_id = ?1 AND status = 'pending' ORDER BY id"),
+            [team.0],
+            gpu_request,
+        )
+    }
+    fn gpu_requests_to_tell(&self, to: i64) -> Result<Vec<GpuRequest>> {
+        self.rows(
+            &format!(
+                "SELECT {GPU_REQUEST} FROM gpu_requests WHERE status = 'approved' AND extends IS NULL \
+                 AND told < 3 AND end_at <= ?1 ORDER BY end_at"
+            ),
+            [to],
+            gpu_request,
+        )
+    }
 }
 
 fn ssh_key(r: &Row<'_>) -> rusqlite::Result<SshKey> {
@@ -2072,5 +2476,127 @@ fn ssh_key(r: &Row<'_>) -> rusqlite::Result<SshKey> {
         user_id: UserId(r.get(1)?),
         key: r.get(2)?,
         comment: r.get(3)?,
+    })
+}
+
+// ---- identities, nodes and GPUs (DESIGN §2.11, §11) --------------------------------------
+
+const IDENTITY: &str = "id, org_id, key, gid, name_zh, name_en, description, public, created_at";
+
+fn identity(r: &Row<'_>) -> rusqlite::Result<Identity> {
+    Ok(Identity {
+        id: IdentityId(r.get(0)?),
+        org_id: OrgId(r.get(1)?),
+        key: r.get(2)?,
+        gid: r.get(3)?,
+        name_zh: r.get(4)?,
+        name_en: r.get(5)?,
+        description: r.get(6)?,
+        public: r.get(7)?,
+        created_at: r.get(8)?,
+    })
+}
+
+const MEMBER_SELECT: &str = "SELECT m.identity_id, m.account_id, a.login, a.display_name, m.expires_at, m.note, \
+                             b.login, m.added_at, m.warned_at FROM identity_members m \
+                             JOIN accounts a ON a.id = m.account_id LEFT JOIN accounts b ON b.id = m.added_by";
+
+fn member(r: &Row<'_>) -> rusqlite::Result<IdentityMember> {
+    Ok(IdentityMember {
+        identity: IdentityId(r.get(0)?),
+        account: AccountId(r.get(1)?),
+        login: r.get(2)?,
+        display_name: r.get(3)?,
+        expires_at: r.get(4)?,
+        note: r.get(5)?,
+        added_by: r.get(6)?,
+        added_at: r.get(7)?,
+        warned_at: r.get(8)?,
+    })
+}
+
+const REQUEST_SELECT: &str = "SELECT q.id, q.identity_id, q.account_id, a.login, a.display_name, q.registration_id, \
+                              q.note, q.status, q.reason, q.decided_by, q.created_at, q.decided_at \
+                              FROM identity_requests q JOIN accounts a ON a.id = q.account_id";
+
+fn identity_request(r: &Row<'_>) -> rusqlite::Result<IdentityRequest> {
+    Ok(IdentityRequest {
+        id: IdentityRequestId(r.get(0)?),
+        identity: IdentityId(r.get(1)?),
+        account: AccountId(r.get(2)?),
+        login: r.get(3)?,
+        display_name: r.get(4)?,
+        registration: r.get::<_, Option<i64>>(5)?.map(RegistrationId),
+        note: r.get(6)?,
+        status: match r.get::<_, String>(7)?.as_str() {
+            "pending" => RequestStatus::Pending,
+            "approved" => RequestStatus::Approved,
+            "rejected" => RequestStatus::Rejected,
+            "cancelled" => RequestStatus::Cancelled,
+            _ => return Err(corrupt("identity request status")),
+        },
+        reason: r.get(8)?,
+        decided_by: r.get::<_, Option<i64>>(9)?.map(AccountId),
+        created_at: r.get(10)?,
+        decided_at: r.get(11)?,
+    })
+}
+
+const NODE: &str = "id, team_id, token_id, hostname, seen_at, gpu_mode, identity_id";
+
+fn node(r: &Row<'_>) -> rusqlite::Result<Node> {
+    Ok(Node {
+        id: NodeId(r.get(0)?),
+        team_id: TeamId(r.get(1)?),
+        token_id: TokenId(r.get(2)?),
+        hostname: r.get(3)?,
+        seen_at: r.get(4)?,
+        gpu_mode: GpuMode::parse(&r.get::<_, String>(5)?).ok_or_else(|| corrupt("gpu_mode"))?,
+        identity: r.get::<_, Option<i64>>(6)?.map(IdentityId),
+    })
+}
+
+const GPU: &str = "id, node_id, uuid, idx, model, memory_mb, present, identity_id";
+
+fn gpu(r: &Row<'_>) -> rusqlite::Result<Gpu> {
+    Ok(Gpu {
+        id: GpuId(r.get(0)?),
+        node: NodeId(r.get(1)?),
+        uuid: r.get(2)?,
+        index: r.get(3)?,
+        model: r.get(4)?,
+        memory_mb: r.get::<_, i64>(5)?.max(0) as u64,
+        present: r.get(6)?,
+        identity: r.get::<_, Option<i64>>(7)?.map(IdentityId),
+    })
+}
+
+const GPU_REQUEST: &str = "id, team_id, group_id, node_id, gpus, start_at, end_at, purpose, status, extends, \
+                           requested_by, decided_by, reason, created_at, decided_at, released_at, told";
+
+fn gpu_ids(ids: &[GpuId]) -> String {
+    serde_json::to_string(&ids.iter().map(|g| g.0).collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into())
+}
+
+fn gpu_request(r: &Row<'_>) -> rusqlite::Result<GpuRequest> {
+    let gpus: Vec<i64> = serde_json::from_str(&r.get::<_, String>(4)?).map_err(|_| corrupt("GPU request gpus"))?;
+    Ok(GpuRequest {
+        id: GpuRequestId(r.get(0)?),
+        team_id: TeamId(r.get(1)?),
+        group: GroupId(r.get(2)?),
+        node: NodeId(r.get(3)?),
+        gpus: gpus.into_iter().map(GpuId).collect(),
+        start_at: r.get(5)?,
+        end_at: r.get(6)?,
+        purpose: r.get(7)?,
+        status: GpuRequestStatus::parse(&r.get::<_, String>(8)?).ok_or_else(|| corrupt("GPU request status"))?,
+        extends: r.get::<_, Option<i64>>(9)?.map(GpuRequestId),
+        requested_by: r.get::<_, Option<i64>>(10)?.map(AccountId),
+        decided_by: r.get::<_, Option<i64>>(11)?.map(AccountId),
+        reason: r.get(12)?,
+        created_at: r.get(13)?,
+        decided_at: r.get(14)?,
+        released_at: r.get(15)?,
+        told: r.get(16)?,
     })
 }
