@@ -334,7 +334,7 @@ An **identity** is a special kind of group at the org level, such as master's st
 > Account and User in §2.1 are the two tiers of account; an identity is something else: what a person qualifies for.
 
 - **Where it lives**: identities and their members are at the org level. Members are portal accounts (Account), not the Users of some team, so a person carries the same identities in every team of the org. They reach Users through `users.account_id`; a User with no account has no identity.
-- **gid**: every identity has a gid from the org's identity range (`org_ranges`, set by the org admin; it may not overlap any range of a team in the org). On nodes and on the NAS it is named `id-<key>`; names starting with `id-` are kept for identities and cannot be usernames or group names. For now only the portal uses it; it goes to the nodes when mount point isolation (below) is built.
+- **gid**: every identity has a gid from the org's identity range (`org_ranges`, set by the org admin on the organization page; it may not overlap any range of a team in the org, which triggers in the database also enforce). On nodes and on the NAS it is named `id-<key>`; names starting with `id-` are kept for identities and cannot be usernames or group names. For now only the portal uses it; it goes to the nodes when the NAS side of mount point isolation (below) is built.
 - **Expiry**: a membership can have an end date (graduation, the end of a collaboration). After it the person is no longer a member, with nobody having to remove them. 14 days before, the person and the identity's admins are told, and it can be extended.
 
 **Who manages what**: kept apart from team admins.
@@ -369,15 +369,16 @@ An **identity** is a special kind of group at the org level, such as master's st
 
 - A resource can belong to **one** identity (`identity_id`; NULL means anybody), set by the org admin; for GPUs and nodes, also by a team admin who holds that identity (§11.1).
 - The rule: a resource of identity X can be had and seen only by X's members (whose membership has not ended); the org admin sees and manages it. Team admins, reviewers and members of project groups get no exception. Opening one you may not see by its id is always a 404.
-- The resources that use it now are GPU nodes and single GPUs (§11). Isolation of mount points is designed below but not built yet.
+- The resources that use identities now: GPU nodes and single GPUs (§11), and mount points (below).
 
-**Isolating a mount point by identity (designed, not built yet)**
+**Isolating a mount point by identity**
 
-- A mount point belongs to at most one identity (`mount_points.identity_id`). The unit is the mount point, not the storage: `mv` between storages in the same NFS mount is a rename within one file system and is instant; with one bind per storage, `mv` would copy everything.
-- When built, it has three layers:
-  1. **Web**: people who are not members do not see the mount point, nor its storages, volumes and usage.
-  2. **NAS**: the identity's gid goes to the nodes, with the Users of the team whose account holds the identity as members. On the NAS the top directory of the mount point becomes `root:id-<key> 0750`, and the `portal_nfs` list gets one more line so that people in more than 16 groups still get in. That also stops people who log into the host directly.
-  3. **Containers**: `GET /sync/v1/mounts?user=` answers in code-server-hub's `get_mounts` format, with only the mount points the person may use; the local paths on each node come from the agent (§11.1). The hub now binds all of `/data` recursively; it will have to bind `/data` non-recursively (keeping the symlinks) and then bind each usable NFS mount, which needs one more mount mode in the hub.
+- A mount point belongs to at most one identity (`mount_points.identity_id`), set by the org admin (on the team's Storage tab). The unit is the mount point, not the storage: `mv` between storages in the same NFS mount is a rename within one file system and is instant; with one bind per storage, `mv` would copy everything.
+- In layers; the portal's side of the first two is built:
+  1. **Web** (built): people who are not members do not see the mount point, nor its storages, volumes, NAS jobs, files, usage and quotas; all a 404, team admins included. Drafts cannot plan volumes there.
+  2. **A file on the node** (built): `portal-agent` writes `/var/lib/account-agent/mounts.json`: every mount point of the team, where it is mounted on this node (the agent finds it in mountinfo: the mount point itself, or an NFS mount above or below it), and which of them each person may use, by identity and end of membership; locked people none.
+  3. **Containers** (not yet): code-server-hub's `conf_storage.py` reads `mounts.json`, binds `/data` whole as now, and covers the mount points a person may not use with an empty directory. Covering only hides them; the container's root lacks `CAP_SYS_ADMIN` and cannot take it off. The hub now works people out again at once only when their GPUs change; a change of mounts waits for its full pass every 10 minutes, so by then a push should be able to say "mounts changed" too.
+  4. **NAS** (not yet): the identity's gid goes to the nodes, with the Users of the team whose account holds the identity as members. On the NAS the top directory of the mount point becomes `root:id-<key> 0750`, and the `portal_nfs` list gets one more line so that people in more than 16 groups still get in. That also stops people who log into the host directly.
 
 ```
 GET    /orgs/{org}/identities                    # the identities one may see: [{id, key, gid, name_zh, name_en, description, public, admin, member, expires_at}]
@@ -393,7 +394,10 @@ GET    /identities/{i}/requests                  # pending identity requests: or
 POST   /identity-requests/{r}/approve            # {expires_at?}
 POST   /identity-requests/{r}/reject             # {reason?}
 PUT    /orgs/{org}/identity-range                # {lo, hi}: org admin; may not overlap the ranges of the org's teams
-GET    /me                                       # adds identities: [{id, key, name_zh, name_en, expires_at}]
+GET    /me                                       # adds identities: [id] (held now), identity_admin_of: [id]
+GET    /me/identities                            # {managed, held, requests, open}: managed, held, asked for, public ones one may ask for
+DELETE /identity-requests/{r}                    # take back one's own waiting request
+PATCH  /mounts/{m}                               # {identity: id | null}: org admin
 GET    /register/{team}                          # adds identities: [{key, name_zh, name_en}]: public ones only
 POST   /register/{team}                          # adds identities: [key]
 
@@ -2305,19 +2309,20 @@ POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{k
 
 ## 11. Resources: Compute Nodes and GPUs (v0.27)
 
-Projects ask for the GPUs of compute nodes and use them for a set time. The portal keeps which GPUs each node has, and who may use them when. code-server-hub asks the portal which GPUs a container gets; when that changes, the hub also decides when to restart the container. The portal does not touch containers.
+Projects ask for the GPUs of compute nodes and use them for a set time. The portal keeps which GPUs each node has, and who may use them when. The portal does not touch containers: it hands the rules to `portal-agent` on the node, the agent works out what everybody may use right now and writes it into local files, and whatever starts containers (code-server-hub) reads them and decides when to restart a container.
 
 ### 11.1 Nodes and GPUs
 
 - **A node is a machine token** (§6.1): every node already has its own token, named after the host. The node (`nodes`) is made the first time its token reports, and belongs to the token's team. Which identity it belongs to is an org-level setting (§2.11).
-- **The agent reports**: when it syncs, `portal-agent` also reports the hostname, the GPUs `nvidia-smi` sees (UUID, index, model, memory), and the host's NFS mounts (each local path with its address and exported path, for mount point isolation). It sends them when they change, and once an hour as a heartbeat.
-- **GPUs are known by UUID**: the index can change after a reboot or a card swap; the UUID does not. The web shows the index, the hub gets the UUID. A GPU missing from the report is marked absent, and its past requests are kept.
+- **A machine installed again**: a new token that reports the hostname of a node of the team takes that node over, with its mode and identities.
+- **The agent reports** (`POST /sync/v1/node`): `portal-agent follow` reports the hostname and the GPUs `nvidia-smi` sees (UUID, index, model, memory). It sends them when they change, and once an hour as a heartbeat. When `nvidia-smi` fails nothing is sent, rather than a node without GPUs.
+- **GPUs are known by UUID**: the index can change after a reboot or a card swap; the UUID does not. The web shows the index. A GPU missing from the report is marked absent, and its past requests are kept.
 - **Identity** (§2.11): a node can belong to an identity, and its GPUs follow it unless a GPU is given its own.
 - **Mode**: one per node, saying who gets the GPUs nobody asked for.
 
 | Mode | GPUs nobody asked for | When |
 |---|---|---|
-| `shared` (the default for new nodes) | everybody whose identities fit gets them | the same as today's `gpuuser.json` of `{"*":"all"}` |
+| `shared` (the default for new nodes) | everybody whose identities fit gets them | the same as code-server-hub's former `"all"` |
 | `mixed` | the same, but a GPU with an active request goes only to the project that asked, for that time | suggested when requests start being used |
 | `reserved` | nobody; only projects that asked get GPUs | requests only |
 
@@ -2332,107 +2337,132 @@ Projects ask for the GPUs of compute nodes and use them for a set time. The port
 ### 11.2 Requests
 
 - **They belong to a project**: a request is "this project group, this node, these GPUs, from then to then, for this".
-- **Who may ask**: the owner and admins of the project group. The person asking must fit the identity of those GPUs.
-- **Time**: it can start now or later. The longest is set per team (`gpu_max_days`, 14 days by default).
+- **Who may ask**: the owner and admins of the project group (and team admins). The person asking must fit the identity of those GPUs.
+- **Time**: it can start now or later; a start up to 10 minutes in the past counts as now. The longest is set per team (`gpu_max_days`, 14 days by default).
 - **Clashes**: on one GPU, approved requests may not overlap. Pending ones may; approving checks again, and the first approved wins.
-- **States**: pending → approved (not started) → active → ended; also rejected, withdrawn (while pending) and released early (while active, by the project's owner or an admin). Starting and ending happen when the time comes; nobody has to do anything.
-- **Extending**: asking to move the end later is reviewed like a new request; until it is approved the old end stands.
-- **Approval**: a new permission, `gpus.approve` (§3.1). Team admins have it; it can be bound to reviewers or a role of its own. A reviewer must fit the GPUs' identity to see the request at all (§2.11). Requests can be approved automatically up to a threshold (`gpu_auto_approve`: at most so many GPUs for so many days); it is off by default, so every request needs somebody to approve it.
+- **States**: pending → approved (not started, "scheduled" on the pages) → active → ended; also rejected, withdrawn (while pending) and released early (by the project's owner or an admin). Starting and ending happen when the time comes; the database only stores "approved", active and ended follow from the time.
+- **Extending**: asking to move the end later is a pending request pointing at the original (`extends`), reviewed like a new one; approving moves the original's end and drops the extension. Until then the old end stands.
+- **Approval**: a new permission, `gpus.approve` (§3.1). Team admins have it; it can be bound to reviewers or a role of its own. A reviewer must fit the GPUs' identity to see the request at all (§2.11). A team can let requests up to a threshold (at most so many GPUs for so many days) through on their own; it is off by default, so every request needs somebody to approve it. Extensions go by the same threshold.
 - **Who gets them**: while a request is active, the members of its project group who fit each GPU's identity. A project's members share its GPUs and work out among themselves who uses which.
 - **Deleting the project group**: refused while it has approved requests that have not ended (§2.5).
 - **The project page** lists only the requests on GPUs the viewer may see.
 
-The GPUs a person u gets on node n at time t:
+### 11.3 On the node: portal-agent and code-server-hub
+
+The portal does not give a node "what everybody has now" but **the rules and the data** (`AccessPlan`, `GET /sync/v1/access`):
+
+- every user of the team who is not locked, and those who are;
+- the identities used, with their members (usernames) and when each membership ends;
+- the node's mode, and each GPU's UUID, index and identity;
+- approved requests that have not ended: GPUs, start, end, the project's members;
+- the team's mount points with their identities (§2.11).
+
+What everybody has at a given moment is worked out in `portal-types` (`AccessPlan::gpus_at`): the portal's pages and the agent on the node use the same code.
 
 ```
-GPUs of active requests: on n, t within the time, u a member of the project that asked, u fitting that GPU's identity
-plus GPUs nobody asked for: shared   → every GPU on n that is present and whose identity u fits
-                            mixed    → the same, less those with an active request at t
-                            reserved → none
-a locked or unknown user: none
+The GPUs person u has at time t:
+  GPUs of active requests: t within the time, u a member of the project that asked, u fitting that GPU's identity
+  plus GPUs nobody asked for: shared   → every GPU whose identity u fits
+                              mixed    → the same, less those with an active request at t
+                              reserved → none
+  a locked user: none
 ```
 
-### 11.3 The interface for code-server-hub
+**portal-agent** (`follow`, the sync service already running on every node):
 
-code-server-hub already has the hooks for this (`/etc/code-server-hub/conf_gpu.py`):
+- After every long poll (at most 25 seconds): reports the node when due, fetches the plan with `If-None-Match` (304 when unchanged), works out "now" from the last plan, and rewrites the two files atomically when they changed. So a request takes effect within half a minute of its start or end. `/sync/v1/watch` gained an `access` parameter: a changed plan wakes the long poll.
+- The plan is kept in the agent's state directory, and **while the portal cannot be reached the agent keeps using the last one**: approved requests start and end on time; new approvals wait until it is back.
+- `portal-agent sync` (the 15-minute safety net) does it too.
+- The agent never touches containers.
 
-- `get_gpus(user)`: called every time a container starts.
-- `watch_gpus(hub)`: run by `cshub-policy-watch`; it keeps a long connection, and what is pushed is kept in `/var/lib/code-server-hub/gpu-mirror.json`. Those whose GPUs changed are worked out again, `restart_policy` says how long to wait before a restart, and `notify_user` tells the person.
-
-The portal implements the long-poll protocol from the hub's README:
+**`/var/lib/account-agent/gpus.json`** (readable by root only):
 
 ```
-GET  /sync/v1/gpus?user=<username>             # {"gpus": ["GPU-…", …]}: one person, for when the mirror does not know them yet
-GET  /sync/v1/gpus?wait=50[&since=<version>]   # everything: {"version": 12, "users": {"alice": ["GPU-…"], "bob": []}}
-                                               #   no change: after wait seconds, {"version": 12, "changes": {}}
+{"version": 3,
+ "users": {"alice": ["0", "1"], "bob": [], …},
+ "gpus": [{"index": 0, "uuid": "GPU-…"}, …]}
 ```
 
-- **Everything at once**: without `since`, or when `since` is not the current version, everything is sent right away; otherwise the request waits up to `wait` seconds and sends everything as soon as something changes. The hub's `snapshot()` works out the differences itself, so the portal does not.
-- **Authentication**: the node's machine token (`Authorization: Bearer`; on the node it is `/etc/account-agent/token`, readable only by root, and `conf_gpu.py` runs as root). The node comes from the token, not from a `host=` parameter, so a node cannot read another node's allocations. The README's example only sends the hostname; ours sends the token too.
-- **Who is listed**: every user of the team who is not locked; those without GPUs get `[]`.
-- **Version**: a counter per node (`nodes.gpu_version`). What everybody gets follows from the database and the current time, so it is worked out again whenever it may have changed: the team's serial changed (members, groups, requests), an identity changed, a time slot started or ended, someone's identity ended. Only when the hash differs from last time does the counter go up. A timer in the server wakes the waiting requests at the next such moment, and everything is worked out again at least once a minute.
-- **The portal does not touch containers**: when GPUs are taken away the hub follows `restart_policy`; 5 minutes of grace to save a checkpoint is suggested.
-- **Installing**: the node install command (`install/node.sh`) puts the portal's `conf_gpu.py` (which reads the agent's settings and token) in place when the node has `/etc/code-server-hub` and no `conf_gpu.py` yet; it never overwrites one.
-- **Mounts** (not built yet): `GET /sync/v1/mounts?user=` uses the token the same way and answers in `get_mounts` format; see "Isolating a mount point by identity" in §2.11. A push now only makes the hub redo people whose GPUs changed, so a change of mounts alone waits for the hub's full pass every 10 minutes; by then a push should be able to say "mounts changed" too.
+- Every user of the team is listed; locked ones with none; a user not listed is not the portal's (a local account of the node, say).
+- GPUs by their **index** on this node, with a table of index and UUID.
+- Not written while the plan has no GPUs (no GPUs here, or the node could not report them yet): an empty list for everybody would take GPUs away.
+- `version` goes up whenever the content changes.
+
+**code-server-hub**: through the hooks it already has (`/etc/code-server-hub/conf_gpu.py`); the hub's code is not changed. The portal's `conf_gpu.py` (`deploy/code-server-hub-conf_gpu.py` in the repo, served as `/install/code-server-hub/conf_gpu.py`):
+
+- `get_gpus(user)`: reads `gpus.json`. Listed people get what it says; those not listed keep what they had (`util/gpuuser.json`, or every GPU); before there is a file, the hub's mirror, then the old policy.
+- **GPUs are named as the node's NVIDIA CDI spec names them**: newer `nvidia-ctk` by index, older ones (1.13, say) only by UUID. `conf_gpu.py` reads the hub's `nvidia-cdi.json` and uses the index when there is one, otherwise the UUID. So `shared` gives exactly the GPUs `"all"` gave, and taking over restarts no container as "GPUs taken away".
+- `watch_gpus(hub)`: looks at the file every 2 seconds and, when it changed, hands it to `cshub-policy-watch` (`hub.snapshot`), which works it out again and restarts as `restart_policy` says.
+- `restart_policy`: when GPUs or mounts are taken away, five minutes of grace (to save a checkpoint) before the restart; additions restart nothing and apply at the container's next start.
+- **Installing**: the node install command (`install/node.sh`) puts it in place when the node has `/etc/code-server-hub` and no `conf_gpu.py` yet; it never overwrites one. The hub only accepts settings files and directories owned by root and not writable by group or others.
+
+**Mount points**: the agent writes `/var/lib/account-agent/mounts.json` the same way (where each mount point is mounted here, and which of them each person may use), see §2.11; the hub does not read it yet.
 
 ### 11.4 Web, notifications and limits
 
-- **GPU page** (under each team in the sidebar): the nodes one may see (by identity) and each of their GPUs; a timeline per GPU with the requests of the next 14 days; each node's mode and when it last reported.
-- **The project page** gets a "GPU" panel: the project's requests and their state. The owner and admins can ask, extend, withdraw and release early. When asking, one picks the node and GPUs, and the page marks which are already taken in the chosen time.
-- **To do** (§2.10): people with `gpus.approve` see pending GPU requests (only those whose identities they fit); identity admins see identity requests.
-- **Notifications**: a request approved or rejected (to whoever asked); 24 hours and 1 hour before the end (to whoever asked and the project owner, with an "extend" button); ended; the outcome of an identity request; an identity about to end (to the person and the identity's admins).
+- **GPU tab** (under each team in the sidebar, and a tab of the team page): the nodes one may see (by identity) and each of their GPUs, with its identity and how many people have it now; per GPU a timeline of the next 14 days (solid approved, dashed pending); each node's mode and last report. The org admin and team admins whose identities fit change modes and identities there; team admins set the request rules (longest request, threshold for approving on its own).
+- **The project page** gets a "GPU" panel: the project's requests and their state. The owner and admins can ask, extend, withdraw and release early. Asking starts with the node and GPUs, shows the requests that node already has, then the time and the purpose.
+- **To do** (§2.10): people with `gpus.approve` see pending GPU requests and extensions (only those whose identities they fit); identity admins see identity requests.
+- **Notifications**: a request approved, rejected or released early by somebody else (to whoever asked and the project owner); a day and an hour before the end (the server looks every minute); ended; the outcome of an identity request; an identity about to end (to the person and the identity's admins).
 - **Limits**: GPUs are controlled only inside containers. On the host `/dev/nvidia*` is 0666, so anybody who logs into the host directly can use any of them, and the docker group (§2.8) is root anyway. For requests to really bind, logging into hosts has to be limited too (§12).
 
 ```
-GET    /teams/{team}/nodes                       # the nodes one may see: [{id, hostname, seen_at, gpu_mode, identity, gpus: [{id, uuid, index, model, memory_mb, present, identity}]}]
+GET    /teams/{team}/nodes                       # the nodes one may see: {nodes: [{id, hostname, seen_at, gpu_mode, identity, may_edit,
+                                                 #   gpus: [{id, uuid, index, model, memory_mb, present, identity, own_identity, may_edit}]}],
+                                                 #   max_days, auto: {gpus, days} | null}
 PATCH  /nodes/{n}                                # {gpu_mode?, identity?}: org admin, or a team admin who sees the whole node (§11.1)
-PATCH  /gpus/{g}                                 # {identity?}: org admin, or a team admin who holds the GPU's identity; null = follow the node
-GET    /nodes/{n}/schedule?from=&to=             # each GPU's requests in that time (those one may see)
-GET    /groups/{g}/gpu-requests                  # the project's requests
-POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose}: the project's owner, admins
+PATCH  /gpus/{g}                                 # {identity}: org admin, or a team admin who holds the GPU's identity; null = follow the node
+GET    /nodes/{n}/schedule?from=&to=             # {from, to, requests: [...], now: {username: [uuid]}}: now and 14 days on by default; what one may see
+PUT    /teams/{team}/gpu-settings                # {max_days?, auto?: {gpus, days} | null}: team admin
+GET    /groups/{g}/gpu-requests                  # the project's requests: [{id, node, group, gpus: [{id, index}], start_at, end_at, purpose,
+                                                 #   status, state: pending|scheduled|active|ended|rejected|withdrawn|released, extension?}]
+POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose}: the project's owner, admins; answers its status
 POST   /gpu-requests/{r}/extend                  # {end_at}: makes a request to extend
 POST   /gpu-requests/{r}/approve                 # gpus.approve
 POST   /gpu-requests/{r}/reject                  # {reason?}
 POST   /gpu-requests/{r}/withdraw                # while pending: whoever asked, the project's owner or admins
-POST   /gpu-requests/{r}/release                 # end early while active: the project's owner or admins
-PATCH  /teams/{team}                             # {gpu_max_days?, gpu_auto_approve?: {gpus, days} | null}: team admin
-POST   /sync/v1/node                             # the agent reports: {hostname, gpus: [{uuid, index, model, memory_mb}], mounts: [{local, server, export}]}
+POST   /gpu-requests/{r}/release                 # approved and not ended: the project's owner or admins; one not started is cancelled
+GET    /me/todo                                  # gains the kinds identity and gpu
+GET    /sync/v1/access                           # the node's AccessPlan; ETag, ?wait= long poll
+GET    /sync/v1/watch?accounts=&nodes=&access=   # gains access: the plan's tag
+POST   /sync/v1/node                             # the agent reports: {hostname, gpus: [{uuid, index, model, memory_mb}]}
+GET    /install/code-server-hub/conf_gpu.py      # the portal's conf_gpu.py
 
 CREATE TABLE nodes (id INTEGER PRIMARY KEY,
                     team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
                     token_id INTEGER NOT NULL UNIQUE REFERENCES machine_tokens(id) ON DELETE CASCADE,
                     hostname TEXT NOT NULL, seen_at INTEGER,
                     gpu_mode TEXT NOT NULL DEFAULT 'shared' CHECK (gpu_mode IN ('shared','mixed','reserved')),
-                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT,
-                    mounts TEXT NOT NULL DEFAULT '[]',            -- the NFS mounts the agent reported, JSON
-                    gpu_version INTEGER NOT NULL DEFAULT 0, gpu_hash TEXT NOT NULL DEFAULT '') STRICT;
+                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;
 CREATE TABLE gpus (id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-                   uuid TEXT NOT NULL UNIQUE, idx INTEGER NOT NULL, model TEXT NOT NULL, memory_mb INTEGER NOT NULL,
-                   present INTEGER NOT NULL DEFAULT 1,
+                   uuid TEXT NOT NULL UNIQUE, idx INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '',
+                   memory_mb INTEGER NOT NULL DEFAULT 0, present INTEGER NOT NULL DEFAULT 1,
                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;   -- NULL: follow the node
 CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,
                            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
-                           group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE RESTRICT,
+                           group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,  -- live ones block in the service
                            node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-                           start_at INTEGER NOT NULL, end_at INTEGER NOT NULL CHECK (end_at > start_at),
-                           purpose TEXT NOT NULL DEFAULT '',
-                           -- active and ended are not stored: they follow from approved and the time
-                           status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','withdrawn','released')),
-                           extends INTEGER REFERENCES gpu_requests(id) ON DELETE CASCADE,   -- a request to extend points at the original
+                           gpus TEXT NOT NULL,                 -- JSON array of gpus.id
+                           start_at INTEGER NOT NULL, end_at INTEGER NOT NULL, purpose TEXT NOT NULL DEFAULT '',
+                           status TEXT NOT NULL DEFAULT 'pending'
+                                  CHECK (status IN ('pending','approved','rejected','withdrawn','released')),
+                           extends INTEGER REFERENCES gpu_requests(id) ON DELETE CASCADE,
                            requested_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
                            decided_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
                            reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
-                           decided_at INTEGER, released_at INTEGER) STRICT;
-CREATE TABLE gpu_request_gpus (request_id INTEGER NOT NULL REFERENCES gpu_requests(id) ON DELETE CASCADE,
-                               gpu_id INTEGER NOT NULL REFERENCES gpus(id) ON DELETE CASCADE,
-                               PRIMARY KEY (request_id, gpu_id)) STRICT;
+                           decided_at INTEGER, released_at INTEGER,
+                           told INTEGER NOT NULL DEFAULT 0,    -- reminders sent: 1 a day before, 2 an hour before, 3 ended
+                           CHECK (end_at > start_at)) STRICT;
+ALTER TABLE teams ADD COLUMN gpu_max_days INTEGER NOT NULL DEFAULT 14;
+ALTER TABLE teams ADD COLUMN gpu_auto_gpus INTEGER;   -- threshold for approving on its own; NULL: every request needs somebody
+ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
 ```
 
 ### 11.5 In what order
 
-1. **Identities** (§2.11): the org's identity range, identities, identity admins, members and end dates, identity requests (the registration form included), visibility, notifications.
-2. **Nodes and GPUs**: agent reports, the GPU page, modes and identities, requests and approval, the hub interface and `conf_gpu.py`, notifications.
-3. **Isolating mount points by identity** (§2.11, not yet).
+1. **Identities** (§2.11): done.
+2. **Nodes and GPUs**: done; code-server-hub reads them.
+3. **Isolating mount points by identity** (§2.11): the portal's side is done (visibility on the web, the agent's `mounts.json`); permissions on the NAS and the hub's `conf_storage.py` are not.
 4. **Limiting host logins** (§12).
 
 ---

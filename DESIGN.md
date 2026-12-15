@@ -288,7 +288,7 @@ POST /me/notifications/read                       # {ids?}：不給 ids 就是�
 > §2.1 的 Account 與 User 是帳號的兩層；這裡的身分是另一件事：這個人具備什麼資格。
 
 - **屬於誰**：身分與它的成員都在 org 層。成員是 portal 帳號（Account），不是某個 team 的 User，所以一個人在 org 內每個 team 都帶著同樣的身分。用 `users.account_id` 對到 User；沒有綁帳號的 User 沒有任何身分。
-- **gid**：每個身分有一個 gid，從 org 的身分範圍分配（`org_ranges`，org admin 設定，不能和 org 內任何 team 的 range 重疊）。在節點與 NAS 上的名稱是 `id-<key>`；`id-` 開頭保留給身分，不能當 username 或 group name。目前只有 portal 用到它，掛載點隔離（見下）做的時候才同步到節點。
+- **gid**：每個身分有一個 gid，從 org 的身分範圍分配（`org_ranges`，org admin 在組織頁設定，不能和 org 內任何 team 的 range 重疊，資料庫 trigger 也擋）。在節點與 NAS 上的名稱是 `id-<key>`；`id-` 開頭保留給身分，不能當 username 或 group name。目前只有 portal 用到它，掛載點的 NAS 隔離（見下）做的時候才同步到節點。
 - **到期**：成員可以設到期日（畢業、合作結束）。過了就不算成員，不必有人去刪。到期前 14 天通知本人與這個身分的 admin，可以續期。
 
 **誰管什麼**：和 team admin 分開。
@@ -323,15 +323,16 @@ POST /me/notifications/read                       # {ids?}：不給 ids 就是�
 
 - 資源可以屬於**一個**身分（`identity_id`；NULL 是不限），由 org admin 設定；GPU 與節點也可以由有那個身分的 team admin 設定（§11.1）。
 - 規則：資源屬於身分 X，就只有 X 的成員（未到期）拿得到、看得到；org admin 看得到也管得到。team admin、審核員、專案群組的成員都沒有例外。看不到的資源，用 id 打開一律 404。
-- 目前會用到的資源是 GPU 節點與單張 GPU（§11）。掛載點的隔離先記下設計，暫時不做（見下）。
+- 目前用到身分的資源：GPU 節點與單張 GPU（§11），以及掛載點（見下）。
 
-**掛載點的身分隔離（設計先記下，暫不實作）**
+**掛載點的身分隔離**
 
-- 一個掛載點最多屬於一個身分（`mount_points.identity_id`）。隔離單位是掛載點，不是 storage：同一個 NFS 掛載裡的 storage 之間 `mv` 是同一個檔案系統內的改名，瞬間完成；如果每個 storage 各 bind 一次，`mv` 會變成整份複製。
-- 做的時候分三層：
-  1. **網頁**：不是成員的人看不到這個掛載點，以及它上面的 storage、存放區與用量。
-  2. **NAS**：身分的 gid 同步到節點，成員是這個 team 裡帳號有這個身分的 User。NAS 上掛載點最上層的目錄改成 `root:id-<key> 0750`，`portal_nfs` 清單多一行，讓群組超過 16 個的人也進得去。這樣直接登入主機的人也擋得住。
-  3. **容器**：`GET /sync/v1/mounts?user=` 回 code-server-hub `get_mounts` 的格式，只含這個人能用的掛載點；節點上的本機路徑由 agent 回報（§11.1）。hub 現在把 `/data` 整個遞迴 bind，到時要改成非遞迴 bind `/data`（保留軟連結），再逐一 bind 能用的 NFS 掛載，hub 要多一個掛載模式。
+- 一個掛載點最多屬於一個身分（`mount_points.identity_id`），由 org admin 設定（team 的「Storage」分頁）。隔離單位是掛載點，不是 storage：同一個 NFS 掛載裡的 storage 之間 `mv` 是同一個檔案系統內的改名，瞬間完成；如果每個 storage 各 bind 一次，`mv` 會變成整份複製。
+- 分三層，目前做了前兩層的 portal 這邊：
+  1. **網頁**（已完成）：不是成員的人看不到這個掛載點，以及它上面的 storage、存放區、NAS 工作、檔案、用量與 quota，一律 404；team admin 也一樣。草稿不能把存放區規劃在那裡。
+  2. **節點上的檔案**（已完成）：`portal-agent` 寫 `/var/lib/account-agent/mounts.json`：team 的每個掛載點、它在這台節點上掛在哪裡（agent 從 mountinfo 找：掛載點本身，或它上層、下層的 NFS 掛載），以及每個人能用哪些。能用的照身分與到期時間，被鎖定的人沒有。
+  3. **容器**（還沒做）：code-server-hub 的 `conf_storage.py` 讀 `mounts.json`，`/data` 照舊整個 bind，再拿一個空目錄蓋住這個人不能用的掛載點。蓋住只是讓人看不到；容器的 root 沒有 `CAP_SYS_ADMIN`，拆不掉。hub 目前只在 GPU 變了才立刻重算，掛載變了要等每 10 分鐘的全部重算，到時 hub 要能讓推送也標記「掛載變了」。
+  4. **NAS**（還沒做）：身分的 gid 同步到節點，成員是這個 team 裡帳號有這個身分的 User；NAS 上掛載點最上層的目錄改成 `root:id-<key> 0750`，`portal_nfs` 清單多一行，讓群組超過 16 個的人也進得去。這樣直接登入主機的人也擋得住。
 
 ```
 GET    /orgs/{org}/identities                    # 看得到的身分：[{id, key, gid, name_zh, name_en, description, public, admin, member, expires_at}]
@@ -347,7 +348,10 @@ GET    /identities/{i}/requests                  # 待審的身分申請：org a
 POST   /identity-requests/{r}/approve            # {expires_at?}
 POST   /identity-requests/{r}/reject             # {reason?}
 PUT    /orgs/{org}/identity-range                # {lo, hi}：org admin；不能和 org 內 team 的 range 重疊
-GET    /me                                       # 多了 identities: [{id, key, name_zh, name_en, expires_at}]
+GET    /me                                       # 多了 identities: [id]（現在有的）、identity_admin_of: [id]
+GET    /me/identities                            # {managed, held, requests, open}：管理的、有的、申請過的、可以申請的公開身分
+DELETE /identity-requests/{r}                    # 撤回自己還在等的申請
+PATCH  /mounts/{m}                               # {identity: id | null}：org admin
 GET    /register/{team}                          # 多了 identities: [{key, name_zh, name_en}]：只有公開的
 POST   /register/{team}                          # 多了 identities: [key]
 
@@ -2024,19 +2028,20 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 
 ## 11. 資源：運算節點與 GPU（v0.27）
 
-運算節點上的 GPU 由專案申請、限時使用。portal 記錄每台節點有哪些 GPU，以及誰在什麼時段能用。容器拿到哪些 GPU 由 code-server-hub 向 portal 查；GPU 有變動時，也由 hub 決定何時重啟容器。portal 不碰容器。
+運算節點上的 GPU 由專案申請、限時使用。portal 記錄每台節點有哪些 GPU，以及誰在什麼時段能用。portal 不碰容器：它把規則交給節點上的 `portal-agent`，agent 算出「現在每個人能用哪些 GPU」寫成本機檔案，由啟動容器的程式（code-server-hub）讀取並決定何時重啟容器。
 
 ### 11.1 節點與 GPU
 
 - **節點就是一個 machine token**（§6.1）：每台節點本來就有自己的 token，以主機名稱命名。token 第一次回報時建立節點（`nodes`），節點屬於 token 的 team。它歸哪個身分是 org 層的設定（§2.11）。
-- **agent 回報**：`portal-agent` 同步時順便回報主機名稱、`nvidia-smi` 看到的 GPU（UUID、編號、型號、記憶體），以及本機的 NFS 掛載（本機路徑對應位址與匯出路徑，給掛載點隔離用）。有變化才送，另外每小時送一次當作心跳。
-- **GPU 以 UUID 認**：編號在重開機或換卡之後可能變，UUID 不會。網頁顯示編號，給 hub 的是 UUID。回報裡不見了的 GPU 標成「不在」，歷史申請保留。
+- **同一台機器重新安裝**：新的 token 回報的主機名稱和 team 裡某個節點相同時，沿用那個節點（換上新 token），模式與身分設定都保留。
+- **agent 回報**（`POST /sync/v1/node`）：`portal-agent follow` 回報主機名稱與 `nvidia-smi` 看到的 GPU（UUID、編號、型號、記憶體）。有變化才送，另外每小時送一次當作心跳。`nvidia-smi` 失敗時不送，免得被當成一台沒有 GPU 的節點。
+- **GPU 以 UUID 認**：編號在重開機或換卡之後可能變，UUID 不會。網頁顯示編號。回報裡不見了的 GPU 標成「不在」，歷史申請保留。
 - **身分**（§2.11）：節點可以屬於一個身分，底下的 GPU 預設跟著它；單張 GPU 也可以另外指定。
 - **模式**：每台節點一個，決定沒人申請的 GPU 給誰。
 
 | 模式 | 沒人申請的 GPU | 用途 |
 |---|---|---|
-| `shared`（新節點的預設） | 所有符合身分的人都拿得到 | 等於現在 `gpuuser.json` 的 `{"*":"all"}` |
+| `shared`（新節點的預設） | 所有符合身分的人都拿得到 | 等於原本 code-server-hub 的 `"all"` |
 | `mixed` | 同上；但申請生效中的 GPU 在那段時間只給申請的專案 | 開始用申請時建議用這個 |
 | `reserved` | 沒人拿得到，只有申請的專案能用 | 全面改成申請制 |
 
@@ -2051,107 +2056,132 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 ### 11.2 申請
 
 - **屬於專案**：一筆申請是「某個專案群組、某台節點、哪幾張 GPU、從何時到何時、用途」。
-- **誰能申請**：專案群組的 owner 與 admin。申請人本人必須符合那幾張 GPU 的身分。
-- **時段**：可以從現在開始，也可以排在之後。長度上限由 team 設定（`gpu_max_days`，預設 14 天）。
+- **誰能申請**：專案群組的 owner 與 admin（以及 team admin）。申請人本人必須符合那幾張 GPU 的身分。
+- **時段**：可以從現在開始，也可以排在之後；開始時間早於現在 10 分鐘以內當作現在。長度上限由 team 設定（`gpu_max_days`，預設 14 天）。
 - **衝突**：同一張 GPU 上，已核准的申請時段不能重疊。待審的可以重疊，核准時重新檢查，先核准的贏。
-- **狀態**：待審 → 已核准（還沒開始）→ 使用中 → 已結束；另外有退回、撤回（待審時）、提前釋出（使用中時，由專案的 owner 或 admin）。開始與結束是時間到了自動發生，不用有人操作。
-- **延長**：申請把結束時間往後延，照新申請審核；核准之前原本的結束時間不變。
-- **審核**：新權限 `gpus.approve`（§3.1）。team admin 預設有，也可以綁給審核員或另外建的角色。審核的人也要符合 GPU 的身分才看得到那筆申請（§2.11）。可以設定自動核准的門檻（`gpu_auto_approve`：最多幾張、最多幾天），預設關閉，全部要有人核准。
+- **狀態**：待審 → 已核准（還沒開始，網頁上叫「已排定」）→ 使用中 → 已結束；另外有退回、撤回（待審時）、提前釋出（由專案的 owner 或 admin）。開始與結束是時間到了自動發生，不用有人操作；資料庫只存「已核准」，使用中、已結束由時間算出。
+- **延長**：申請把結束時間往後延，存成一筆指向原申請的待審申請（`extends`），照新申請審核；核准時把原申請的結束時間往後移，再刪掉這筆。核准之前原本的結束時間不變。
+- **審核**：新權限 `gpus.approve`（§3.1）。team admin 預設有，也可以綁給審核員或另外建的角色。審核的人也要符合 GPU 的身分才看得到那筆申請（§2.11）。team 可以設定自動核准的門檻（最多幾張、最多幾天），預設關閉，全部要有人核准；延長也照同一個門檻。
 - **誰拿得到**：申請使用中時，這個專案群組裡符合那張 GPU 身分的成員。同一個專案的成員共用這幾張 GPU，專案裡怎麼分由他們自己協調。
 - **刪專案群組**：還有未結束的已核准申請時拒絕（§2.5）。
 - **專案頁**只列看得到的 GPU 上的申請。
 
-某人 u 在節點 n、時間 t 拿到的 GPU：
+### 11.3 節點上：portal-agent 與 code-server-hub
+
+portal 給節點的不是「現在每個人有什麼」，而是**規則與資料**（`AccessPlan`，`GET /sync/v1/access`）：
+
+- 這個 team 所有沒鎖定的 user，以及被鎖定的 user；
+- 會用到的身分，各自的成員（username）與成員資格的到期時間；
+- 節點的模式、每張 GPU 的 UUID、編號與身分；
+- 還沒結束的已核准申請：GPU、開始、結束、專案成員；
+- team 的掛載點與各自的身分（§2.11）。
+
+「某個時間點每個人拿到哪些 GPU」的計算寫在 `portal-types`（`AccessPlan::gpus_at`），portal 的網頁與節點上的 agent 用的是同一份程式。
 
 ```
-生效中申請的 GPU：在 n 上、t 在時段內、u 是申請專案的成員、u 符合那張 GPU 的身分
-加上沒人申請的 GPU：shared   → n 上所有 u 符合身分、而且還在的 GPU
-                    mixed    → 同上，扣掉 t 時有生效中申請的
-                    reserved → 沒有
-鎖定或不存在的 user：沒有
+某人 u 在時間 t 拿到的 GPU：
+  生效中申請的 GPU：t 在時段內、u 是申請專案的成員、u 符合那張 GPU 的身分
+  加上沒人申請的 GPU：shared   → 所有 u 符合身分的 GPU
+                      mixed    → 同上，扣掉 t 時有生效中申請的
+                      reserved → 沒有
+  被鎖定的 user：沒有
 ```
 
-### 11.3 給 code-server-hub 的介面
+**portal-agent**（`follow`，節點上本來就在跑的同步服務）：
 
-code-server-hub 已經有對應的掛鉤（`/etc/code-server-hub/conf_gpu.py`）：
+- 每次長輪詢（最多 25 秒）之後：必要時回報節點、`If-None-Match` 拉 plan（沒變是 304）、用最後一份 plan 算出「現在」，有變化才原子改寫兩個檔案。所以申請在開始與結束後半分鐘內生效。`/sync/v1/watch` 多了 `access` 參數，plan 一變長輪詢就醒。
+- plan 存在 agent 的狀態目錄，**portal 連不上時照樣用最後一份算**：已核准的申請照樣準時開始與結束，新的核准要等連上之後。
+- `portal-agent sync`（每 15 分鐘的保險）也會做一次。
+- agent 不碰容器。
 
-- `get_gpus(user)`：每次啟動容器時呼叫。
-- `watch_gpus(hub)`：由 `cshub-policy-watch` 執行，長連線接收推送，存在 `/var/lib/code-server-hub/gpu-mirror.json`。有變化的人重新計算，`restart_policy` 決定寬限多久再重啟，`notify_user` 通知本人。
-
-portal 照 hub README 的長輪詢協定實作：
+**`/var/lib/account-agent/gpus.json`**（只有 root 讀得到）：
 
 ```
-GET  /sync/v1/gpus?user=<username>             # {"gpus": ["GPU-…", …]}：單一個人，mirror 還不認得他時用
-GET  /sync/v1/gpus?wait=50[&since=<version>]   # 整份：{"version": 12, "users": {"alice": ["GPU-…"], "bob": []}}
-                                               #   沒變化：等滿 wait 秒後回 {"version": 12, "changes": {}}
+{"version": 3,
+ "users": {"alice": ["0", "1"], "bob": [], …},
+ "gpus": [{"index": 0, "uuid": "GPU-…"}, …]}
 ```
 
-- **回整份**：沒給 `since`，或 `since` 不是目前的版本，立刻回整份；否則最多等 `wait` 秒，一有變化就回整份。hub 的 `snapshot()` 自己比對差異，portal 不用算差異。
-- **認證**：用節點的 machine token（`Authorization: Bearer`，節點上的 `/etc/account-agent/token`，只有 root 讀得到；`conf_gpu.py` 也以 root 執行）。節點由 token 決定，不看 `host=` 參數，所以一台節點查不到別台的分配。hub README 的範例只用主機名稱，我們多帶 token。
-- **名單**：整份裡是這個 team 所有沒鎖定的 user，沒有 GPU 的給 `[]`。
-- **版本**：每台節點一個計數（`nodes.gpu_version`）。整份清單由資料庫的狀態與目前時間決定，所以在它可能改變的時候重算：team 的 serial 變了（成員、群組、申請）、身分變了、某個時段開始或結束、某人的身分到期。算出來和上次的雜湊不同才加一。server 裡的計時器在下一個時間點叫醒等待中的請求，最晚每分鐘也重算一次。
-- **portal 不碰容器**：GPU 被收回時由 hub 照 `restart_policy` 處理，建議寬限 5 分鐘讓人存 checkpoint。
-- **安裝**：節點安裝指令（`install/node.sh`）在節點上有 `/etc/code-server-hub`、而且還沒有 `conf_gpu.py` 時，放一份 portal 版的 `conf_gpu.py`（讀 agent 的設定與 token），不覆蓋已經有的。
-- **掛載**（暫不做）：`GET /sync/v1/mounts?user=` 同樣用 token，回 `get_mounts` 的格式，見 §2.11「掛載點的身分隔離」。hub 的推送目前只會讓 GPU 有變的人重算，只變了掛載的要等 hub 每 10 分鐘一次的全部重算；到時 hub 的推送要能標記「掛載變了」。
+- 列出 team 所有 user；被鎖定的是空的；不在名單上的 user 不歸 portal 管（例如節點本機帳號）。
+- GPU 用這台節點上的**編號**，另附編號與 UUID 對照表。
+- plan 裡沒有任何 GPU 時（節點沒有 GPU，或還沒能回報）不寫這個檔：全部人空清單等於把 GPU 收走。
+- `version` 每次內容改變加一。
+
+**code-server-hub**：用它原本就有的掛鉤（`/etc/code-server-hub/conf_gpu.py`），不用改 hub 的程式。portal 版的 `conf_gpu.py`（repo 的 `deploy/code-server-hub-conf_gpu.py`，portal 以 `/install/code-server-hub/conf_gpu.py` 提供）：
+
+- `get_gpus(user)`：讀 `gpus.json`。名單上的人照檔案；不在名單上的人照原本的 `util/gpuuser.json` 或全部；還沒有檔案時用 hub 的 mirror，再不然照原本的。
+- **GPU 名稱照節點的 NVIDIA CDI spec**：較新的 `nvidia-ctk` 用編號命名，舊版（例如 1.13）只用 UUID；`conf_gpu.py` 讀 hub 的 `nvidia-cdi.json`，有編號用編號、否則用 UUID。所以 `shared` 模式給的就是原本 `"all"` 給的那幾張，接手時不會有容器被判定「GPU 被收走」而重啟。
+- `watch_gpus(hub)`：每 2 秒看一次檔案，變了就交給 `cshub-policy-watch`（`hub.snapshot`），由它重算、照 `restart_policy` 重啟。
+- `restart_policy`：GPU 或掛載被收回時寬限 5 分鐘再重啟（存 checkpoint）；只是多了不重啟，下次啟動容器時生效。
+- **安裝**：節點安裝指令（`install/node.sh`）在節點上有 `/etc/code-server-hub`、而且還沒有 `conf_gpu.py` 時放一份，不覆蓋已經有的。hub 只接受 root 擁有、群組與其他人不可寫的設定檔與目錄。
+
+**掛載點**：agent 同樣寫 `/var/lib/account-agent/mounts.json`（每個掛載點在本機掛在哪裡，以及每個人能用哪些），見 §2.11；hub 那邊還沒有接上。
 
 ### 11.4 網頁、通知與限制
 
-- **GPU 頁**（側邊欄 team 底下）：看得到的節點（照身分）與每張 GPU；每張 GPU 一列時間軸，顯示未來 14 天的申請；節點的模式與最後回報時間。
-- **專案頁**多一塊「GPU」：這個專案的申請與狀態。owner 與 admin 可以申請、延長、撤回、提前釋出。申請時選節點與 GPU，畫面標出所選時段裡哪些已經被占用。
-- **待辦**（§2.10）：有 `gpus.approve` 的人看到待審的 GPU 申請（只限自己符合身分的）；身分 admin 看到身分申請。
-- **通知**：申請被核准或退回（給申請人）；結束前 24 小時與 1 小時（給申請人與專案 owner，可以直接按延長）；已結束；身分申請的結果；身分即將到期（給本人與身分 admin）。
+- **GPU 分頁**（側邊欄 team 底下、team 頁的分頁）：看得到的節點（照身分）與每張 GPU，各自的身分與「現在拿得到的人數」；每張 GPU 一列時間軸，顯示未來 14 天的申請（實線已核准、虛線待審）；節點的模式與最後回報時間。org admin 與符合身分的 team admin 在這裡改模式與身分；team admin 設定申請規則（最長天數、自動核准門檻）。
+- **專案頁**多一塊「GPU」：這個專案的申請與狀態。owner 與 admin 可以申請、延長、撤回、提前釋出。申請時先選節點與 GPU，畫面列出那台節點已經有的申請，再填時段與用途。
+- **待辦**（§2.10）：有 `gpus.approve` 的人看到待審的 GPU 申請與延長（只限自己符合身分的）；身分 admin 看到身分申請。
+- **通知**：申請被核准、退回或被別人提前釋出（給申請人與專案 owner）；結束前一天與一小時（server 每分鐘檢查一次）；已結束；身分申請的結果；身分即將到期（給本人與身分 admin）。
 - **限制**：GPU 只在容器裡受控制。主機上 `/dev/nvidia*` 是 0666，能直接登入主機的人可以用任何一張；docker 群組（§2.8）等於 root。要讓申請真的有約束力，主機登入要另外限制（§12）。
 
 ```
-GET    /teams/{team}/nodes                       # 看得到的節點：[{id, hostname, seen_at, gpu_mode, identity, gpus: [{id, uuid, index, model, memory_mb, present, identity}]}]
+GET    /teams/{team}/nodes                       # 看得到的節點：{nodes: [{id, hostname, seen_at, gpu_mode, identity, may_edit,
+                                                 #   gpus: [{id, uuid, index, model, memory_mb, present, identity, own_identity, may_edit}]}],
+                                                 #   max_days, auto: {gpus, days} | null}
 PATCH  /nodes/{n}                                # {gpu_mode?, identity?}：org admin，或看得到整台節點的 team admin（§11.1）
-PATCH  /gpus/{g}                                 # {identity?}：org admin，或有這張 GPU 身分的 team admin；null = 跟著節點
-GET    /nodes/{n}/schedule?from=&to=             # 這段時間每張 GPU 的申請（看得到的）
-GET    /groups/{g}/gpu-requests                  # 這個專案的申請
-POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose}：專案的 owner、admin
+PATCH  /gpus/{g}                                 # {identity}：org admin，或有這張 GPU 身分的 team admin；null = 跟著節點
+GET    /nodes/{n}/schedule?from=&to=             # {from, to, requests: [...], now: {username: [uuid]}}：預設現在起 14 天；看得到的
+PUT    /teams/{team}/gpu-settings                # {max_days?, auto?: {gpus, days} | null}：team admin
+GET    /groups/{g}/gpu-requests                  # 這個專案的申請：[{id, node, group, gpus: [{id, index}], start_at, end_at, purpose,
+                                                 #   status, state: pending|scheduled|active|ended|rejected|withdrawn|released, extension?}]
+POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose}：專案的 owner、admin；回傳 status
 POST   /gpu-requests/{r}/extend                  # {end_at}：建一筆延長申請
 POST   /gpu-requests/{r}/approve                 # gpus.approve
 POST   /gpu-requests/{r}/reject                  # {reason?}
 POST   /gpu-requests/{r}/withdraw                # 待審時：申請人、專案的 owner 或 admin
-POST   /gpu-requests/{r}/release                 # 使用中時提前結束：專案的 owner 或 admin
-PATCH  /teams/{team}                             # {gpu_max_days?, gpu_auto_approve?: {gpus, days} | null}：team admin
-POST   /sync/v1/node                             # agent 回報：{hostname, gpus: [{uuid, index, model, memory_mb}], mounts: [{local, server, export}]}
+POST   /gpu-requests/{r}/release                 # 已核准、還沒結束：專案的 owner 或 admin；還沒開始的等於取消
+GET    /me/todo                                  # kind 多了 identity、gpu
+GET    /sync/v1/access                           # 節點的 AccessPlan；ETag、?wait= 長輪詢
+GET    /sync/v1/watch?accounts=&nodes=&access=   # 多了 access：plan 的 tag
+POST   /sync/v1/node                             # agent 回報：{hostname, gpus: [{uuid, index, model, memory_mb}]}
+GET    /install/code-server-hub/conf_gpu.py      # portal 版的 conf_gpu.py
 
 CREATE TABLE nodes (id INTEGER PRIMARY KEY,
                     team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
                     token_id INTEGER NOT NULL UNIQUE REFERENCES machine_tokens(id) ON DELETE CASCADE,
                     hostname TEXT NOT NULL, seen_at INTEGER,
                     gpu_mode TEXT NOT NULL DEFAULT 'shared' CHECK (gpu_mode IN ('shared','mixed','reserved')),
-                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT,
-                    mounts TEXT NOT NULL DEFAULT '[]',            -- agent 回報的 NFS 掛載，JSON
-                    gpu_version INTEGER NOT NULL DEFAULT 0, gpu_hash TEXT NOT NULL DEFAULT '') STRICT;
+                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;
 CREATE TABLE gpus (id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-                   uuid TEXT NOT NULL UNIQUE, idx INTEGER NOT NULL, model TEXT NOT NULL, memory_mb INTEGER NOT NULL,
-                   present INTEGER NOT NULL DEFAULT 1,
+                   uuid TEXT NOT NULL UNIQUE, idx INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '',
+                   memory_mb INTEGER NOT NULL DEFAULT 0, present INTEGER NOT NULL DEFAULT 1,
                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;   -- NULL：跟著節點
 CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,
                            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
-                           group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE RESTRICT,
+                           group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,  -- 未結束的由 service 擋
                            node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-                           start_at INTEGER NOT NULL, end_at INTEGER NOT NULL CHECK (end_at > start_at),
-                           purpose TEXT NOT NULL DEFAULT '',
-                           -- 使用中、已結束不存：由 approved 與時間算出
-                           status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','withdrawn','released')),
-                           extends INTEGER REFERENCES gpu_requests(id) ON DELETE CASCADE,   -- 延長申請指向原本的
+                           gpus TEXT NOT NULL,                 -- gpus.id 的 JSON 陣列
+                           start_at INTEGER NOT NULL, end_at INTEGER NOT NULL, purpose TEXT NOT NULL DEFAULT '',
+                           status TEXT NOT NULL DEFAULT 'pending'
+                                  CHECK (status IN ('pending','approved','rejected','withdrawn','released')),
+                           extends INTEGER REFERENCES gpu_requests(id) ON DELETE CASCADE,
                            requested_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
                            decided_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
                            reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
-                           decided_at INTEGER, released_at INTEGER) STRICT;
-CREATE TABLE gpu_request_gpus (request_id INTEGER NOT NULL REFERENCES gpu_requests(id) ON DELETE CASCADE,
-                               gpu_id INTEGER NOT NULL REFERENCES gpus(id) ON DELETE CASCADE,
-                               PRIMARY KEY (request_id, gpu_id)) STRICT;
+                           decided_at INTEGER, released_at INTEGER,
+                           told INTEGER NOT NULL DEFAULT 0,    -- 已送的提醒：1 前一天、2 前一小時、3 已結束
+                           CHECK (end_at > start_at)) STRICT;
+ALTER TABLE teams ADD COLUMN gpu_max_days INTEGER NOT NULL DEFAULT 14;
+ALTER TABLE teams ADD COLUMN gpu_auto_gpus INTEGER;   -- 自動核准門檻；NULL：每筆都要人核准
+ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
 ```
 
 ### 11.5 分期
 
-1. **身分**（§2.11）：org 的身分範圍、身分、身分 admin、成員與到期、身分申請（含註冊表單）、可見度、通知。
-2. **節點與 GPU**：agent 回報、GPU 頁、模式與身分、申請與審核、hub 介面與 `conf_gpu.py`、通知。
-3. **掛載點的身分隔離**（§2.11，暫不做）。
+1. **身分**（§2.11）：已完成。
+2. **節點與 GPU**：已完成，code-server-hub 已接上。
+3. **掛載點的身分隔離**（§2.11）：portal 這邊已完成（網頁的可見度、agent 的 `mounts.json`）；NAS 上的權限與 hub 的 `conf_storage.py` 還沒做。
 4. **限制主機登入**（§12）。
 
 ---
