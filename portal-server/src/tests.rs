@@ -6065,6 +6065,8 @@ async fn gpus_claims_and_the_node_plan() {
     .ok();
     t.post(&back, &tim, json!({ "gpus": [gpus[2]] })).await.is(422);
     t.post(&back, &tad, json!({ "gpus": [gpus[0], 999] })).await.is(422);
+    // a second on, so that the claim started before now and is split, not changed
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let rest = t
         .post(&back, &tad, json!({ "gpus": [gpus[0], gpus[1]] }))
         .await
