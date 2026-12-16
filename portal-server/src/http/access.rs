@@ -401,7 +401,7 @@ fn node(v: &NodeView) -> Value {
             "id": g.gpu.id.0, "uuid": g.gpu.uuid, "index": g.gpu.index, "model": g.gpu.model,
             "memory_mb": g.gpu.memory_mb, "present": g.gpu.present,
             "identity": g.identity.as_ref().map(identity_ref), "own_identity": g.gpu.identity.is_some(),
-            "service": g.gpu.service, "may_edit": g.may_edit,
+            "may_edit": g.may_edit,
         })).collect::<Vec<_>>(),
     })
 }
@@ -416,13 +416,18 @@ fn state(r: &GpuRequest, now: i64) -> &'static str {
     }
 }
 
+/// Null for an allocation with no end (§11.2).
+fn end(r: &GpuRequest) -> Option<i64> {
+    (!r.forever()).then_some(r.end_at)
+}
+
 fn gpu_request(v: &RequestView, now: i64) -> Value {
     let r = &v.request;
     json!({
         "id": r.id.0, "team_id": r.team_id.0, "node": { "id": r.node.0, "hostname": v.hostname },
         "group": v.group.as_ref().map(|(id, label)| json!({ "id": id.0, "label": label })),
         "gpus": v.gpus.iter().map(|(id, index)| json!({ "id": id.0, "index": index })).collect::<Vec<_>>(),
-        "start_at": r.start_at, "end_at": r.end_at, "purpose": r.purpose, "status": r.status.as_str(),
+        "start_at": r.start_at, "end_at": end(r), "purpose": r.purpose, "status": r.status.as_str(),
         "state": state(r, now), "requested_by": v.requested_by, "reason": r.reason,
         "created_at": r.created_at, "decided_at": r.decided_at, "extends": r.extends.map(|e| e.0),
         "extension": v.extension.as_ref().map(|x| json!({ "id": x.id.0, "end_at": x.end_at })),
@@ -480,12 +485,8 @@ pub async fn node_update(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GpuReq {
-    /// `null`: follow the node; left out: unchanged.
-    #[serde(default, deserialize_with = "nullable")]
-    identity: Option<Option<i64>>,
-    /// What runs on it, to keep it for a service; `null` or "": give it out again.
-    #[serde(default, deserialize_with = "nullable")]
-    service: Option<Option<String>>,
+    /// `null`: follow the node.
+    identity: Option<i64>,
 }
 
 pub async fn gpu_update(
@@ -495,13 +496,7 @@ pub async fn gpu_update(
     Body(req): Body<GpuReq>,
 ) -> Api<StatusCode> {
     app.write_as(&headers, move |cx, who| {
-        GpuService::set_gpu(
-            cx,
-            &who.actor,
-            GpuId(id),
-            req.identity.map(|i| i.map(IdentityId)),
-            req.service,
-        )?;
+        GpuService::set_gpu(cx, &who.actor, GpuId(id), req.identity.map(IdentityId))?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -552,9 +547,14 @@ pub struct AskGpuReq {
     node: i64,
     gpus: Vec<i64>,
     start_at: i64,
-    end_at: i64,
+    /// Null or left out: no end, for an allocation.
+    #[serde(default)]
+    end_at: Option<i64>,
     #[serde(default)]
     purpose: String,
+    /// Given by whoever approves, approved on the spot (§11.2).
+    #[serde(default)]
+    allocate: bool,
 }
 
 pub async fn group_request(
@@ -574,11 +574,12 @@ pub async fn group_request(
                 start_at: req.start_at,
                 end_at: req.end_at,
                 purpose: req.purpose,
+                allocate: req.allocate,
             },
         )?;
         Ok((
             StatusCode::CREATED,
-            Json(json!({ "id": r.id.0, "status": r.status.as_str(), "start_at": r.start_at, "end_at": r.end_at })),
+            Json(json!({ "id": r.id.0, "status": r.status.as_str(), "start_at": r.start_at, "end_at": end(&r) })),
         ))
     })
     .await

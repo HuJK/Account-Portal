@@ -2458,14 +2458,6 @@ impl Store for SqliteStore<'_> {
             id.0,
         )
     }
-    fn gpu_set_service(&mut self, id: GpuId, service: Option<&str>) -> Result<()> {
-        self.exec_one(
-            "UPDATE gpus SET service = ?2 WHERE id = ?1",
-            params![id.0, service],
-            "GPU",
-            id.0,
-        )
-    }
     fn gpu_request_insert(&mut self, r: &GpuRequest) -> Result<GpuRequestId> {
         self.insert(
             "INSERT INTO gpu_requests (team_id, group_id, node_id, gpus, start_at, end_at, purpose, status, extends, \
@@ -2652,7 +2644,7 @@ fn node(r: &Row<'_>) -> rusqlite::Result<Node> {
     })
 }
 
-const GPU: &str = "id, node_id, uuid, idx, model, memory_mb, present, identity_id, service";
+const GPU: &str = "id, node_id, uuid, idx, model, memory_mb, present, identity_id";
 
 fn gpu(r: &Row<'_>) -> rusqlite::Result<Gpu> {
     Ok(Gpu {
@@ -2664,7 +2656,6 @@ fn gpu(r: &Row<'_>) -> rusqlite::Result<Gpu> {
         memory_mb: r.get::<_, i64>(5)?.max(0) as u64,
         present: r.get(6)?,
         identity: r.get::<_, Option<i64>>(7)?.map(IdentityId),
-        service: r.get(8)?,
     })
 }
 

@@ -648,10 +648,11 @@ function noticeText(n) {
     case 'identity.rejected': return tr(`你申請的身分「${d.name_zh}」沒有通過${d.reason ? `：${d.reason}` : ''}`, `Your request for the identity "${d.name_en}" was not approved${d.reason ? `: ${d.reason}` : ''}`);
     case 'identity.ending': return tr(`你的身分「${d.name_zh}」將在 ${fmtTime(d.expires_at)} 到期`, `Your identity "${d.name_en}" ends on ${fmtTime(d.expires_at)}`);
     case 'identity.member_ending': return tr(`${d.login} 的身分「${d.name_zh}」將在 ${fmtTime(d.expires_at)} 到期`, `${d.login}'s identity "${d.name_en}" ends on ${fmtTime(d.expires_at)}`);
-    case 'gpu.approved': case 'gpu.rejected': case 'gpu.released': case 'gpu.ending': case 'gpu.ended': {
+    case 'gpu.approved': case 'gpu.allocated': case 'gpu.rejected': case 'gpu.released': case 'gpu.ending': case 'gpu.ended': {
       const what = tr(`「${d.group}」在 ${d.host} 的 GPU ${(d.gpus || []).join(',')}`, `GPU ${(d.gpus || []).join(',')} on ${d.host} for "${d.group}"`);
-      const when = `${fmtTime(d.start_at)} – ${fmtTime(d.end_at)}`;
+      const when = gpuWhen(d);
       if (n.kind === 'gpu.approved') return tr(`${what}（${when}）的申請通過了`, `The request for ${what} (${when}) was approved`);
+      if (n.kind === 'gpu.allocated') return tr(`${d.by || '管理員'}分配了${what}（${when}）`, `${d.by || 'An admin'} allocated ${what} (${when})`);
       if (n.kind === 'gpu.rejected') return tr(`${what}的申請沒有通過${d.reason ? `：${d.reason}` : ''}`, `The request for ${what} was not approved${d.reason ? `: ${d.reason}` : ''}`);
       if (n.kind === 'gpu.released') return tr(`${what}已提前釋出`, `${what} was released early`);
       if (n.kind === 'gpu.ending') return tr(`${what}將在 ${d.within === 'hour' ? '一小時' : '一天'}內到期（${fmtTime(d.end_at)}），需要的話可以申請延長`,
@@ -4137,7 +4138,8 @@ const GPU_MODE_SHORT = { shared: tr('共用', 'shared'), mixed: tr('混合', 'mi
 const GPU_STATE = { pending: [tr('等待審核', 'pending'), 'warn'], scheduled: [tr('已排定', 'scheduled'), 'accent'], active: [tr('使用中', 'active'), 'ok'],
   ended: [tr('已結束', 'ended'), ''], rejected: [tr('未通過', 'rejected'), 'danger'], withdrawn: [tr('已撤回', 'withdrawn'), ''], released: [tr('已釋出', 'released'), ''] };
 const gpuWhere = (r) => `${r.node.hostname} · GPU ${r.gpus.map((g) => g.index).join(', ')}`;
-const gpuWhen = (r) => `${fmtTime(r.start_at)} – ${fmtTime(r.end_at)}`;
+/** An allocation may have no end (DESIGN §11.2): `end_at` is null. */
+const gpuWhen = (r) => r.end_at == null ? tr(`${fmtTime(r.start_at)} 起，不設結束`, `from ${fmtTime(r.start_at)}, no end`) : `${fmtTime(r.start_at)} – ${fmtTime(r.end_at)}`;
 /** Unix seconds ↔ the value of a datetime-local input, in local time. */
 const localInput = (ts) => {
   const d = new Date(ts * 1000);
@@ -4171,13 +4173,13 @@ function gpuTimeline(node, sched) {
   const rows = node.gpus.filter((g) => g.present).map((g) => {
     const bars = sched.requests.filter((r) => r.gpus.some((x) => x.id === g.id)).map((r) => {
       const left = pct(Math.max(r.start_at, sched.from));
-      const right = Math.min(r.end_at, sched.to);
+      const right = r.end_at == null ? sched.to : Math.min(r.end_at, sched.to);
       const width = `${Math.max(0.8, ((right - Math.max(r.start_at, sched.from)) / span) * 100)}%`;
       const label = r.group ? r.group.label : tr('（看不到的專案）', '(a project you cannot see)');
       return h('a', { class: 'tl-bar' + (r.state === 'pending' ? ' pending' : ''), href: r.group ? `#/groups/${r.group.id}` : null,
         vars: { '--l': left, '--w': width }, title: `${label} · ${gpuWhen(r)}${r.state === 'pending' ? ' · ' + tr('等待審核', 'pending') : ''}` }, label);
     });
-    return h('div', { class: 'tl-row' }, h('div', { class: 'tl-label', title: g.service || null }, `GPU ${g.index}`, g.service ? h('small', null, tr(' 服務', ' service')) : null), h('div', { class: 'tl-track' }, ...bars));
+    return h('div', { class: 'tl-row' }, h('div', { class: 'tl-label' }, `GPU ${g.index}`), h('div', { class: 'tl-track' }, ...bars));
   });
   if (!rows.length) return null;
   return h('div', { class: 'timeline' },
@@ -4235,20 +4237,13 @@ async function teamGpus(t, admin) {
         h('td', { class: 'num' }, g.memory_mb ? `${Math.round(g.memory_mb / 1024)} GB` : '—'),
         h('td', null, identBadge(g.identity || r.default_identity) || '—',
           g.identity && !g.own_identity ? h('div', { class: 'muted small' }, tr('跟著節點', 'from the node')) : null),
-        h('td', null, !g.present ? badge(tr('不在', 'absent'), 'danger')
-          : g.service ? [badge(tr('保留給服務', 'kept for a service'), 'warn'), h('div', { class: 'muted small' }, g.service)]
-            : tr(`${holders} 人`, `${holders} ${holders === 1 ? 'person' : 'people'}`)),
+        h('td', null, g.present ? tr(`${holders} 人`, `${holders} ${holders === 1 ? 'person' : 'people'}`) : badge(tr('不在', 'absent'), 'danger')),
         h('td', { class: 'actions' }, g.may_edit ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
-          title: tr(`GPU ${g.index} 的設定`, `Settings of GPU ${g.index}`), columns: 1,
-          fields: [
-            { name: 'identity', label: tr('身分', 'Identity'), type: 'select', value: g.own_identity && g.identity ? String(g.identity.id) : '',
-              options: [['', tr('跟著節點', 'follow the node')], ...idents.identities.filter((i) => orgAdminHere || i.member).map((i) => [String(i.id), identName(i)])], wide: true },
-            { name: 'service', label: tr('保留給服務', 'Keep for a service'), value: g.service || '', wide: true, placeholder: tr('例：泰雅 ASR、客語 ASR', 'e.g. Atayal ASR, Hakka ASR'),
-              hint: tr('填了就不給任何人的容器、也不能申請，寫上在上面跑的服務；留空表示照節點的模式給出去。已經核准、還沒結束的申請要先釋出',
-                'When filled in, no one\'s container gets it and it cannot be asked for; say which service runs on it. Empty: given out as the node\'s mode says. An approved request that has not ended has to be released first') },
-          ],
-          onSubmit: (v) => act(() => api('PATCH', `/gpus/${g.id}`, { identity: v.identity ? Number(v.identity) : null, service: v.service.trim() || null }), tr('已儲存', 'Saved')),
-        }) }, tr('設定', 'Settings')) : null));
+          title: tr(`GPU ${g.index} 的身分`, `Identity of GPU ${g.index}`), columns: 1,
+          fields: [{ name: 'identity', label: tr('身分', 'Identity'), type: 'select', value: g.own_identity && g.identity ? String(g.identity.id) : '',
+            options: [['', tr('跟著節點', 'follow the node')], ...idents.identities.filter((i) => orgAdminHere || i.member).map((i) => [String(i.id), identName(i)])], wide: true }],
+          onSubmit: (v) => act(() => api('PATCH', `/gpus/${g.id}`, { identity: v.identity ? Number(v.identity) : null }), tr('已儲存', 'Saved')),
+        }) }, tr('身分', 'Identity')) : null));
     });
     out.push(panel(n.hostname, { flush: true, actions: edit,
       sub: [badge(GPU_MODE_SHORT[n.gpu_mode], 'accent'), ' ', identBadge(n.identity || r.default_identity), ' ',
@@ -4257,8 +4252,8 @@ async function teamGpus(t, admin) {
       gpuTimeline(n, sched)));
   }
   return h('div', { class: 'stack' },
-    h('p', { class: 'muted' }, tr('專案在專案頁申請 GPU；時間軸是未來 14 天，實線已核准、虛線等待審核。容器拿到哪些 GPU 由節點上的 code-server-hub 照這裡決定，GPU 被收回時容器在 5 分鐘後重啟。',
-      'Projects ask for GPUs on their project page. The timeline shows the next 14 days: solid approved, dashed pending. code-server-hub on each node gives containers the GPUs decided here; when GPUs are taken away the container restarts after 5 minutes.')),
+    h('p', { class: 'muted' }, tr('專案在專案頁申請 GPU，有審核權限的人也可以在專案頁直接分配（可以不設結束，例如給服務用）；時間軸是未來 14 天，實線已核准、虛線等待審核。容器拿到哪些 GPU 由節點上的 code-server-hub 照這裡決定，GPU 被收回時容器在 5 分鐘後重啟。',
+      'Projects ask for GPUs on their project page, where whoever approves can also allocate them directly (with no end, for a service say). The timeline shows the next 14 days: solid approved, dashed pending. code-server-hub on each node gives containers the GPUs decided here; when GPUs are taken away the container restarts after 5 minutes.')),
     ...out);
 }
 
@@ -4272,7 +4267,7 @@ async function groupGpuPanel(g, t, manager) {
     h('td', null, badge(GPU_STATE[r.state][0], GPU_STATE[r.state][1]), r.reason ? h('div', { class: 'muted small' }, r.reason) : null),
     h('td', { class: 'pre-wrap' }, r.purpose || '—', h('div', { class: 'muted small' }, r.requested_by || '')),
     h('td', { class: 'actions' },
-      manager && (r.state === 'active' || r.state === 'scheduled') && !r.extension ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
+      manager && (r.state === 'active' || r.state === 'scheduled') && !r.extension && r.end_at != null ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
         title: tr('申請延長', 'Ask to extend'), columns: 1, submitText: tr('送出', 'Send'),
         fields: [{ name: 'end', label: tr('新的結束時間', 'New end'), type: 'datetime-local', value: localInput(r.end_at + 86400), required: true, wide: true }],
         onSubmit: (v) => act(() => api('POST', `/gpu-requests/${r.id}/extend`, { end_at: fromLocal(v.end) }), tr('已送出', 'Sent')),
@@ -4283,13 +4278,16 @@ async function groupGpuPanel(g, t, manager) {
         message: tr('這幾張 GPU 會立刻還給大家；正在用的容器在寬限時間後重啟。', 'The GPUs go back at once; containers using them restart after a grace period.'),
         onConfirm: () => act(() => api('POST', `/gpu-requests/${r.id}/release`, {}), tr('已釋出', 'Released')),
       }) }, tr('釋出', 'Release')) : null)));
-  const ask = manager ? h('button', { class: 'primary', type: 'button', onclick: () => gpuAskDialog(g, t) }, tr('申請 GPU', 'Ask for GPUs')) : null;
+  // Whoever approves gives GPUs at once instead of asking themselves (DESIGN §11.2).
+  const ask = can(t, 'gpus.approve') ? h('button', { class: 'primary', type: 'button', onclick: () => gpuAskDialog(g, t, true) }, tr('分配 GPU', 'Allocate GPUs'))
+    : manager ? h('button', { class: 'primary', type: 'button', onclick: () => gpuAskDialog(g, t, false) }, tr('申請 GPU', 'Ask for GPUs')) : null;
   if (!rows.length && !ask) return null;
   return panel('GPU', { flush: true, actions: ask, sub: tr('專案申請的 GPU：使用中時專案裡符合身分的成員都拿得到', 'GPUs the project asked for: while active, every member whose identities fit gets them') },
     table([tr('節點與 GPU', 'Node and GPUs'), tr('時段', 'Time'), tr('狀態', 'State'), tr('用途', 'Purpose'), ''], rows, tr('還沒有申請。', 'No requests yet.')));
 }
 
-async function gpuAskDialog(g, t) {
+/** Asking for GPUs; with `allocate`, giving them at once, with no end if left empty. */
+async function gpuAskDialog(g, t, allocate) {
   const r = await api('GET', `/teams/${t.id}/nodes`);
   const nodes = r.nodes.filter((n) => n.gpus.some((x) => x.present));
   if (!nodes.length) return toast(tr('沒有你拿得到的 GPU 節點', 'There is no GPU node for you'), 'error');
@@ -4297,12 +4295,16 @@ async function gpuAskDialog(g, t) {
   const nodeSel = h('select', { name: 'node' }, nodes.map((n) => h('option', { value: n.id }, n.hostname)));
   const boxes = h('div', { class: 'chips' });
   const busy = h('div', { class: 'muted small' });
+  const shared = h('p', { class: 'notice warn' });
   const draw = async () => {
     const n = nodes.find((x) => String(x.id) === nodeSel.value);
-    // One kept for a service is shown, so nobody wonders where it went, but cannot be picked.
-    boxes.replaceChildren(...n.gpus.filter((x) => x.present).map((x) => h('label', { class: 'check', title: x.service || null },
-      h('input', { type: 'checkbox', name: 'gpu', value: x.id, disabled: !!x.service }),
-      h('span', null, `GPU ${x.index}`, h('small', null, x.service ? tr(' · 保留給服務', ' · kept for a service') : `${x.model || ''}${x.identity ? ' · ' + identName(x.identity) : ''}`)))));
+    // On a shared node everybody keeps the GPUs anyway (§11.1); say so before it surprises.
+    shared.hidden = !(allocate && n.gpu_mode === 'shared');
+    shared.textContent = tr(`${n.hostname} 是「共用」模式，分配了其他人也照樣拿得到；要只給這個專案，先在 GPU 分頁把節點改成「混合」。`,
+      `${n.hostname} is shared: everybody else keeps these GPUs too. To give them to this project alone, set the node to mixed on the GPU tab first.`);
+    boxes.replaceChildren(...n.gpus.filter((x) => x.present).map((x) => h('label', { class: 'check' },
+      h('input', { type: 'checkbox', name: 'gpu', value: x.id }),
+      h('span', null, `GPU ${x.index}`, h('small', null, `${x.model || ''}${x.identity ? ' · ' + identName(x.identity) : ''}`)))));
     const s = await api('GET', `/nodes/${n.id}/schedule`).catch(() => null);
     busy.replaceChildren(s && s.requests.length ? tr('已經有的申請：', 'Already asked for: ') : '',
       ...(s ? s.requests.map((x) => h('div', null, `GPU ${x.gpus.map((y) => y.index).join(',')} · ${gpuWhen(x)}${x.state === 'pending' ? ' · ' + tr('等待審核', 'pending') : ''}`)) : []));
@@ -4311,29 +4313,33 @@ async function gpuAskDialog(g, t) {
   await draw();
   const fields = [
     { name: 'start', label: tr('開始', 'Start'), type: 'datetime-local', value: localInput(now), required: true },
-    { name: 'end', label: tr('結束', 'End'), type: 'datetime-local', value: localInput(now + 86400), required: true,
-      hint: tr(`最長 ${r.max_days} 天`, `at most ${r.max_days} days`) },
+    allocate
+      ? { name: 'end', label: tr('結束', 'End'), type: 'datetime-local', value: '', hint: tr('留空表示不設結束，例如給服務用', 'Empty: no end, for a service say') }
+      : { name: 'end', label: tr('結束', 'End'), type: 'datetime-local', value: localInput(now + 86400), required: true,
+        hint: tr(`最長 ${r.max_days} 天`, `at most ${r.max_days} days`) },
     { name: 'purpose', label: tr('用途', 'Purpose'), type: 'textarea', rows: 2, wide: true, placeholder: tr('例：ASR 模型訓練', 'e.g. training an ASR model') },
   ];
   let dlg;
   const form = makeForm({
-    fields, submitText: tr('送出申請', 'Send'),
+    fields, submitText: allocate ? tr('分配', 'Allocate') : tr('送出申請', 'Send'),
     cancel: h('button', { type: 'button', onclick: () => dlg.close() }, tr('取消', 'Cancel')),
     onSubmit: async (v, f) => {
       const gpus = [...f.querySelectorAll('input[name=gpu]:checked')].map((x) => Number(x.value));
       if (!gpus.length) throw new Error(tr('至少選一張 GPU', 'Pick at least one GPU'));
       const res = await api('POST', `/groups/${g.id}/gpu-requests`, {
-        node: Number(nodeSel.value), gpus, start_at: fromLocal(v.start), end_at: fromLocal(v.end), purpose: v.purpose,
+        node: Number(nodeSel.value), gpus, start_at: fromLocal(v.start), end_at: v.end ? fromLocal(v.end) : null, purpose: v.purpose, allocate,
       });
       dlg.close();
-      toast(res.status === 'approved' ? tr('已自動核准', 'Approved on its own') : tr('已送出，等待審核', 'Sent; waiting for approval'));
+      toast(allocate ? tr('已分配', 'Allocated') : res.status === 'approved' ? tr('已自動核准', 'Approved on its own') : tr('已送出，等待審核', 'Sent; waiting for approval'));
       await refresh();
     },
   });
   // Where first, then when and why.
-  form.prepend(h('div', { class: 'stack' }, h('label', { class: 'field wide' }, h('span', null, tr('節點', 'Node')), nodeSel),
-    h('div', { class: 'field wide' }, h('span', null, 'GPU'), boxes), busy));
-  dlg = openDialog(tr(`${groupLabel(g)} 申請 GPU`, `GPUs for ${groupLabel(g)}`), form);
+  form.prepend(h('div', { class: 'stack' },
+    allocate ? h('p', { class: 'muted' }, tr('直接生效，不用審核，也不受天數上限限制。', 'In force at once: no approval, and no limit on days.')) : null,
+    h('label', { class: 'field wide' }, h('span', null, tr('節點', 'Node')), nodeSel),
+    h('div', { class: 'field wide' }, h('span', null, 'GPU'), boxes), busy, shared));
+  dlg = openDialog(allocate ? tr(`分配 GPU 給 ${groupLabel(g)}`, `Allocate GPUs to ${groupLabel(g)}`) : tr(`${groupLabel(g)} 申請 GPU`, `GPUs for ${groupLabel(g)}`), form);
 }
 
 // ---- machines: docker / sudo per machine (DESIGN §2.8) -----------------------------------

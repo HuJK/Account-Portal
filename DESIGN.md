@@ -2068,7 +2068,6 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 | `reserved` | 沒人拿得到，只有申請的專案能用 | 全面改成申請制 |
 
 - 從 `shared` 切到 `mixed`，只要還沒有生效中的申請，就沒有人會少掉 GPU。
-- **保留給服務**（v0.27）：單張 GPU 可以保留給在節點上跑的服務（例如用 docker 跑的 ASR、TTS），並寫上是什麼服務。保留的 GPU 不放進節點的 `AccessPlan`，所以不管節點是什麼模式、agent 是哪一版，都不會給任何人的容器；它也不能申請，待審的申請不會被核准。那張 GPU 上有已核准、還沒結束的申請時不能保留，要先釋出或等它結束。誰能設定和單張 GPU 的身分相同。
 - **誰能改**（模式、節點的身分、單張 GPU 的身分）：org admin，以及節點所屬 team 裡有那個身分的 team admin。
   - 單張 GPU：team admin 要有這張 GPU 目前的身分；沒有身分的 GPU，那個 team 的 team admin 都可以改。
   - 整台節點的設定（模式、節點的身分）：team admin 要看得到這台節點上的每一張 GPU，因為改了會影響全部。
@@ -2086,6 +2085,11 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 - **延長**：申請把結束時間往後延，存成一筆指向原申請的待審申請（`extends`），照新申請審核；核准時把原申請的結束時間往後移，再刪掉這筆。核准之前原本的結束時間不變。
 - **審核**：新權限 `gpus.approve`（§3.1）。team admin 預設有，也可以綁給審核員或另外建的角色。審核的人也要符合 GPU 的身分才看得到那筆申請（§2.11）。team 可以設定自動核准的門檻（最多幾張、最多幾天），預設關閉，全部要有人核准；延長也照同一個門檻。
 - **誰拿得到**：申請使用中時，這個專案群組裡符合那張 GPU 身分的成員。同一個專案的成員共用這幾張 GPU，專案裡怎麼分由他們自己協調。
+- **分配**（v0.27）：有 `gpus.approve` 的人可以在專案頁直接把 GPU 分配給專案：當場生效，不用審核，也不受天數上限限制；結束時間可以不填，表示不設結束。
+  - 服務用的 GPU 就這樣給：在節點上跑的服務（例如用 docker 跑的 ASR、TTS）歸一個專案（例如 lab-admin），把它用的 GPU 分配給那個專案、不設結束。專案的成員管服務，容器裡也拿得到這幾張。
+  - 節點要是 `mixed` 或 `reserved`，其他人才拿不到；`shared` 下大家照樣拿得到（§11.1），網頁分配時會提醒。
+  - 不設結束的分配不能延長，要收回就釋出；釋出前專案不能刪。
+  - 資料庫裡存成 9999-12-31 23:59:59 UTC（`end_at` = 253402300799）：重疊檢查、提醒、各版 agent 都把它當成不會到的結束時間；API 上是 `null`。
 - **刪專案群組**：還有未結束的已核准申請時拒絕（§2.5）。
 - **專案頁**只列看得到的 GPU 上的申請。
 
@@ -2153,12 +2157,13 @@ GET    /teams/{team}/nodes                       # 看得到的節點：{nodes: 
                                                  #   gpus: [{id, uuid, index, model, memory_mb, present, identity, own_identity, may_edit}]}],
                                                  #   max_days, auto: {gpus, days} | null}
 PATCH  /nodes/{n}                                # {gpu_mode?, identity?}：org admin，或看得到整台節點的 team admin（§11.1）
-PATCH  /gpus/{g}                                 # {identity?, service?}：org admin，或有這張 GPU 身分的 team admin；identity null = 跟著節點；service = 保留給哪個服務，null = 不保留
+PATCH  /gpus/{g}                                 # {identity}：org admin，或有這張 GPU 身分的 team admin；null = 跟著節點
 GET    /nodes/{n}/schedule?from=&to=             # {from, to, requests: [...], now: {username: [uuid]}}：預設現在起 14 天；看得到的
 PUT    /teams/{team}/gpu-settings                # {max_days?, auto?: {gpus, days} | null}：team admin
-GET    /groups/{g}/gpu-requests                  # 這個專案的申請：[{id, node, group, gpus: [{id, index}], start_at, end_at, purpose,
+GET    /groups/{g}/gpu-requests                  # 這個專案的申請：[{id, node, group, gpus: [{id, index}], start_at, end_at（null：不設結束）, purpose,
                                                  #   status, state: pending|scheduled|active|ended|rejected|withdrawn|released, extension?}]
-POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose}：專案的 owner、admin；回傳 status
+POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose, allocate?}：專案的 owner、admin；回傳 status
+                                                 #   allocate = 分配（gpus.approve）：直接核准、不限天數，end_at 可以是 null（不設結束）
 POST   /gpu-requests/{r}/extend                  # {end_at}：建一筆延長申請
 POST   /gpu-requests/{r}/approve                 # gpus.approve
 POST   /gpu-requests/{r}/reject                  # {reason?}
@@ -2179,8 +2184,7 @@ CREATE TABLE nodes (id INTEGER PRIMARY KEY,
 CREATE TABLE gpus (id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
                    uuid TEXT NOT NULL UNIQUE, idx INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '',
                    memory_mb INTEGER NOT NULL DEFAULT 0, present INTEGER NOT NULL DEFAULT 1,
-                   identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT,   -- NULL：跟著節點
-                   service TEXT) STRICT;                                   -- 保留給哪個服務；NULL：照節點的模式給
+                   identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;   -- NULL：跟著節點
 CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,
                            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
                            group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,  -- 未結束的由 service 擋

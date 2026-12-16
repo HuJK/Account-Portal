@@ -44,8 +44,11 @@ pub struct NewGpuRequest {
     pub node: NodeId,
     pub gpus: Vec<GpuId>,
     pub start_at: i64,
-    pub end_at: i64,
+    /// None: no end, only with `allocate`.
+    pub end_at: Option<i64>,
     pub purpose: String,
+    /// Given by whoever approves, approved on the spot and as long as they like (§11.2).
+    pub allocate: bool,
 }
 
 /// A request with what a page needs to show it.
@@ -168,9 +171,7 @@ impl GpuService {
                 .store
                 .gpus_of_node(node.id)?
                 .into_iter()
-                // One kept for a service is nobody's: not in the plan at all, so that agents
-                // of any version leave it alone (§11.1).
-                .filter(|g| g.present && g.service.is_none())
+                .filter(|g| g.present)
                 .collect();
             let uuid: BTreeMap<GpuId, String> = gpus.iter().map(|g| (g.id, g.uuid.clone())).collect();
             for g in &gpus {
@@ -326,16 +327,9 @@ impl GpuService {
         Self::node(cx, actor, id)
     }
 
-    /// One GPU's identity (`Some(None)`: follow the node) and whether it is kept for a
-    /// service (`Some(None)`: not any more): the org admin, or a team admin whose identities
-    /// fit the GPU. A GPU with an approved request that has not ended cannot be kept.
-    pub fn set_gpu(
-        cx: &mut Cx<'_>,
-        actor: &Actor,
-        id: GpuId,
-        identity: Option<Option<IdentityId>>,
-        service: Option<Option<String>>,
-    ) -> Result<()> {
+    /// The identity of one GPU (`None`: follow the node): the org admin, or a team admin
+    /// whose identities fit the GPU.
+    pub fn set_gpu(cx: &mut Cx<'_>, actor: &Actor, id: GpuId, identity: Option<IdentityId>) -> Result<()> {
         let gpu = cx.store.gpu_get(id)?;
         let view = Self::node(cx, actor, gpu.node)?;
         let Some(g) = view.gpus.iter().find(|g| g.gpu.id == id) else {
@@ -345,37 +339,14 @@ impl GpuService {
             return Err(DomainError::Forbidden);
         }
         let scope = Self::scope_of(cx, &view.node)?;
-        if let Some(identity) = identity {
-            Self::check_target(cx, actor, scope, identity)?;
-            cx.store.gpu_set_identity(id, identity)?;
-        }
-        let service = match service {
-            None => gpu.service.clone(),
-            Some(s) => {
-                let s = s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-                if let Some(text) = &s {
-                    check_text("service", text, 200)?;
-                    if gpu.service.is_none() {
-                        let live = Self::clashes(cx, gpu.node, &[id], cx.now, i64::MAX, None)?;
-                        if !live.is_empty() {
-                            return conflict(format!(
-                                "approved for a project first: {}; release or wait for it",
-                                Self::clash_text(cx, &live)?
-                            ));
-                        }
-                    }
-                }
-                cx.store.gpu_set_service(id, s.as_deref())?;
-                s
-            }
-        };
-        let now = cx.store.gpu_get(id)?;
+        Self::check_target(cx, actor, scope, identity)?;
+        cx.store.gpu_set_identity(id, identity)?;
         cx.audit(
             actor,
             AuditScope::Team(scope),
             "gpu.update",
             format!("node:{}/gpu:{}", view.node.hostname, gpu.index),
-            json!({ "uuid": gpu.uuid, "identity": now.identity.map(|i| i.0), "service": service }),
+            json!({ "uuid": gpu.uuid, "identity": identity.map(|i| i.0) }),
         )
     }
 
@@ -426,14 +397,24 @@ impl GpuService {
                 .iter()
                 .map(|g| cx.store.gpu_get(*g).map(|g| g.index.to_string()))
                 .collect::<Result<_>>()?;
-            out.push(format!("GPU {} from {} to {}", idx.join(","), r.start_at, r.end_at));
+            out.push(if r.forever() {
+                format!("GPU {} from {} with no end", idx.join(","), r.start_at)
+            } else {
+                format!("GPU {} from {} to {}", idx.join(","), r.start_at, r.end_at)
+            });
         }
         Ok(out.join("; "))
     }
 
+    /// A project asks for GPUs; or, with `allocate`, whoever approves gives them to it at once,
+    /// for as long as they like or with no end (a service's GPUs, say).
     pub fn request(cx: &mut Cx<'_>, actor: &Actor, group: GroupId, new: NewGpuRequest) -> Result<GpuRequest> {
         let (g, scope) = Self::group(cx, actor, group)?;
-        Self::manage(actor, scope, g.id)?;
+        if new.allocate {
+            authorize(actor, Action::ApproveGpus(scope))?;
+        } else {
+            Self::manage(actor, scope, g.id)?;
+        }
         if !matches!(g.kind, GroupKind::Normal { .. }) || g.status != GroupStatus::Active {
             return invalid("GPUs are asked for by a project group");
         }
@@ -449,9 +430,6 @@ impl GpuService {
             if !v.gpu.present {
                 return conflict(format!("GPU {} is not on {} any more", v.gpu.index, view.node.hostname));
             }
-            if let Some(s) = &v.gpu.service {
-                return conflict(format!("GPU {} is kept for a service ({s})", v.gpu.index));
-            }
             if !gpus.contains(id) {
                 gpus.push(*id);
             }
@@ -466,13 +444,19 @@ impl GpuService {
         } else {
             new.start_at.max(cx.now)
         };
-        if new.end_at <= start {
+        let end = match new.end_at {
+            Some(e) if e >= GpuRequest::FOREVER => return invalid("the end is too far away; leave it out for no end"),
+            Some(e) => e,
+            None if new.allocate => GpuRequest::FOREVER,
+            None => return invalid("a request needs an end"),
+        };
+        if end <= start {
             return invalid("the end has to be after the start");
         }
-        if new.end_at - start > i64::from(team.gpu_max_days) * DAY {
+        if !new.allocate && end - start > i64::from(team.gpu_max_days) * DAY {
             return invalid(format!("a request is at most {} days long", team.gpu_max_days));
         }
-        let clashes = Self::clashes(cx, view.node.id, &gpus, start, new.end_at, None)?;
+        let clashes = Self::clashes(cx, view.node.id, &gpus, start, end, None)?;
         if !clashes.is_empty() {
             return conflict(format!("taken in that time: {}", Self::clash_text(cx, &clashes)?));
         }
@@ -483,15 +467,19 @@ impl GpuService {
             node: view.node.id,
             gpus,
             start_at: start,
-            end_at: new.end_at,
+            end_at: end,
             purpose: new.purpose.trim().to_string(),
-            status: GpuRequestStatus::Pending,
+            status: if new.allocate {
+                GpuRequestStatus::Approved
+            } else {
+                GpuRequestStatus::Pending
+            },
             extends: None,
             requested_by: actor.account_id,
-            decided_by: None,
+            decided_by: if new.allocate { actor.account_id } else { None },
             reason: String::new(),
             created_at: cx.now,
-            decided_at: None,
+            decided_at: new.allocate.then_some(cx.now),
             released_at: None,
             told: 0,
         };
@@ -499,11 +487,19 @@ impl GpuService {
         cx.audit(
             actor,
             AuditScope::Team(scope),
-            "gpu.request",
+            if new.allocate { "gpu.allocate" } else { "gpu.request" },
             format!("group:{}/node:{}", g.name.as_str(), view.node.hostname),
             json!({ "request": r.id.0, "gpus": r.gpus.iter().map(|g| g.0).collect::<Vec<_>>(),
-                    "start_at": r.start_at, "end_at": r.end_at }),
+                    "start_at": r.start_at, "end_at": (!r.forever()).then_some(r.end_at) }),
         )?;
+        if new.allocate {
+            let by = actor
+                .account_id
+                .map(|a| cx.store.account_get(a).map(|a| a.login))
+                .transpose()?;
+            Self::tell(cx, Some(actor), &r, "gpu.allocated", json!({ "by": by }))?;
+            return Ok(r);
+        }
         Self::maybe_auto(cx, &team, r)
     }
 
@@ -530,6 +526,9 @@ impl GpuService {
         Self::visible_request(cx, actor, &r)?;
         if r.extends.is_some() || !r.live(cx.now) {
             return conflict("only an approved request that has not ended can be extended");
+        }
+        if r.forever() {
+            return conflict("it has no end to move");
         }
         if end_at <= r.end_at {
             return invalid("the new end has to be later than the current one");
@@ -603,9 +602,6 @@ impl GpuService {
             let gpu = cx.store.gpu_get(*g)?;
             if !gpu.present || gpu.node != r.node {
                 return conflict(format!("GPU {} is not on the node any more", gpu.index));
-            }
-            if let Some(s) = &gpu.service {
-                return conflict(format!("GPU {} is kept for a service ({s})", gpu.index));
             }
         }
         let kept = match r.extends {
@@ -866,7 +862,7 @@ impl GpuService {
             idx.push(cx.store.gpu_get(*g)?.index);
         }
         let mut data = json!({ "group": label(&group), "host": node.hostname, "gpus": idx,
-                               "start_at": r.start_at, "end_at": r.end_at });
+                               "start_at": r.start_at, "end_at": (!r.forever()).then_some(r.end_at) });
         if let (Some(d), Some(e)) = (data.as_object_mut(), extra.as_object()) {
             d.extend(e.clone());
         }

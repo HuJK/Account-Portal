@@ -659,9 +659,6 @@ pub struct Gpu {
     pub present: bool,
     /// Its own identity; `None`: the node's.
     pub identity: Option<IdentityId>,
-    /// Kept for a service (what runs on it): given to nobody and not to be asked for
-    /// (DESIGN §11.1). `None`: given out as the node's mode says.
-    pub service: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -704,6 +701,7 @@ pub struct GpuRequest {
     pub node: NodeId,
     pub gpus: Vec<GpuId>,
     pub start_at: i64,
+    /// [`GpuRequest::FOREVER`]: an allocation with no end.
     pub end_at: i64,
     pub purpose: String,
     pub status: GpuRequestStatus,
@@ -720,6 +718,15 @@ pub struct GpuRequest {
 }
 
 impl GpuRequest {
+    /// The end of an allocation that has none (DESIGN §11.2): 9999-12-31 23:59:59 UTC. A real
+    /// time rather than NULL, so that every overlap check, the agents of any version and the
+    /// reminders treat it as an end that never comes; the API says `null`.
+    pub const FOREVER: i64 = 253_402_300_799;
+
+    pub fn forever(&self) -> bool {
+        self.end_at >= Self::FOREVER
+    }
+
     /// Approved and running at `t`.
     pub fn active(&self, t: i64) -> bool {
         self.status == GpuRequestStatus::Approved && self.start_at <= t && t < self.end_at

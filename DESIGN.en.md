@@ -2349,7 +2349,6 @@ Projects ask for the GPUs of compute nodes and use them for a set time. The port
 | `reserved` | nobody; only projects that asked get GPUs | requests only |
 
 - Going from `shared` to `mixed` takes no GPU from anybody as long as no request is active.
-- **Kept for a service** (v0.27): a single GPU can be kept for a service that runs on the node (an ASR or a TTS in docker, say), with a note of which. A kept GPU is left out of the node's `AccessPlan`, so whatever the node's mode and whichever version its agent is, nobody's container gets it; it cannot be asked for either, and pending requests for it are not approved. While an approved request that has not ended is on it, it cannot be kept: release it or wait for it to end. Who may set it is the same as for a single GPU's identity.
 - **Who may change them** (the mode, the node's identity, a single GPU's identity): the org admin, and team admins of the node's team who hold that identity.
   - A single GPU: the team admin must hold the GPU's current identity; a GPU with no identity can be changed by any team admin of that team.
   - A whole node (mode, the node's identity): the team admin must be able to see every GPU on the node, since the change touches all of them.
@@ -2367,6 +2366,11 @@ Projects ask for the GPUs of compute nodes and use them for a set time. The port
 - **Extending**: asking to move the end later is a pending request pointing at the original (`extends`), reviewed like a new one; approving moves the original's end and drops the extension. Until then the old end stands.
 - **Approval**: a new permission, `gpus.approve` (§3.1). Team admins have it; it can be bound to reviewers or a role of its own. A reviewer must fit the GPUs' identity to see the request at all (§2.11). A team can let requests up to a threshold (at most so many GPUs for so many days) through on their own; it is off by default, so every request needs somebody to approve it. Extensions go by the same threshold.
 - **Who gets them**: while a request is active, the members of its project group who fit each GPU's identity. A project's members share its GPUs and work out among themselves who uses which.
+- **Allocating** (v0.27): whoever has `gpus.approve` can give GPUs to a project straight from its page: in force at once, with no approval and no limit on days; the end may be left out, for no end.
+  - That is how a service gets its GPUs: a service running on the node (an ASR or a TTS in docker, say) belongs to a project (lab-admin, say), and the GPUs it uses are allocated to that project with no end. The project's members look after the service, and their containers get those GPUs too.
+  - Nobody else gets them only on a `mixed` or `reserved` node; on a `shared` one everybody keeps them (§11.1), and the page says so when allocating.
+  - An allocation with no end cannot be extended; to take it back, release it. Until then the project cannot be deleted.
+  - The database stores 9999-12-31 23:59:59 UTC (`end_at` = 253402300799): overlap checks, reminders and agents of any version take it as an end that never comes; the API says `null`.
 - **Deleting the project group**: refused while it has approved requests that have not ended (§2.5).
 - **The project page** lists only the requests on GPUs the viewer may see.
 
@@ -2434,12 +2438,13 @@ GET    /teams/{team}/nodes                       # the nodes one may see: {nodes
                                                  #   gpus: [{id, uuid, index, model, memory_mb, present, identity, own_identity, may_edit}]}],
                                                  #   max_days, auto: {gpus, days} | null}
 PATCH  /nodes/{n}                                # {gpu_mode?, identity?}: org admin, or a team admin who sees the whole node (§11.1)
-PATCH  /gpus/{g}                                 # {identity?, service?}: org admin, or a team admin who holds the GPU's identity; identity null = follow the node; service = the service it is kept for, null = not kept
+PATCH  /gpus/{g}                                 # {identity}: org admin, or a team admin who holds the GPU's identity; null = follow the node
 GET    /nodes/{n}/schedule?from=&to=             # {from, to, requests: [...], now: {username: [uuid]}}: now and 14 days on by default; what one may see
 PUT    /teams/{team}/gpu-settings                # {max_days?, auto?: {gpus, days} | null}: team admin
-GET    /groups/{g}/gpu-requests                  # the project's requests: [{id, node, group, gpus: [{id, index}], start_at, end_at, purpose,
+GET    /groups/{g}/gpu-requests                  # the project's requests: [{id, node, group, gpus: [{id, index}], start_at, end_at (null: no end), purpose,
                                                  #   status, state: pending|scheduled|active|ended|rejected|withdrawn|released, extension?}]
-POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose}: the project's owner, admins; answers its status
+POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose, allocate?}: the project's owner, admins; answers its status
+                                                 #   allocate = allocating (gpus.approve): approved at once, no day limit, end_at may be null (no end)
 POST   /gpu-requests/{r}/extend                  # {end_at}: makes a request to extend
 POST   /gpu-requests/{r}/approve                 # gpus.approve
 POST   /gpu-requests/{r}/reject                  # {reason?}
@@ -2460,8 +2465,7 @@ CREATE TABLE nodes (id INTEGER PRIMARY KEY,
 CREATE TABLE gpus (id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
                    uuid TEXT NOT NULL UNIQUE, idx INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '',
                    memory_mb INTEGER NOT NULL DEFAULT 0, present INTEGER NOT NULL DEFAULT 1,
-                   identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT,   -- NULL: follow the node
-                   service TEXT) STRICT;                                   -- the service it is kept for; NULL: as the node's mode says
+                   identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;   -- NULL: follow the node
 CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,
                            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
                            group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,  -- live ones block in the service
