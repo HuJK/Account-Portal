@@ -2375,8 +2375,8 @@ impl Store for SqliteStore<'_> {
     }
     fn node_update(&mut self, n: &Node) -> Result<()> {
         self.exec_one(
-            "UPDATE nodes SET gpu_mode = ?2, identity_id = ?3 WHERE id = ?1",
-            params![n.id.0, n.gpu_mode.as_str(), n.identity.map(|i| i.0)],
+            "UPDATE nodes SET identity_id = ?2 WHERE id = ?1",
+            params![n.id.0, n.identity.map(|i| i.0)],
             "node",
             n.id.0,
         )
@@ -2465,7 +2465,7 @@ impl Store for SqliteStore<'_> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 r.team_id.0,
-                r.group.0,
+                r.group.map(|g| g.0),
                 r.node.0,
                 gpu_ids(&r.gpus),
                 r.start_at,
@@ -2545,6 +2545,34 @@ impl Store for SqliteStore<'_> {
             ),
             [to],
             gpu_request,
+        )
+    }
+    fn gpu_requests_of_everyone(&self, team: TeamId) -> Result<Vec<GpuRequest>> {
+        self.rows(
+            &format!(
+                "SELECT {GPU_REQUEST} FROM gpu_requests WHERE team_id = ?1 AND group_id IS NULL \
+                 ORDER BY start_at DESC, id DESC LIMIT 200"
+            ),
+            [team.0],
+            gpu_request,
+        )
+    }
+    fn gpu_requests_to_see(&self, now: i64) -> Result<Vec<GpuRequestId>> {
+        self.rows(
+            "SELECT id FROM gpu_requests WHERE status = 'approved' AND extends IS NULL \
+             AND ((start_at <= ?1 AND started_seen IS NULL) OR (end_at <= ?1 AND ended_seen IS NULL))",
+            [now],
+            |r| Ok(GpuRequestId(r.get(0)?)),
+        )
+    }
+    fn gpu_request_seen(&mut self, id: GpuRequestId, now: i64) -> Result<()> {
+        self.exec_one(
+            "UPDATE gpu_requests SET \
+             started_seen = CASE WHEN start_at <= ?2 THEN COALESCE(started_seen, ?2) END, \
+             ended_seen = CASE WHEN end_at <= ?2 THEN COALESCE(ended_seen, ?2) END WHERE id = ?1",
+            params![id.0, now],
+            "GPU request",
+            id.0,
         )
     }
 }
@@ -2629,7 +2657,7 @@ fn identity_request(r: &Row<'_>) -> rusqlite::Result<IdentityRequest> {
     })
 }
 
-const NODE: &str = "id, team_id, token_id, hostname, seen_at, gpu_mode, identity_id, own_host_groups";
+const NODE: &str = "id, team_id, token_id, hostname, seen_at, identity_id, own_host_groups";
 
 fn node(r: &Row<'_>) -> rusqlite::Result<Node> {
     Ok(Node {
@@ -2638,9 +2666,8 @@ fn node(r: &Row<'_>) -> rusqlite::Result<Node> {
         token_id: TokenId(r.get(2)?),
         hostname: r.get(3)?,
         seen_at: r.get(4)?,
-        gpu_mode: GpuMode::parse(&r.get::<_, String>(5)?).ok_or_else(|| corrupt("gpu_mode"))?,
-        identity: r.get::<_, Option<i64>>(6)?.map(IdentityId),
-        own_host_groups: r.get(7)?,
+        identity: r.get::<_, Option<i64>>(5)?.map(IdentityId),
+        own_host_groups: r.get(6)?,
     })
 }
 
@@ -2671,7 +2698,7 @@ fn gpu_request(r: &Row<'_>) -> rusqlite::Result<GpuRequest> {
     Ok(GpuRequest {
         id: GpuRequestId(r.get(0)?),
         team_id: TeamId(r.get(1)?),
-        group: GroupId(r.get(2)?),
+        group: r.get::<_, Option<i64>>(2)?.map(GroupId),
         node: NodeId(r.get(3)?),
         gpus: gpus.into_iter().map(GpuId).collect(),
         start_at: r.get(5)?,

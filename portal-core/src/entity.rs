@@ -642,7 +642,6 @@ pub struct Node {
     pub token_id: TokenId,
     pub hostname: String,
     pub seen_at: Option<i64>,
-    pub gpu_mode: GpuMode,
     pub identity: Option<IdentityId>,
     /// docker / sudo of its own instead of the default (DESIGN §2.8).
     pub own_host_groups: bool,
@@ -694,10 +693,13 @@ impl GpuRequestStatus {
 }
 
 #[derive(Debug, Clone)]
+/// A claim (DESIGN §11.2): a holder has a node, some of its GPUs (none: logging in only), for
+/// a time. Asked for and approved, or allocated at once.
 pub struct GpuRequest {
     pub id: GpuRequestId,
     pub team_id: TeamId,
-    pub group: GroupId,
+    /// None: team-everyone, every user of the team.
+    pub group: Option<GroupId>,
     pub node: NodeId,
     pub gpus: Vec<GpuId>,
     pub start_at: i64,

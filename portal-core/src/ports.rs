@@ -523,4 +523,10 @@ pub trait Store {
     fn gpu_requests_pending(&self, team: TeamId) -> Result<Vec<GpuRequest>>;
     /// Approved requests with reminders still to send: ending before `to`, `told` below 3.
     fn gpu_requests_to_tell(&self, to: i64) -> Result<Vec<GpuRequest>>;
+    /// team-everyone's claims (§11.2).
+    fn gpu_requests_of_everyone(&self, team: TeamId) -> Result<Vec<GpuRequest>>;
+    /// Approved claims that started or ended by `now` and have not been noted as such.
+    fn gpu_requests_to_see(&self, now: i64) -> Result<Vec<GpuRequestId>>;
+    /// Notes what of it has started or ended by `now`; that moves the team's serial.
+    fn gpu_request_seen(&mut self, id: GpuRequestId, now: i64) -> Result<()>;
 }

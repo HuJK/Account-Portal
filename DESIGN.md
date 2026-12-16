@@ -49,7 +49,7 @@ Org ──< Team ──< User ──(1:1)── UserGroup（特殊 group）
 Resource（org_id / team_id / group_id，皆 nullable；kind='storage' 為資源池，§10）
 Storage ──< Volume ──< Volume ──< …       一棵樹；每個 Volume 歸屬同 team 的一個 Group
 Org ──< Identity（身分，§2.11）──< members / admins（皆為 Account）
-Team ──< Node ──< GPU（§11）；GPU 申請屬於專案群組
+Team ──< Node ──< GPU（§11）；佔用（§11.2）屬於專案群組、個人的 user group 或 team-everyone
 ```
 
 ### 2.3 Team ranges
@@ -92,7 +92,7 @@ Team ──< Node ──< GPU（§11）；GPU 申請屬於專案群組
 | 刪 org | 有 team 時拒絕（RESTRICT）；resource.org_id → NULL |
 | 刪 team | CASCADE 刪 users/groups/ranges/machine tokens；resource.team_id → NULL（group_id 隨 group 刪除一併 NULL）。UI 要求輸入 team 名確認 |
 | 刪 user | CASCADE 刪 user group、ssh keys、group memberships；group.owner → NULL；Account 不動。user group 名下還有未封存的存放區時拒絕（§10.6）；**NAS 上還有這個 uid 或 user group gid 的檔案時也拒絕**（v0.26）：uid 刪掉後會再分配給新使用者，新使用者會接手那些檔案，家目錄也一樣。uid 看有統計使用者的掛載點，gid 看有統計 user group 的掛載點，規則同下一列；但 uid 的檔案不論在哪都算，封存的存放區裡的也算，因為還原時擁有者不會改。資料要先搬走或改給別人才能刪；只是不讓他登入的話用鎖定。整批刪除時一個人被拒絕整批就停下，錯誤訊息帶上他的名字 |
-| 刪 group | 見不變量 7；memberships CASCADE；resource.group_id → NULL。名下還有未封存的存放區時拒絕（§10.6）；**NAS 上還有這個 gid 的檔案時也拒絕**（v0.26）：gid 刪掉後會再分配給新專案（取範圍內最小的空號），新專案會接手那些檔案。依據是掛載點最近一次回報的群組用量（§10.11，約每 5 分鐘一次），只看有統計專案群組的掛載點；封存的存放區在垃圾桶裡、誰都進不去，量到的大小（`trash_bytes`）從用量中扣掉，還沒量好的那個掛載點這次不檢查。錯誤訊息列出每個掛載點的用量與多久前讀的。還有未結束的已核准 GPU 申請時也拒絕（v0.27，§11.2） |
+| 刪 group | 見不變量 7；memberships CASCADE；resource.group_id → NULL。名下還有未封存的存放區時拒絕（§10.6）；**NAS 上還有這個 gid 的檔案時也拒絕**（v0.26）：gid 刪掉後會再分配給新專案（取範圍內最小的空號），新專案會接手那些檔案。依據是掛載點最近一次回報的群組用量（§10.11，約每 5 分鐘一次），只看有統計專案群組的掛載點；封存的存放區在垃圾桶裡、誰都進不去，量到的大小（`trash_bytes`）從用量中扣掉，還沒量好的那個掛載點這次不檢查。錯誤訊息列出每個掛載點的用量與多久前讀的。還有未結束的已核准佔用（伺服器、GPU）時也拒絕（v0.27，§11.2） |
 | 刪身分 | 還有資源（節點、GPU、掛載點）屬於它時拒絕；成員、身分 admin、身分申請 CASCADE（v0.27，§2.11） |
 | 刪 account | posix users 的 account_id → SET NULL（posix 帳號不消失，回到未認領狀態） |
 
@@ -289,7 +289,7 @@ GET    /teams/{team}                             # 多了 project_notes
 - **不通知自己做的事**：例如審核的人不會收到自己退回的通知。
 - 每則有已讀／未讀；點了就標為已讀並前往相關頁面，也可以全部標為已讀。每個帳號只保留最近 200 則。
 - 通知只在網頁內，還沒有寄 email（帳號已經有 email 欄位，之後可以接上）。
-- **身分與 GPU**（v0.27）：身分申請進那個身分的 admin 的待辦；GPU 申請進有 `gpus.approve`、而且符合那些 GPU 身分的人的待辦（§11.4）。`/me/todo` 的 kind 多了 `identity` 與 `gpu`。
+- **身分與 GPU**（v0.27）：身分申請進那個身分的 admin 的待辦；伺服器與 GPU 的申請進有 `gpus.approve`、而且看得到整筆的人的待辦，並列出重疊（§11.4）。`/me/todo` 的 kind 多了 `identity` 與 `gpu`。
 
 ```
 GET  /me/badges                                   # {unread, todo}：側邊欄的兩個數字
@@ -2046,52 +2046,56 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 
 ---
 
-## 11. 資源：運算節點與 GPU（v0.27）
+## 11. 資源：運算節點的伺服器與 GPU（v0.27，v0.28 改成佔用）
 
-運算節點上的 GPU 由專案申請、限時使用。portal 記錄每台節點有哪些 GPU，以及誰在什麼時段能用。portal 不碰容器：它把規則交給節點上的 `portal-agent`，agent 算出「現在每個人能用哪些 GPU」寫成本機檔案，由啟動容器的程式（code-server-hub）讀取並決定何時重啟容器。
+運算節點上有兩種資源：**伺服器**（能不能登入）與 **GPU**（開容器時看不看得到）。兩者都由「佔用」決定：專案群組、個人的 user group 或 team-everyone 佔用某台節點與其中幾張 GPU 一段時間，或不設結束；身分（§2.11）再檢查一次。portal 不碰容器：它把規則交給節點上的 `portal-agent`，agent 算出「現在每個人能用哪些 GPU」寫成本機檔案，由啟動容器的程式（code-server-hub）讀取並決定何時重啟容器；誰能登入哪台則隨帳號快照（§2.8）送到節點。
 
-### 11.1 節點與 GPU
+### 11.1 節點、GPU 與誰拿得到
 
 - **節點就是一個 machine token**（§6.1）：每台節點本來就有自己的 token，以主機名稱命名。token 第一次回報時建立節點（`nodes`），節點屬於 token 的 team。它歸哪個身分是 org 層的設定（§2.11）。
-- **同一台機器重新安裝**：新的 token 回報的主機名稱和 team 裡某個節點相同時，沿用那個節點（換上新 token），模式與身分設定都保留。
-- **新機器先回報、再同步**：`portal-agent report` 只回報主機名稱與 GPU，不同步任何東西。節點出現在 portal 之後，可以先設定身分（§2.11），再開始同步帳號，誰都不會在身分設好之前登入。
+- **新節點先給 team-everyone**（v0.28）：第一次回報時，team-everyone 不設結束地佔用它的伺服器與當時回報的所有 GPU，等於以前的預設 `shared`。要只給特定的人，就從 team-everyone 收回 GPU 或釋出伺服器（§11.2）。之後才出現的 GPU（例如換卡）沒有人佔用，要另外分配。
+- **同一台機器重新安裝**：新的 token 回報的主機名稱和 team 裡某個節點相同時，沿用那個節點（換上新 token），身分與佔用都保留。
+- **新機器先回報、再同步**：`portal-agent report` 只回報主機名稱與 GPU，不同步任何東西。節點出現在 portal 之後，可以先設定身分、調整佔用，再開始同步帳號，誰都不會在設好之前登入。
 - **主機列表**：team 的「主機」分頁列出所有節點與各自的 docker / sudo（§2.8）。
 - **agent 回報**（`POST /sync/v1/node`）：`portal-agent follow` 回報主機名稱與 `nvidia-smi` 看到的 GPU（UUID、編號、型號、記憶體）。有變化才送，另外每小時送一次當作心跳。`nvidia-smi` 失敗時不送，免得被當成一台沒有 GPU 的節點。
-- **GPU 以 UUID 認**：編號在重開機或換卡之後可能變，UUID 不會。網頁顯示編號。回報裡不見了的 GPU 標成「不在」，歷史申請保留。
+- **GPU 以 UUID 認**：編號在重開機或換卡之後可能變，UUID 不會。網頁顯示編號。回報裡不見了的 GPU 標成「不在」，歷史佔用保留。
+- **誰拿得到**（雙重檢查）：
+  - **登入節點**：是某筆生效中佔用的持有者成員（佔用這台的伺服器，或其中任何一張 GPU），**而且**符合節點的身分。
+  - **容器裡看到某張 GPU**：是佔用那張 GPU 的生效中佔用的持有者成員，**而且**符合那張 GPU 的身分（自己的，或跟著節點）。
+  - 持有者的成員：專案群組是它的成員；個人的 user group 就是那個人；team-everyone 是 team 裡每個人。
+  - 被鎖定的 user 什麼都沒有。不能登入的人帳號照樣同步，只是在那台被鎖住。
 - **身分**（§2.11）：節點可以屬於一個身分，底下的 GPU 預設跟著它；單張 GPU 也可以另外指定。
-- **模式**：每台節點一個，決定沒人申請的 GPU 給誰。
-
-| 模式 | 沒人申請的 GPU | 用途 |
-|---|---|---|
-| `shared`（新節點的預設） | 所有符合身分的人都拿得到 | 等於原本 code-server-hub 的 `"all"` |
-| `mixed` | 同上；但申請生效中的 GPU 在那段時間只給申請的專案 | 開始用申請時建議用這個 |
-| `reserved` | 沒人拿得到，只有申請的專案能用 | 全面改成申請制 |
-
-- 從 `shared` 切到 `mixed`，只要還沒有生效中的申請，就沒有人會少掉 GPU。
-- **誰能改**（模式、節點的身分、單張 GPU 的身分）：org admin，以及節點所屬 team 裡有那個身分的 team admin。
+- **看得到什麼**：節點與 GPU 照身分顯示，不符合身分的人看不到，team admin 也一樣（org admin 看得到全部）。一筆佔用只要看得到其中一張 GPU 就會顯示，只列看得到的那幾張；只佔伺服器的，要符合節點的身分。
+- **取代節點的模式**（v0.28）：原本每台節點的 `shared`／`mixed`／`reserved` 拿掉。遷移時 `shared` 與 `mixed` 變成 team-everyone 不設結束地佔用伺服器與全部 GPU，`reserved` 只佔伺服器；誰拿得到什麼都和遷移前一樣，容器不會因此重啟。
+- **誰能改身分**（節點的身分、單張 GPU 的身分）：org admin，以及節點所屬 team 裡有那個身分的 team admin。
   - 單張 GPU：team admin 要有這張 GPU 目前的身分；沒有身分的 GPU，那個 team 的 team admin 都可以改。
-  - 整台節點的設定（模式、節點的身分）：team admin 要看得到這台節點上的每一張 GPU，因為改了會影響全部。
+  - 節點的身分：team admin 要看得到這台節點上的每一張 GPU，因為改了會影響全部。
   - 改身分時，team admin 只能改成自己有的身分，或改成不限。改成自己沒有的身分，等於把它交給自己不在的身分，之後看不到也改不回來，這要由 org admin 做。
   - 型號、記憶體、UUID 是 agent 回報的，不能改。
   - 每次修改都記 audit。
 
-### 11.2 申請
+### 11.2 佔用：申請與分配
 
-- **屬於專案**：一筆申請是「某個專案群組、某台節點、哪幾張 GPU、從何時到何時、用途」。
-- **誰能申請**：專案群組的 owner 與 admin（以及 team admin）。申請人本人必須符合那幾張 GPU 的身分。
-- **時段**：可以從現在開始，也可以排在之後；開始時間早於現在 10 分鐘以內當作現在。長度上限由 team 設定（`gpu_max_days`，預設 14 天）。
-- **衝突**：同一張 GPU 上，已核准的申請時段不能重疊。待審的可以重疊，核准時重新檢查，先核准的贏。
-- **狀態**：待審 → 已核准（還沒開始，網頁上叫「已排定」）→ 使用中 → 已結束；另外有退回、撤回（待審時）、提前釋出（由專案的 owner 或 admin）。開始與結束是時間到了自動發生，不用有人操作；資料庫只存「已核准」，使用中、已結束由時間算出。
-- **延長**：申請把結束時間往後延，存成一筆指向原申請的待審申請（`extends`），照新申請審核；核准時把原申請的結束時間往後移，再刪掉這筆。核准之前原本的結束時間不變。
-- **審核**：新權限 `gpus.approve`（§3.1）。team admin 預設有，也可以綁給審核員或另外建的角色。審核的人也要符合 GPU 的身分才看得到那筆申請（§2.11）。team 可以設定自動核准的門檻（最多幾張、最多幾天），預設關閉，全部要有人核准；延長也照同一個門檻。
-- **誰拿得到**：申請使用中時，這個專案群組裡符合那張 GPU 身分的成員。同一個專案的成員共用這幾張 GPU，專案裡怎麼分由他們自己協調。
-- **分配**（v0.27）：有 `gpus.approve` 的人可以在專案頁直接把 GPU 分配給專案：當場生效，不用審核，也不受天數上限限制；結束時間可以不填，表示不設結束。
-  - 服務用的 GPU 就這樣給：在節點上跑的服務（例如用 docker 跑的 ASR、TTS）歸一個專案（例如 lab-admin），把它用的 GPU 分配給那個專案、不設結束。專案的成員管服務，容器裡也拿得到這幾張。
-  - 節點要是 `mixed` 或 `reserved`，其他人才拿不到；`shared` 下大家照樣拿得到（§11.1），網頁分配時會提醒。
-  - 不設結束的分配不能延長，要收回就釋出；釋出前專案不能刪。
+- **一筆佔用**：「持有者、某台節點、其中哪幾張 GPU（可以沒有，就是只登入）、從何時到何時（可以不設結束）、用途」。佔用 GPU 就一併佔用它的伺服器。
+- **持有者**有三種：
+  - **專案群組**：owner 與 admin（以及 team admin）申請。
+  - **個人的 user group**：給單一使用者自己用某張 GPU 或某台節點。本人可以申請；審核的人在使用者頁或他的 user group 頁分配。
+  - **team-everyone**：每個 team 一個，team 裡每個人都在裡面，不能加減人、不能刪，只能由審核的人分配。它佔用的就是大家共用的資源；要讓某張 GPU 只給特定專案，先從 team-everyone 收回。
+- **申請**：申請人必須符合那些 GPU（只登入時：節點）的身分。可以從現在開始，也可以排在之後；開始時間早於現在 10 分鐘以內當作現在。長度上限由 team 設定（`gpu_max_days`，預設 14 天）。
+- **分配**：有 `gpus.approve` 的人直接給專案、個人或 team-everyone：當場生效，不用審核，不受天數上限限制；結束時間可以不填，表示不設結束。
+  - 服務用的 GPU 就這樣給：在節點上跑的服務（例如用 docker 跑的 ASR、TTS）歸一個專案（例如 lab-admin），先從 team-everyone 收回那幾張，再分配給那個專案、不設結束。
   - 資料庫裡存成 9999-12-31 23:59:59 UTC（`end_at` = 253402300799）：重疊檢查、提醒、各版 agent 都把它當成不會到的結束時間；API 上是 `null`。
-- **刪專案群組**：還有未結束的已核准申請時拒絕（§2.5）。
-- **專案頁**只列看得到的 GPU 上的申請。
+- **重疊**：只看 GPU；伺服器大家本來就一起登入，不算。同一張 GPU 在重疊的時段可以有好幾個持有者：GPU 技術上沒有排他性，但通常會需要，所以交給審核的人決定。
+  - 申請時表單即時列出會重疊的佔用（哪個持有者、哪幾張、哪段時間）；待辦裡每筆申請也列出重疊與持有者的人數。
+  - 核准就是讓它們一起用，不會收回別人的。
+  - **自動核准只限沒有重疊的**：不然專案佔著 GPU 3 時，有人申請短期的 GPU 3 剛好符合門檻，就會自己通過、干擾原本的專案。和 team-everyone 重疊也算。
+- **收回 GPU**：審核的人把幾張 GPU 從一筆已核准的佔用拿掉，其餘照舊（例如從 team-everyone 收回 GPU 0、1）。已經開始的佔用在此刻結束、留在歷史裡，剩下的 GPU 從此刻起成為一筆新的佔用；還沒開始的直接改。只能收回自己看得到的 GPU；等著的延長申請一起取消。
+- **狀態**：待審 → 已核准（還沒開始，網頁上叫「已排定」）→ 使用中 → 已結束；另外有退回、撤回（待審時）、提前釋出（由持有者的管理者或審核的人；team-everyone 的只有審核的人）。開始與結束是時間到了自動發生，不用有人操作；資料庫只存「已核准」，使用中、已結束由時間算出。
+- **登入跟著時間變**：佔用開始或結束時，誰能登入跟著變。server 每分鐘把剛開始或剛結束的佔用記下（`started_seen`、`ended_seen`），帶動 team 的 serial，節點下一次同步就更新鎖定狀態。
+- **延長**：申請把結束時間往後延，存成一筆指向原佔用的待審申請（`extends`），照新申請審核；核准時把原佔用的結束時間往後移，再刪掉這筆。核准之前原本的結束時間不變。不設結束的不能延長。
+- **審核**：權限 `gpus.approve`（§3.1）。team admin 預設有，也可以綁給審核員或另外建的角色。審核的人要看得到整筆（符合所有 GPU 的身分）才能決定。team 可以設定自動核准的門檻（最多幾張、最多幾天），預設關閉；延長也照同一個門檻。
+- **同一個持有者的成員共用**這幾張 GPU，專案裡怎麼分由他們自己協調。
+- **刪專案群組**：還有未結束的已核准佔用時拒絕（§2.5）。
 
 ### 11.3 節點上：portal-agent 與 code-server-hub
 
@@ -2099,25 +2103,25 @@ portal 給節點的不是「現在每個人有什麼」，而是**規則與資�
 
 - 這個 team 所有沒鎖定的 user，以及被鎖定的 user；
 - 會用到的身分，各自的成員（username）與成員資格的到期時間；
-- 節點的模式、每張 GPU 的 UUID、編號與身分；
-- 還沒結束的已核准申請：GPU、開始、結束、專案成員；
+- 模式固定是 `reserved`（每張 GPU 都照佔用給，各版 agent 都這樣讀）；每張 GPU 的 UUID、編號與身分；
+- 還沒結束、有 GPU 的已核准佔用：GPU、開始、結束、持有者的成員（team-everyone 是所有人）；
 - team 的掛載點與各自的身分（§2.11）。
 
 「某個時間點每個人拿到哪些 GPU」的計算寫在 `portal-types`（`AccessPlan::gpus_at`），portal 的網頁與節點上的 agent 用的是同一份程式。
 
 ```
 某人 u 在時間 t 拿到的 GPU：
-  生效中申請的 GPU：t 在時段內、u 是申請專案的成員、u 符合那張 GPU 的身分
-  加上沒人申請的 GPU：shared   → 所有 u 符合身分的 GPU
-                      mixed    → 同上，扣掉 t 時有生效中申請的
-                      reserved → 沒有
+  生效中佔用的 GPU：t 在時段內、u 是持有者的成員、u 符合那張 GPU 的身分
   被鎖定的 user：沒有
+某人 u 能不能登入節點 n（帳號快照的 machines[n].only，server 算）：
+  t 時 n 上有生效中的佔用、u 是持有者的成員、u 符合節點的身分
+  team-everyone 佔著、節點又沒有身分：不限（沒有 only）
 ```
 
 **portal-agent**（`follow`，節點上本來就在跑的同步服務）：
 
-- 每次長輪詢（最多 25 秒）之後：必要時回報節點、`If-None-Match` 拉 plan（沒變是 304）、用最後一份 plan 算出「現在」，有變化才原子改寫兩個檔案。所以申請在開始與結束後半分鐘內生效。`/sync/v1/watch` 多了 `access` 參數，plan 一變長輪詢就醒。
-- plan 存在 agent 的狀態目錄，**portal 連不上時照樣用最後一份算**：已核准的申請照樣準時開始與結束，新的核准要等連上之後。
+- 每次長輪詢（最多 25 秒）之後：必要時回報節點、`If-None-Match` 拉 plan（沒變是 304）、用最後一份 plan 算出「現在」，有變化才原子改寫兩個檔案。所以佔用在開始與結束後半分鐘內生效。`/sync/v1/watch` 多了 `access` 參數，plan 一變長輪詢就醒。
+- plan 存在 agent 的狀態目錄，**portal 連不上時照樣用最後一份算**：已核准的佔用照樣準時開始與結束，新的核准要等連上之後。
 - `portal-agent sync`（每 15 分鐘的保險）也會做一次。
 - agent 不碰容器。
 
@@ -2137,7 +2141,7 @@ portal 給節點的不是「現在每個人有什麼」，而是**規則與資�
 **code-server-hub**：用它原本就有的掛鉤（`/etc/code-server-hub/conf_gpu.py`），不用改 hub 的程式。portal 版的 `conf_gpu.py`（repo 的 `deploy/code-server-hub-conf_gpu.py`，portal 以 `/install/code-server-hub/conf_gpu.py` 提供）：
 
 - `get_gpus(user)`：讀 `gpus.json`。名單上的人照檔案；不在名單上的人照原本的 `util/gpuuser.json` 或全部；還沒有檔案時用 hub 的 mirror，再不然照原本的。
-- **GPU 名稱照節點的 NVIDIA CDI spec**：較新的 `nvidia-ctk` 用編號命名，舊版（例如 1.13）只用 UUID；`conf_gpu.py` 讀 hub 的 `nvidia-cdi.json`，有編號用編號、否則用 UUID。所以 `shared` 模式給的就是原本 `"all"` 給的那幾張，接手時不會有容器被判定「GPU 被收走」而重啟。
+- **GPU 名稱照節點的 NVIDIA CDI spec**：較新的 `nvidia-ctk` 用編號命名，舊版（例如 1.13）只用 UUID；`conf_gpu.py` 讀 hub 的 `nvidia-cdi.json`，有編號用編號、否則用 UUID。所以 team-everyone 佔用的就是原本 `"all"` 給的那幾張，接手時不會有容器被判定「GPU 被收走」而重啟。
 - `watch_gpus(hub)`：每 2 秒看一次檔案，變了就交給 `cshub-policy-watch`（`hub.snapshot`），由它重算、照 `restart_policy` 重啟。
 - `restart_policy`：GPU 或掛載被收回時寬限 5 分鐘再重啟（存 checkpoint）；只是多了不重啟，下次啟動容器時生效。
 - **安裝**：節點安裝指令（`install/node.sh`）在節點上有 `/etc/code-server-hub`、而且還沒有 `conf_gpu.py` 時放一份，不覆蓋已經有的。hub 只接受 root 擁有、群組與其他人不可寫的設定檔與目錄。
@@ -2146,29 +2150,40 @@ portal 給節點的不是「現在每個人有什麼」，而是**規則與資�
 
 ### 11.4 網頁、通知與限制
 
-- **GPU 分頁**（側邊欄 team 底下、team 頁的分頁）：看得到的節點（照身分）與每張 GPU，各自的身分與「現在拿得到的人數」；每張 GPU 一列時間軸，顯示未來 14 天的申請（實線已核准、虛線待審）；節點的模式與最後回報時間。org admin 與符合身分的 team admin 在這裡改模式與身分；team admin 設定申請規則（最長天數、自動核准門檻）。
-- **專案頁**多一塊「GPU」：這個專案的申請與狀態。owner 與 admin 可以申請、延長、撤回、提前釋出。申請時先選節點與 GPU，畫面列出那台節點已經有的申請，再填時段與用途。
-- **待辦**（§2.10）：有 `gpus.approve` 的人看到待審的 GPU 申請與延長（只限自己符合身分的）；身分 admin 看到身分申請。
-- **通知**：申請被核准、退回或被別人提前釋出（給申請人與專案 owner）；結束前一天與一小時（server 每分鐘檢查一次）；已結束；身分申請的結果；身分即將到期（給本人與身分 admin）。
-- **限制**：GPU 只在容器裡受控制。主機上 `/dev/nvidia*` 是 0666，能直接登入主機的人可以用任何一張；docker 群組（§2.8）等於 root。要讓申請真的有約束力，主機登入要另外限制（§12）。
+- **伺服器與 GPU 分頁**（側邊欄 team 底下、team 頁的分頁）：
+  - **team-everyone** 一塊：它的佔用；審核的人在這裡收回 GPU、釋出、分配給 team-everyone。
+  - **每台看得到的節點**（照身分）：身分、最後回報、現在能登入的持有者；每張 GPU 的身分、現在佔用它的持有者、拿得到的人數；時間軸是未來 14 天，每張 GPU 一列，重疊的佔用疊成好幾條，實線已核准、虛線待審、淺色是 team-everyone，只登入的佔用另有一列。org admin 與符合身分的 team admin 在這裡改身分。
+  - team admin 設定申請規則（最長天數、自動核准門檻）。
+- **專案頁**與**個人**多一塊「伺服器與 GPU」：持有者的佔用、狀態與重疊。owner 與 admin 可以申請、延長、撤回、提前釋出；審核的人在這裡分配、收回 GPU、釋出。使用者頁（team admin 看）也有一塊，是他個人的 user group 的。
+  - 申請時先選節點，每張 GPU 標出現在誰佔用；不勾 GPU 就是只登入；填時段時即時列出會重疊的佔用。
+- **待辦**（§2.10）：有 `gpus.approve` 的人看到待審的申請與延長，各自列出重疊（只限自己看得到整筆的）；身分 admin 看到身分申請。
+- **通知**：申請被核准、退回或被別人提前釋出；被分配；被收回 GPU（給申請人與持有者的 owner，個人的就是本人）；結束前一天與一小時（server 每分鐘檢查一次）；已結束；身分申請的結果；身分即將到期（給本人與身分 admin）。
+- **限制**：GPU 只在容器裡受控制。主機上 `/dev/nvidia*` 是 0666，能登入主機的人可以用任何一張；docker 群組（§2.8）等於 root。登入本身已由佔用限制（帳號在不能登入的節點上被鎖住），要讓 GPU 佔用真的有約束力，還要限制主機上直接用 GPU（§12）。
 
 ```
-GET    /teams/{team}/nodes                       # 看得到的節點：{nodes: [{id, hostname, seen_at, gpu_mode, identity, may_edit,
+GET    /teams/{team}/nodes                       # 看得到的節點：{nodes: [{id, hostname, seen_at, identity, may_edit,
                                                  #   gpus: [{id, uuid, index, model, memory_mb, present, identity, own_identity, may_edit}]}],
                                                  #   max_days, auto: {gpus, days} | null}
-PATCH  /nodes/{n}                                # {gpu_mode?, identity?}：org admin，或看得到整台節點的 team admin（§11.1）
+PATCH  /nodes/{n}                                # {identity}：org admin，或看得到整台節點的 team admin（§11.1）
 PATCH  /gpus/{g}                                 # {identity}：org admin，或有這張 GPU 身分的 team admin；null = 跟著節點
 GET    /nodes/{n}/schedule?from=&to=             # {from, to, requests: [...], now: {username: [uuid]}}：預設現在起 14 天；看得到的
 PUT    /teams/{team}/gpu-settings                # {max_days?, auto?: {gpus, days} | null}：team admin
-GET    /groups/{g}/gpu-requests                  # 這個專案的申請：[{id, node, group, gpus: [{id, index}], start_at, end_at（null：不設結束）, purpose,
-                                                 #   status, state: pending|scheduled|active|ended|rejected|withdrawn|released, extension?}]
-POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose, allocate?}：專案的 owner、admin；回傳 status
+GET    /groups/{g}/gpu-requests                  # 專案或個人的佔用：[{id, node, holder, gpus: [{id, index}]（只列看得到的；[] = 只登入）,
+                                                 #   start_at, end_at（null：不設結束）, purpose, status,
+                                                 #   state: pending|scheduled|active|ended|rejected|withdrawn|released, extension?,
+                                                 #   overlaps: [{id, holder, gpus: [index], people, start_at, end_at, state}]}]
+                                                 #   holder: {kind: everyone} | {kind: group, id, label, personal} | {kind: hidden}
+POST   /groups/{g}/gpu-requests                  # {node, gpus: [id]（[] = 只登入）, start_at, end_at, purpose, allocate?}：
+                                                 #   專案的 owner、admin，個人的本人；回傳 status
                                                  #   allocate = 分配（gpus.approve）：直接核准、不限天數，end_at 可以是 null（不設結束）
+GET    /teams/{team}/everyone/gpu-requests       # team-everyone 的佔用
+POST   /teams/{team}/everyone/gpu-requests       # 分配給 team-everyone：gpus.approve，allocate 必須是 true
+POST   /gpu-requests/{r}/take-back               # {gpus: [id]}：收回 GPU（gpus.approve）；回傳接下去的那筆 {id, gpus}
 POST   /gpu-requests/{r}/extend                  # {end_at}：建一筆延長申請
 POST   /gpu-requests/{r}/approve                 # gpus.approve
 POST   /gpu-requests/{r}/reject                  # {reason?}
-POST   /gpu-requests/{r}/withdraw                # 待審時：申請人、專案的 owner 或 admin
-POST   /gpu-requests/{r}/release                 # 已核准、還沒結束：專案的 owner 或 admin；還沒開始的等於取消
+POST   /gpu-requests/{r}/withdraw                # 待審時：申請人、持有者的管理者
+POST   /gpu-requests/{r}/release                 # 已核准、還沒結束：持有者的管理者或審核的人；還沒開始的等於取消
 GET    /me/todo                                  # kind 多了 identity、gpu
 GET    /sync/v1/access                           # 節點的 AccessPlan；ETag、?wait= 長輪詢
 GET    /sync/v1/watch?accounts=&nodes=&access=   # 多了 access：plan 的 tag
@@ -2179,18 +2194,18 @@ CREATE TABLE nodes (id INTEGER PRIMARY KEY,
                     team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
                     token_id INTEGER NOT NULL UNIQUE REFERENCES machine_tokens(id) ON DELETE CASCADE,
                     hostname TEXT NOT NULL, seen_at INTEGER,
-                    gpu_mode TEXT NOT NULL DEFAULT 'shared' CHECK (gpu_mode IN ('shared','mixed','reserved')),
-                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;
+                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;   -- v0.28 拿掉 gpu_mode
 CREATE TABLE gpus (id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
                    uuid TEXT NOT NULL UNIQUE, idx INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '',
                    memory_mb INTEGER NOT NULL DEFAULT 0, present INTEGER NOT NULL DEFAULT 1,
                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;   -- NULL：跟著節點
-CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,
+CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,     -- 佔用（申請、分配）
                            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
-                           group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,  -- 未結束的由 service 擋
+                           group_id INTEGER REFERENCES groups(id) ON DELETE CASCADE,  -- NULL：team-everyone；未結束的由 service 擋
                            node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-                           gpus TEXT NOT NULL,                 -- gpus.id 的 JSON 陣列
-                           start_at INTEGER NOT NULL, end_at INTEGER NOT NULL, purpose TEXT NOT NULL DEFAULT '',
+                           gpus TEXT NOT NULL,                 -- gpus.id 的 JSON 陣列；[] = 只登入
+                           start_at INTEGER NOT NULL, end_at INTEGER NOT NULL,   -- 253402300799：不設結束
+                           purpose TEXT NOT NULL DEFAULT '',
                            status TEXT NOT NULL DEFAULT 'pending'
                                   CHECK (status IN ('pending','approved','rejected','withdrawn','released')),
                            extends INTEGER REFERENCES gpu_requests(id) ON DELETE CASCADE,
@@ -2199,7 +2214,9 @@ CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,
                            reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
                            decided_at INTEGER, released_at INTEGER,
                            told INTEGER NOT NULL DEFAULT 0,    -- 已送的提醒：1 前一天、2 前一小時、3 已結束
+                           started_seen INTEGER, ended_seen INTEGER,   -- server 記下已開始／已結束的時間（帶動 serial）
                            CHECK (end_at > start_at)) STRICT;
+-- 已核准的佔用新增、改變、刪除，或記下開始／結束時，team 的 serial 加一（誰能登入在帳號快照裡）
 ALTER TABLE teams ADD COLUMN gpu_max_days INTEGER NOT NULL DEFAULT 14;
 ALTER TABLE teams ADD COLUMN gpu_auto_gpus INTEGER;   -- 自動核准門檻；NULL：每筆都要人核准
 ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
@@ -2210,7 +2227,8 @@ ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
 1. **身分**（§2.11）：已完成。
 2. **節點與 GPU**：已完成，code-server-hub 已接上。
 3. **掛載點的身分隔離**（§2.11）：portal 這邊已完成（網頁的可見度、agent 的 `mounts.json`）；NAS 上的權限與 hub 的 `conf_storage.py` 還沒做。
-4. **限制主機登入**（§12）。
+4. **佔用取代節點的模式**（v0.28，§11.1、§11.2）：已完成。
+5. **限制主機上直接用 GPU**（§12）。
 
 ---
 
@@ -2221,6 +2239,6 @@ ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
 - libSQL embedded replica 做異地讀取。
 - team 級 `posix_hash_scheme` 降級開關（改生成 `$6$`），支援 CentOS 7 / musl 等
   無 yescrypt 的舊機器。
-- 限制主機登入：host group 多一個 `login`，節點 sshd 用 `AllowGroups`；`/dev/nvidia*` 改成只有容器拿得到。沒有這個，GPU 申請只約束容器（§11.4）。
+- 限制主機上直接用 GPU：`/dev/nvidia*` 改成只有容器拿得到。登入已經由佔用限制（v0.28，§11.1）；沒有這個，GPU 佔用只約束容器（§11.4）。
 - 同一目錄給多個 group 不同權限：需要 ACL，或在運算節點用 eBPF LSM 判定（NAS 端統一身分）。
 - `portal_nfs`（§10.7）改成與檔案系統無關的堆疊式檔案系統，讓同樣的規則也能套用在 NFS 以外的儲存。

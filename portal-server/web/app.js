@@ -648,8 +648,10 @@ function noticeText(n) {
     case 'identity.rejected': return tr(`你申請的身分「${d.name_zh}」沒有通過${d.reason ? `：${d.reason}` : ''}`, `Your request for the identity "${d.name_en}" was not approved${d.reason ? `: ${d.reason}` : ''}`);
     case 'identity.ending': return tr(`你的身分「${d.name_zh}」將在 ${fmtTime(d.expires_at)} 到期`, `Your identity "${d.name_en}" ends on ${fmtTime(d.expires_at)}`);
     case 'identity.member_ending': return tr(`${d.login} 的身分「${d.name_zh}」將在 ${fmtTime(d.expires_at)} 到期`, `${d.login}'s identity "${d.name_en}" ends on ${fmtTime(d.expires_at)}`);
-    case 'gpu.approved': case 'gpu.allocated': case 'gpu.rejected': case 'gpu.released': case 'gpu.ending': case 'gpu.ended': {
-      const what = tr(`「${d.group}」在 ${d.host} 的 GPU ${(d.gpus || []).join(',')}`, `GPU ${(d.gpus || []).join(',')} on ${d.host} for "${d.group}"`);
+    case 'gpu.approved': case 'gpu.allocated': case 'gpu.rejected': case 'gpu.released': case 'gpu.ending': case 'gpu.ended': case 'gpu.taken_back': {
+      const what = (d.gpus || []).length ? tr(`「${d.group}」在 ${d.host} 的 GPU ${d.gpus.join(',')}`, `GPU ${d.gpus.join(',')} on ${d.host} for "${d.group}"`)
+        : tr(`「${d.group}」登入 ${d.host}`, `logging in to ${d.host} for "${d.group}"`);
+      if (n.kind === 'gpu.taken_back') return tr(`「${d.group}」在 ${d.host} 的 GPU ${(d.taken || []).join(',')} 被收回了`, `GPU ${(d.taken || []).join(',')} on ${d.host} was taken back from "${d.group}"`);
       const when = gpuWhen(d);
       if (n.kind === 'gpu.approved') return tr(`${what}（${when}）的申請通過了`, `The request for ${what} (${when}) was approved`);
       if (n.kind === 'gpu.allocated') return tr(`${d.by || '管理員'}分配了${what}（${when}）`, `${d.by || 'An admin'} allocated ${what} (${when})`);
@@ -740,13 +742,13 @@ async function pageTodo() {
           h('td', { class: 'pre-wrap' }, x.detail.note || '—'),
           h('td', null, fmtTime(x.at)),
           h('td', { class: 'actions' }, ...identityDecisions(x.id)))))) : null,
-    gpus.length ? panel(tr('GPU 申請', 'GPU requests'), { flush: true },
-      table(['Team', tr('專案', 'Project'), tr('節點與 GPU', 'Node and GPUs'), tr('時段', 'Time'), tr('用途', 'Purpose'), ''],
+    gpus.length ? panel(tr('伺服器與 GPU 申請', 'Server and GPU requests'), { flush: true, sub: tr('有重疊的會列出來：核准就是讓它們一起用', 'Overlaps are listed: approving lets them share') },
+      table(['Team', tr('給誰', 'For'), tr('節點與 GPU', 'Node and GPUs'), tr('時段', 'Time'), tr('用途', 'Purpose'), ''],
         gpus.map((x) => h('tr', null,
           h('td', null, x.team),
-          h('td', null, x.detail.group ? link(`/groups/${x.detail.group.id}`, x.detail.group.label) : '—',
+          h('td', null, holderHref(x.detail.holder, x.team_id) ? h('a', { href: holderHref(x.detail.holder, x.team_id) }, holderName(x.detail.holder)) : holderName(x.detail.holder),
             h('div', { class: 'muted small' }, x.by || '')),
-          h('td', null, gpuWhere(x.detail)),
+          h('td', null, gpuWhere(x.detail), overlapNote(x.detail.overlaps)),
           h('td', null, gpuWhen(x.detail), x.detail.extends ? h('div', { class: 'muted small' }, tr('延長', 'extension')) : null),
           h('td', { class: 'pre-wrap' }, x.detail.purpose || '—'),
           h('td', { class: 'actions' }, ...gpuDecisions(x.id)))))) : null);
@@ -763,7 +765,7 @@ async function sidebar(path) {
   const teams = await visibleTeams();
   const teamLinks = teams.flatMap((t) => {
     const base = `/teams/${t.id}`;
-    const subs = [[`${base}/groups`, tr('專案群組', 'Project groups')], [`${base}/gpus`, 'GPU'], [`${base}/usage`, tr('用量與 Quota', 'Usage & quotas')]];
+    const subs = [[`${base}/groups`, tr('專案群組', 'Project groups')], [`${base}/gpus`, tr('伺服器與 GPU', 'Servers & GPUs')], [`${base}/usage`, tr('用量與 Quota', 'Usage & quotas')]];
     const inTeam = path === base || path.startsWith(base + '/');
     const onSub = subs.some(([p]) => p === path);
     const head = h('a', { href: '#' + base, class: inTeam && !onSub ? 'active' : null },
@@ -1273,7 +1275,7 @@ async function pageTeam(id, tab = 'users') {
   const admin = teamAdmin(t);
   const orgName = (await orgs().catch(() => [])).find((o) => o.id === t.org_id)?.name;
 
-  const tabs = [['users', 'User'], ['groups', tr('專案群組', 'Project groups')], ['gpus', 'GPU'], ['usage', tr('用量與 Quota', 'Usage & quotas')], ['storages', 'Storage']];
+  const tabs = [['users', 'User'], ['groups', tr('專案群組', 'Project groups')], ['gpus', tr('伺服器與 GPU', 'Servers & GPUs')], ['usage', tr('用量與 Quota', 'Usage & quotas')], ['storages', 'Storage']];
   // Each tab for whoever may do what is on it: a team admin all of them, a role its own.
   if (can(t, 'import.run')) tabs.push(['import', tr('匯入', 'Import')]);
   if (can(t, 'registrations.decide')) tabs.push(['registrations', tr('註冊審核', 'Registrations')]);
@@ -2056,8 +2058,13 @@ async function pageUser(teamId, userId) {
     },
   });
 
+  // A server or GPU for this person alone goes to their own group (DESIGN §11.2).
+  const own = (await api('GET', `/teams/${teamId}/groups`).catch(() => [])).find((g) => g.kind === 'user' && g.name === u.username);
+  const claims = own ? await groupGpuPanel(own, t, true) : null;
+
   return h('div', { class: 'page' }, head,
     panel(tr('基本資料', 'Profile'), { sub: boundTo ? tr(`portal 帳號 ${boundTo}`, `portal account ${boundTo}`) : tr('尚未綁定 portal 帳號', 'Not linked to a portal account') }, profile),
+    claims,
     h('div', { class: 'grid2' },
       panel(tr('主機群組', 'Host groups'), { sub: tr('預設：沒有自己設定的機器都照這裡', 'The default: every machine without a list of its own goes by this') }, host,
         await ownMachinesOf(t, u)),
@@ -2140,7 +2147,7 @@ async function projectPage({ g, d }) {
   }
   out.push(projectVolumes({ g, d, volumes, storages, manager }));
   if (usage) out.push(groupUsagePanel(g, t, usage));
-  if (g && !isUserGroup) {
+  if (g) {
     const gpus = await groupGpuPanel(g, t, manager);
     if (gpus) out.push(gpus);
   }
@@ -4130,15 +4137,19 @@ async function myIdentitiesPanel() {
         m.managed.map((i) => link(`/identities/${i.id}`, identName(i)))) : null));
 }
 
-// ---- GPUs (DESIGN §11) -------------------------------------------------------------------
+// ---- servers and GPUs: claims (DESIGN §11) -----------------------------------------------
 
-const GPU_MODE = { shared: tr('共用：沒人申請的給大家', 'shared: unrequested ones for everybody'), mixed: tr('混合：申請中的只給申請的專案', 'mixed: requested ones only for their project'),
-  reserved: tr('申請制：只給申請的專案', 'reserved: only for projects that asked') };
-const GPU_MODE_SHORT = { shared: tr('共用', 'shared'), mixed: tr('混合', 'mixed'), reserved: tr('申請制', 'reserved') };
 const GPU_STATE = { pending: [tr('等待審核', 'pending'), 'warn'], scheduled: [tr('已排定', 'scheduled'), 'accent'], active: [tr('使用中', 'active'), 'ok'],
   ended: [tr('已結束', 'ended'), ''], rejected: [tr('未通過', 'rejected'), 'danger'], withdrawn: [tr('已撤回', 'withdrawn'), ''], released: [tr('已釋出', 'released'), ''] };
-const gpuWhere = (r) => `${r.node.hostname} · GPU ${r.gpus.map((g) => g.index).join(', ')}`;
-/** An allocation may have no end (DESIGN §11.2): `end_at` is null. */
+/** Who holds a claim: team-everyone, a project, a person's own group, or a project the viewer may not see. */
+const holderName = (hd) => !hd || hd.kind === 'hidden' ? tr('（看不到的專案）', '(a project you cannot see)')
+  : hd.kind === 'everyone' ? 'team-everyone' : hd.personal ? tr(`個人：${hd.label}`, `personal: ${hd.label}`) : hd.label;
+const holderHref = (hd, teamId) => !hd ? null : hd.kind === 'everyone' ? `#/teams/${teamId}/gpus` : hd.kind === 'group' ? `#/groups/${hd.id}` : null;
+const sameHolder = (a, b) => a.kind === b.kind && (a.kind !== 'group' || a.id === b.id);
+/** A claim with no GPUs is for logging in only. */
+const gpuWhat = (gpus) => gpus.length ? `GPU ${gpus.map((g) => g.index ?? g).join(', ')}` : tr('只登入', 'log in only');
+const gpuWhere = (r) => `${r.node.hostname} · ${gpuWhat(r.gpus)}`;
+/** A claim may have no end (DESIGN §11.2): `end_at` is null. */
 const gpuWhen = (r) => r.end_at == null ? tr(`${fmtTime(r.start_at)} 起，不設結束`, `from ${fmtTime(r.start_at)}, no end`) : `${fmtTime(r.start_at)} – ${fmtTime(r.end_at)}`;
 /** Unix seconds ↔ the value of a datetime-local input, in local time. */
 const localInput = (ts) => {
@@ -4147,20 +4158,74 @@ const localInput = (ts) => {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 };
 const fromLocal = (v) => Math.floor(new Date(v).getTime() / 1000);
+const FAR = 253402300799;
+
+/** Other holders on the same GPUs at the same time: told, not refused; whoever approves decides. */
+function overlapNote(list) {
+  if (!list || !list.length) return null;
+  return h('div', { class: 'overlaps' }, list.map((o) => h('div', null,
+    tr(`和 ${holderName(o.holder)} 重疊：GPU ${o.gpus.join(', ')} · ${gpuWhen(o)} · ${o.people} 人`,
+      `overlaps ${holderName(o.holder)}: GPU ${o.gpus.join(', ')} · ${gpuWhen(o)} · ${o.people} ${o.people === 1 ? 'person' : 'people'}`),
+    o.state === 'pending' ? tr('（也在等審核）', ' (also pending)') : null)));
+}
 
 function gpuDecisions(id) {
   return [
     h('button', { class: 'small primary', type: 'button', onclick: () => act(() => api('POST', `/gpu-requests/${id}/approve`, {}), tr('已同意', 'Approved')) }, tr('同意', 'Approve')),
     h('button', { class: 'small danger', type: 'button', onclick: () => formDialog({
-      title: tr('退回 GPU 申請', 'Reject GPU request'), submitText: tr('退回', 'Reject'), danger: true, columns: 1,
+      title: tr('退回申請', 'Reject the request'), submitText: tr('退回', 'Reject'), danger: true, columns: 1,
       fields: [{ name: 'reason', label: tr('原因（會告訴申請人）', 'Reason (whoever asked is told)'), type: 'textarea', rows: 2, wide: true }],
       onSubmit: (v) => act(() => api('POST', `/gpu-requests/${id}/reject`, { reason: v.reason }), tr('已退回', 'Rejected')),
     }) }, tr('退回', 'Reject')),
   ];
 }
 
-/** Per GPU a row, the requests of the window as bars: approved solid, pending dashed. */
-function gpuTimeline(node, sched) {
+/** Takes some GPUs out of a claim; the rest stays (how a GPU stops being everybody's). */
+function takeBackDialog(r) {
+  formDialog({
+    title: tr(`從 ${holderName(r.holder)} 收回 GPU`, `Take GPUs back from ${holderName(r.holder)}`), columns: 1, danger: true, submitText: tr('收回', 'Take back'),
+    intro: tr('勾選的 GPU 從現在起不再屬於它，其餘照舊。正在用的容器在 5 分鐘後重啟。', 'The ticked GPUs stop being its from now on; the rest stays. Containers using them restart after 5 minutes.'),
+    fields: r.gpus.map((g) => ({ name: `g${g.id}`, label: `GPU ${g.index}`, type: 'checkbox', value: false })),
+    onSubmit: async (v) => {
+      const gpus = r.gpus.filter((g) => v[`g${g.id}`]).map((g) => g.id);
+      if (!gpus.length) throw new Error(tr('至少勾一張', 'Tick at least one'));
+      await api('POST', `/gpu-requests/${r.id}/take-back`, { gpus });
+      toast(tr('已收回', 'Taken back'));
+      await refresh();
+    },
+  });
+}
+
+/** The rows of a list of claims, with what each viewer may do with them. */
+function claimRows(list, { manager, approver, showHolder, teamId, overlaps = true }) {
+  return list.map((r) => {
+    const live = r.state === 'active' || r.state === 'scheduled';
+    return h('tr', null,
+      showHolder ? h('td', null, holderHref(r.holder, teamId) ? h('a', { href: holderHref(r.holder, teamId) }, holderName(r.holder)) : holderName(r.holder)) : null,
+      h('td', null, gpuWhere(r), overlaps ? overlapNote(r.overlaps) : null),
+      h('td', null, gpuWhen(r), r.extension ? h('div', { class: 'muted small' }, tr(`申請延長到 ${fmtTime(r.extension.end_at)}`, `asked to extend to ${fmtTime(r.extension.end_at)}`)) : null),
+      h('td', null, badge(GPU_STATE[r.state][0], GPU_STATE[r.state][1]), r.reason ? h('div', { class: 'muted small' }, r.reason) : null),
+      h('td', { class: 'pre-wrap' }, r.purpose || '—', h('div', { class: 'muted small' }, r.requested_by || '')),
+      h('td', { class: 'actions' },
+        manager && live && !r.extension && r.end_at != null ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
+          title: tr('申請延長', 'Ask to extend'), columns: 1, submitText: tr('送出', 'Send'),
+          fields: [{ name: 'end', label: tr('新的結束時間', 'New end'), type: 'datetime-local', value: localInput(r.end_at + 86400), required: true, wide: true }],
+          onSubmit: (v) => act(() => api('POST', `/gpu-requests/${r.id}/extend`, { end_at: fromLocal(v.end) }), tr('已送出', 'Sent')),
+        }) }, tr('延長', 'Extend')) : null,
+        manager && r.state === 'pending' ? h('button', { class: 'small', type: 'button', onclick: () => act(() => api('POST', `/gpu-requests/${r.id}/withdraw`, {}), tr('已撤回', 'Withdrawn')) }, tr('撤回', 'Withdraw')) : null,
+        approver && live && r.gpus.length ? h('button', { class: 'small', type: 'button', onclick: () => takeBackDialog(r) }, tr('收回 GPU', 'Take GPUs back')) : null,
+        (manager || approver) && live ? h('button', { class: 'small danger', type: 'button', onclick: () => confirmAction({
+          title: tr('釋出？', 'Release?'), confirmText: tr('釋出', 'Release'),
+          message: tr(`${holderName(r.holder)} 從現在起不再佔用 ${gpuWhere(r)}；正在用的容器在 5 分鐘後重啟，只靠這筆登入的人會被鎖住。`,
+            `${holderName(r.holder)} stops holding ${gpuWhere(r)} now; containers using it restart after 5 minutes, and whoever logged in by it alone is locked out.`),
+          onConfirm: () => act(() => api('POST', `/gpu-requests/${r.id}/release`, {}), tr('已釋出', 'Released')),
+        }) }, tr('釋出', 'Release')) : null));
+  });
+}
+
+/** Per GPU a row, the claims of the window as bars, stacked where they overlap: approved
+ *  solid, pending dashed, team-everyone light. Claims for logging in only get a row of their own. */
+function gpuTimeline(node, sched, teamId) {
   const span = sched.to - sched.from;
   const pct = (ts) => `${Math.max(0, Math.min(100, ((ts - sched.from) / span) * 100))}%`;
   const days = [];
@@ -4170,18 +4235,23 @@ function gpuTimeline(node, sched) {
     const ts = d.getTime() / 1000;
     if (ts >= sched.from) days.push(h('span', { class: 'tl-tick', vars: { '--l': pct(ts) } }, `${d.getMonth() + 1}/${d.getDate()}`));
   }
-  const rows = node.gpus.filter((g) => g.present).map((g) => {
-    const bars = sched.requests.filter((r) => r.gpus.some((x) => x.id === g.id)).map((r) => {
-      const left = pct(Math.max(r.start_at, sched.from));
-      const right = r.end_at == null ? sched.to : Math.min(r.end_at, sched.to);
-      const width = `${Math.max(0.8, ((right - Math.max(r.start_at, sched.from)) / span) * 100)}%`;
-      const label = r.group ? r.group.label : tr('（看不到的專案）', '(a project you cannot see)');
-      return h('a', { class: 'tl-bar' + (r.state === 'pending' ? ' pending' : ''), href: r.group ? `#/groups/${r.group.id}` : null,
-        vars: { '--l': left, '--w': width }, title: `${label} · ${gpuWhen(r)}${r.state === 'pending' ? ' · ' + tr('等待審核', 'pending') : ''}` }, label);
+  const row = (label, claims) => {
+    const lanes = [];
+    const bars = claims.map((r) => {
+      const from = Math.max(r.start_at, sched.from);
+      const to = r.end_at == null ? sched.to : Math.min(r.end_at, sched.to);
+      let lane = lanes.findIndex((end) => end <= from);
+      if (lane < 0) { lane = lanes.length; lanes.push(to); } else lanes[lane] = to;
+      const name = holderName(r.holder);
+      return h('a', { class: 'tl-bar' + (r.state === 'pending' ? ' pending' : '') + (r.holder.kind === 'everyone' ? ' everyone' : ''), href: holderHref(r.holder, teamId),
+        vars: { '--l': pct(from), '--w': `${Math.max(0.8, ((to - from) / span) * 100)}%`, '--lane': lane },
+        title: `${name} · ${gpuWhen(r)}${r.state === 'pending' ? ' · ' + tr('等待審核', 'pending') : ''}` }, name);
     });
-    return h('div', { class: 'tl-row' }, h('div', { class: 'tl-label' }, `GPU ${g.index}`), h('div', { class: 'tl-track' }, ...bars));
-  });
-  if (!rows.length) return null;
+    return h('div', { class: 'tl-row' }, h('div', { class: 'tl-label' }, label), h('div', { class: 'tl-track', vars: { '--lanes': Math.max(1, lanes.length) } }, ...bars));
+  };
+  const rows = node.gpus.filter((g) => g.present).map((g) => row(`GPU ${g.index}`, sched.requests.filter((r) => r.gpus.some((x) => x.id === g.id))));
+  const login = sched.requests.filter((r) => !r.gpus.length);
+  if (login.length || !rows.length) rows.unshift(row(tr('登入', 'Log in'), login));
   return h('div', { class: 'timeline' },
     h('div', { class: 'tl-row tl-head' }, h('div', { class: 'tl-label' }), h('div', { class: 'tl-track' }, ...days)),
     ...rows);
@@ -4196,39 +4266,53 @@ function identityOptions(list, mine) {
 }
 
 async function teamGpus(t, admin) {
-  const [r, idents] = await Promise.all([
+  const [r, idents, everyone] = await Promise.all([
     api('GET', `/teams/${t.id}/nodes`),
     api('GET', `/orgs/${t.org_id}/identities`).catch(() => ({ identities: [], may_manage: false })),
+    api('GET', `/teams/${t.id}/everyone/gpu-requests`).catch(() => []),
   ]);
   const orgAdminHere = orgAdmin(t.org_id);
+  const approver = can(t, 'gpus.approve');
   const out = [];
   if (admin) {
     out.push(panel(tr('申請規則', 'Request rules'), null, makeForm({
       fields: [
         { name: 'max_days', label: tr('一筆申請最長幾天', 'Longest request (days)'), type: 'number', value: r.max_days, required: true },
-        { name: 'auto_gpus', label: tr('自動核准：最多幾張', 'Approve on its own: at most GPUs'), type: 'number', value: r.auto ? r.auto.gpus : '', hint: tr('留空表示每筆都要人審', 'Empty: every request needs somebody to approve it') },
+        { name: 'auto_gpus', label: tr('自動核准：最多幾張', 'Approve on its own: at most GPUs'), type: 'number', value: r.auto ? r.auto.gpus : '',
+          hint: tr('留空表示每筆都要人審；和別人重疊的一律要人審', 'Empty: every request needs somebody; one that overlaps others always does') },
         { name: 'auto_days', label: tr('自動核准：最多幾天', 'Approve on its own: at most days'), type: 'number', value: r.auto ? r.auto.days : '' },
       ],
       onSubmit: (v) => act(() => api('PUT', `/teams/${t.id}/gpu-settings`, {
-        max_days: v.max_days, auto: v.auto_gpus && v.auto_days ? { gpus: v.auto_gpus, days: v.auto_days } : null,
+        max_days: v.max_days, auto: v.auto_gpus !== '' && v.auto_days ? { gpus: v.auto_gpus, days: v.auto_days } : null,
       }), tr('已儲存', 'Saved')),
     })));
   }
+  const live = everyone.filter((x) => x.state === 'active' || x.state === 'scheduled');
+  out.push(panel('team-everyone', { flush: true,
+    sub: tr('team 裡每個人都在裡面：它佔用的伺服器大家都能登入、GPU 大家都拿得到（還要符合身分）。要讓某張 GPU 只給特定專案，先從這裡收回。',
+      'Everybody of the team is in it: whoever may log in where it holds a server, and gets the GPUs it holds (identities permitting). To give a GPU to some project alone, take it back here first.'),
+    actions: approver ? h('button', { class: 'primary', type: 'button', onclick: () => gpuAskDialog({ everyone: true }, t, true) }, tr('分配給 team-everyone', 'Allocate to team-everyone')) : null },
+    table([tr('節點與 GPU', 'Node and GPUs'), tr('時段', 'Time'), tr('狀態', 'State'), tr('用途', 'Purpose'), ''],
+      // Who else holds its GPUs is on each node's timeline; listing it here is noise.
+      claimRows(live, { manager: false, approver, showHolder: false, teamId: t.id, overlaps: false }), tr('team-everyone 沒有佔用任何伺服器。', 'team-everyone holds no server.'))));
   if (!r.nodes.length) {
-    out.push(h('p', { class: 'muted' }, tr('還沒有節點回報 GPU。節點用新版 agent 同步後會自動出現。', 'No node has reported GPUs yet. Nodes show up once they sync with the new agent.')));
+    out.push(h('p', { class: 'muted' }, tr('還沒有節點回報。節點用新版 agent 同步後會自動出現，並先給 team-everyone。', 'No node has reported yet. Nodes show up once they sync with the new agent, held by team-everyone at first.')));
   }
   for (const n of r.nodes) {
     const sched = await api('GET', `/nodes/${n.id}/schedule`).catch(() => ({ requests: [], now: {}, from: 0, to: 1 }));
     const users = Object.entries(sched.now || {});
+    const now = Date.now() / 1000;
+    const holdingNow = sched.requests.filter((x) => x.state === 'active' && x.start_at <= now);
+    const names = (list) => [...new Set(list.map((x) => holderName(x.holder)))].join('、') || h('span', { class: 'faint' }, tr('沒有', 'nobody'));
     const edit = n.may_edit ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
-      title: tr(`${n.hostname} 的設定`, `Settings of ${n.hostname}`), columns: 1,
+      title: tr(`${n.hostname} 的身分`, `Identity of ${n.hostname}`), columns: 1,
       fields: [
-        { name: 'gpu_mode', label: tr('沒人申請的 GPU', 'GPUs nobody asked for'), type: 'select', value: n.gpu_mode, options: Object.entries(GPU_MODE), wide: true },
         { name: 'identity', label: tr('身分', 'Identity'), type: 'select', value: n.identity ? String(n.identity.id) : '', options: identityOptions(idents.identities, orgAdminHere), wide: true,
-          hint: tr('只有這個身分的成員能登入這台、拿到它的 GPU（GPU 可以個別另設）；其他人的帳號照樣同步但被鎖住', 'Only members of the identity log into it and get its GPUs (a GPU can be set apart); the others\' accounts are there but locked') },
+          hint: tr('佔用之外再加一道：只有這個身分的成員能登入、拿到它的 GPU（GPU 可以個別另設），其他人看不到它；帳號照樣同步但被鎖住',
+            'On top of the claims: only members of the identity log in and get its GPUs (a GPU can be set apart), and nobody else sees it; the others\' accounts are there but locked') },
       ],
-      onSubmit: (v) => act(() => api('PATCH', `/nodes/${n.id}`, { gpu_mode: v.gpu_mode, identity: v.identity ? Number(v.identity) : null }), tr('已儲存', 'Saved')),
-    }) }, tr('設定', 'Settings')) : null;
+      onSubmit: (v) => act(() => api('PATCH', `/nodes/${n.id}`, { identity: v.identity ? Number(v.identity) : null }), tr('已儲存', 'Saved')),
+    }) }, tr('身分', 'Identity')) : null;
     const rows = n.gpus.map((g) => {
       const holders = users.filter(([, list]) => list.includes(g.uuid)).length;
       return h('tr', null,
@@ -4237,80 +4321,99 @@ async function teamGpus(t, admin) {
         h('td', { class: 'num' }, g.memory_mb ? `${Math.round(g.memory_mb / 1024)} GB` : '—'),
         h('td', null, identBadge(g.identity || r.default_identity) || '—',
           g.identity && !g.own_identity ? h('div', { class: 'muted small' }, tr('跟著節點', 'from the node')) : null),
-        h('td', null, g.present ? tr(`${holders} 人`, `${holders} ${holders === 1 ? 'person' : 'people'}`) : badge(tr('不在', 'absent'), 'danger')),
+        h('td', null, !g.present ? badge(tr('不在', 'absent'), 'danger') : names(holdingNow.filter((x) => x.gpus.some((y) => y.id === g.id)))),
+        h('td', { class: 'num' }, g.present ? holders : '—'),
         h('td', { class: 'actions' }, g.may_edit ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
           title: tr(`GPU ${g.index} 的身分`, `Identity of GPU ${g.index}`), columns: 1,
-          fields: [{ name: 'identity', label: tr('身分', 'Identity'), type: 'select', value: g.own_identity && g.identity ? String(g.identity.id) : '',
-            options: [['', tr('跟著節點', 'follow the node')], ...idents.identities.filter((i) => orgAdminHere || i.member).map((i) => [String(i.id), identName(i)])], wide: true }],
+          fields: [
+            { name: 'identity', label: tr('身分', 'Identity'), type: 'select', value: g.own_identity && g.identity ? String(g.identity.id) : '',
+              options: [['', tr('跟著節點', 'follow the node')], ...idents.identities.filter((i) => orgAdminHere || i.member).map((i) => [String(i.id), identName(i)])], wide: true },
+          ],
           onSubmit: (v) => act(() => api('PATCH', `/gpus/${g.id}`, { identity: v.identity ? Number(v.identity) : null }), tr('已儲存', 'Saved')),
         }) }, tr('身分', 'Identity')) : null));
     });
     out.push(panel(n.hostname, { flush: true, actions: edit,
-      sub: [badge(GPU_MODE_SHORT[n.gpu_mode], 'accent'), ' ', identBadge(n.identity || r.default_identity), ' ',
-        tr(`最後回報 ${fmtTime(n.seen_at)}`, `last report ${fmtTime(n.seen_at)}`)] },
-      table(['#', tr('型號', 'Model'), { label: tr('記憶體', 'Memory'), class: 'num' }, tr('身分', 'Identity'), tr('現在拿得到的人', 'Who has it now'), ''], rows, tr('沒有 GPU。', 'No GPUs.')),
-      gpuTimeline(n, sched)));
+      sub: [identBadge(n.identity || r.default_identity), ' ', tr(`最後回報 ${fmtTime(n.seen_at)}`, `last report ${fmtTime(n.seen_at)}`), ' · ',
+        tr('現在能登入：', 'Logging in now: '), names(holdingNow)] },
+      table(['#', tr('型號', 'Model'), { label: tr('記憶體', 'Memory'), class: 'num' }, tr('身分', 'Identity'), tr('現在佔用', 'Held now by'), { label: tr('拿得到的人', 'People with it'), class: 'num' }, ''],
+        rows, tr('沒有 GPU。', 'No GPUs.')),
+      gpuTimeline(n, sched, t.id)));
   }
   return h('div', { class: 'stack' },
-    h('p', { class: 'muted' }, tr('專案在專案頁申請 GPU，有審核權限的人也可以在專案頁直接分配（可以不設結束，例如給服務用）；時間軸是未來 14 天，實線已核准、虛線等待審核。容器拿到哪些 GPU 由節點上的 code-server-hub 照這裡決定，GPU 被收回時容器在 5 分鐘後重啟。',
-      'Projects ask for GPUs on their project page, where whoever approves can also allocate them directly (with no end, for a service say). The timeline shows the next 14 days: solid approved, dashed pending. code-server-hub on each node gives containers the GPUs decided here; when GPUs are taken away the container restarts after 5 minutes.')),
+    h('p', { class: 'muted' }, tr('伺服器（能不能登入）和 GPU（容器裡看不看得到）都由「佔用」決定：專案、個人的 user group 或 team-everyone 佔用一段時間或不設結束，身分再檢查一次。佔用 GPU 就一併佔用它的伺服器。同一張 GPU 可以有好幾個佔用，申請時申請人和審核的人都看得到重疊，由審核的人決定。時間軸是未來 14 天，實線已核准、虛線等待審核、淺色是 team-everyone；GPU 被收回時容器在 5 分鐘後重啟。',
+      'Servers (logging in) and GPUs (seen in a container) both go by claims: a project, a person\'s own group or team-everyone holds them for a time or with no end, and identities are checked on top. Holding a GPU holds its server too. A GPU may have several claims; whoever asks and whoever approves see the overlaps, and whoever approves decides. The timeline shows the next 14 days: solid approved, dashed pending, light team-everyone; when GPUs are taken away containers restart after 5 minutes.')),
     ...out);
 }
 
-/** The project page: its GPU requests, and asking for more. */
+/** A project's or a person's claims, and asking for more (or allocating, for whoever approves). */
 async function groupGpuPanel(g, t, manager) {
   const list = await api('GET', `/groups/${g.id}/gpu-requests`).catch(() => null);
   if (!list) return null;
-  const rows = list.map((r) => h('tr', null,
-    h('td', null, gpuWhere(r)),
-    h('td', null, gpuWhen(r), r.extension ? h('div', { class: 'muted small' }, tr(`申請延長到 ${fmtTime(r.extension.end_at)}`, `asked to extend to ${fmtTime(r.extension.end_at)}`)) : null),
-    h('td', null, badge(GPU_STATE[r.state][0], GPU_STATE[r.state][1]), r.reason ? h('div', { class: 'muted small' }, r.reason) : null),
-    h('td', { class: 'pre-wrap' }, r.purpose || '—', h('div', { class: 'muted small' }, r.requested_by || '')),
-    h('td', { class: 'actions' },
-      manager && (r.state === 'active' || r.state === 'scheduled') && !r.extension && r.end_at != null ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
-        title: tr('申請延長', 'Ask to extend'), columns: 1, submitText: tr('送出', 'Send'),
-        fields: [{ name: 'end', label: tr('新的結束時間', 'New end'), type: 'datetime-local', value: localInput(r.end_at + 86400), required: true, wide: true }],
-        onSubmit: (v) => act(() => api('POST', `/gpu-requests/${r.id}/extend`, { end_at: fromLocal(v.end) }), tr('已送出', 'Sent')),
-      }) }, tr('延長', 'Extend')) : null,
-      manager && r.state === 'pending' ? h('button', { class: 'small', type: 'button', onclick: () => act(() => api('POST', `/gpu-requests/${r.id}/withdraw`, {}), tr('已撤回', 'Withdrawn')) }, tr('撤回', 'Withdraw')) : null,
-      manager && (r.state === 'active' || r.state === 'scheduled') ? h('button', { class: 'small danger', type: 'button', onclick: () => confirmAction({
-        title: tr('提前釋出？', 'Release now?'), confirmText: tr('釋出', 'Release'),
-        message: tr('這幾張 GPU 會立刻還給大家；正在用的容器在寬限時間後重啟。', 'The GPUs go back at once; containers using them restart after a grace period.'),
-        onConfirm: () => act(() => api('POST', `/gpu-requests/${r.id}/release`, {}), tr('已釋出', 'Released')),
-      }) }, tr('釋出', 'Release')) : null)));
-  // Whoever approves gives GPUs at once instead of asking themselves (DESIGN §11.2).
-  const ask = can(t, 'gpus.approve') ? h('button', { class: 'primary', type: 'button', onclick: () => gpuAskDialog(g, t, true) }, tr('分配 GPU', 'Allocate GPUs'))
-    : manager ? h('button', { class: 'primary', type: 'button', onclick: () => gpuAskDialog(g, t, false) }, tr('申請 GPU', 'Ask for GPUs')) : null;
-  if (!rows.length && !ask) return null;
-  return panel('GPU', { flush: true, actions: ask, sub: tr('專案申請的 GPU：使用中時專案裡符合身分的成員都拿得到', 'GPUs the project asked for: while active, every member whose identities fit gets them') },
-    table([tr('節點與 GPU', 'Node and GPUs'), tr('時段', 'Time'), tr('狀態', 'State'), tr('用途', 'Purpose'), ''], rows, tr('還沒有申請。', 'No requests yet.')));
+  const approver = can(t, 'gpus.approve');
+  const personal = g.kind === 'user';
+  // Whoever approves gives at once instead of asking themselves (DESIGN §11.2).
+  const ask = approver ? h('button', { class: 'primary', type: 'button', onclick: () => gpuAskDialog({ group: g }, t, true) }, tr('分配', 'Allocate'))
+    : manager ? h('button', { class: 'primary', type: 'button', onclick: () => gpuAskDialog({ group: g }, t, false) }, tr('申請', 'Ask')) : null;
+  if (!list.length && !ask) return null;
+  return panel(tr('伺服器與 GPU', 'Servers and GPUs'), { flush: true, actions: ask,
+    sub: personal ? tr(`${g.name} 個人的佔用：登入與 GPU 只給這個人`, `${g.name}'s own claims: logging in and GPUs for this person alone`)
+      : tr('專案的佔用：使用中時專案裡符合身分的成員都能登入、拿得到 GPU', 'The project\'s claims: while active, every member whose identities fit logs in and gets the GPUs') },
+    table([tr('節點與 GPU', 'Node and GPUs'), tr('時段', 'Time'), tr('狀態', 'State'), tr('用途', 'Purpose'), ''],
+      claimRows(list, { manager, approver, showHolder: false, teamId: t.id }), tr('還沒有佔用。', 'No claims yet.')));
 }
 
-/** Asking for GPUs; with `allocate`, giving them at once, with no end if left empty. */
-async function gpuAskDialog(g, t, allocate) {
+/** Asking for a node and GPUs; with `allocate`, giving them at once, with no end if left empty.
+ *  `to` is `{group}` or `{everyone: true}`. What it would overlap shows as it is filled in. */
+async function gpuAskDialog(to, t, allocate) {
   const r = await api('GET', `/teams/${t.id}/nodes`);
-  const nodes = r.nodes.filter((n) => n.gpus.some((x) => x.present));
-  if (!nodes.length) return toast(tr('沒有你拿得到的 GPU 節點', 'There is no GPU node for you'), 'error');
+  const nodes = r.nodes;
+  if (!nodes.length) return toast(tr('沒有你看得到的節點', 'There is no node you may see'), 'error');
+  const me_ = to.everyone ? { kind: 'everyone' } : { kind: 'group', id: to.group.id };
+  const name = to.everyone ? 'team-everyone' : groupLabel(to.group);
   const now = Math.ceil(Date.now() / 1000 / 600) * 600;
   const nodeSel = h('select', { name: 'node' }, nodes.map((n) => h('option', { value: n.id }, n.hostname)));
   const boxes = h('div', { class: 'chips' });
-  const busy = h('div', { class: 'muted small' });
-  const shared = h('p', { class: 'notice warn' });
+  const preview = h('div', { class: 'overlaps' });
+  let sched = null;
+  let form;
+  const window_ = () => {
+    const v = form ? readForm(form, fields) : { start: localInput(now), end: allocate ? '' : localInput(now + 86400) };
+    const from = v.start ? fromLocal(v.start) : now;
+    return [from, v.end ? fromLocal(v.end) : FAR];
+  };
+  const showOverlaps = () => {
+    if (!sched) return;
+    const [from, until] = window_();
+    const picked = new Set([...boxes.querySelectorAll('input[name=gpu]:checked')].map((x) => Number(x.value)));
+    const hits = [];
+    for (const x of sched.requests) {
+      if (sameHolder(x.holder, me_) || !(x.start_at < until && from < (x.end_at ?? FAR))) continue;
+      const both = x.gpus.filter((g) => picked.has(g.id)).map((g) => g.index);
+      if (both.length) hits.push({ holder: x.holder, gpus: both, start_at: x.start_at, end_at: x.end_at, state: x.state, people: null });
+    }
+    preview.replaceChildren(...(hits.length ? [
+      h('div', null, allocate ? tr('會和這些佔用重疊（照樣可以分配，大家一起用）：', 'Overlaps these claims (you may still allocate; they share):')
+        : tr('會和這些佔用重疊：不會自動核准，由審核的人決定。', 'Overlaps these claims: it waits for whoever approves to decide.')),
+      ...hits.map((o) => h('div', null, `${holderName(o.holder)} · GPU ${o.gpus.join(', ')} · ${gpuWhen(o)}${o.state === 'pending' ? tr('（等待審核）', ' (pending)') : ''}`)),
+    ] : []));
+  };
   const draw = async () => {
     const n = nodes.find((x) => String(x.id) === nodeSel.value);
-    // On a shared node everybody keeps the GPUs anyway (§11.1); say so before it surprises.
-    shared.hidden = !(allocate && n.gpu_mode === 'shared');
-    shared.textContent = tr(`${n.hostname} 是「共用」模式，分配了其他人也照樣拿得到；要只給這個專案，先在 GPU 分頁把節點改成「混合」。`,
-      `${n.hostname} is shared: everybody else keeps these GPUs too. To give them to this project alone, set the node to mixed on the GPU tab first.`);
-    boxes.replaceChildren(...n.gpus.filter((x) => x.present).map((x) => h('label', { class: 'check' },
-      h('input', { type: 'checkbox', name: 'gpu', value: x.id }),
-      h('span', null, `GPU ${x.index}`, h('small', null, `${x.model || ''}${x.identity ? ' · ' + identName(x.identity) : ''}`)))));
-    const s = await api('GET', `/nodes/${n.id}/schedule`).catch(() => null);
-    busy.replaceChildren(s && s.requests.length ? tr('已經有的申請：', 'Already asked for: ') : '',
-      ...(s ? s.requests.map((x) => h('div', null, `GPU ${x.gpus.map((y) => y.index).join(',')} · ${gpuWhen(x)}${x.state === 'pending' ? ' · ' + tr('等待審核', 'pending') : ''}`)) : []));
+    const [from, until] = window_();
+    sched = await api('GET', `/nodes/${n.id}/schedule?from=${from}&to=${Math.min(until, from + 400 * 86400)}`).catch(() => null);
+    const t0 = Date.now() / 1000;
+    const holding = (g) => [...new Set((sched ? sched.requests : []).filter((x) => x.state === 'active' && x.start_at <= t0 && x.gpus.some((y) => y.id === g.id)).map((x) => holderName(x.holder)))];
+    boxes.replaceChildren(...n.gpus.filter((x) => x.present).map((x) => {
+      const by = holding(x);
+      const box = h('input', { type: 'checkbox', name: 'gpu', value: x.id });
+      box.addEventListener('change', showOverlaps);
+      return h('label', { class: 'check' }, box,
+        h('span', null, `GPU ${x.index}`, h('small', null, `${x.model || ''}${x.identity ? ' · ' + identName(x.identity) : ''}`,
+          h('br'), by.length ? tr(`現在：${by.join('、')}`, `now: ${by.join(', ')}`) : tr('現在沒有人佔用', 'nobody holds it now'))));
+    }));
+    showOverlaps();
   };
   nodeSel.addEventListener('change', draw);
-  await draw();
   const fields = [
     { name: 'start', label: tr('開始', 'Start'), type: 'datetime-local', value: localInput(now), required: true },
     allocate
@@ -4320,13 +4423,12 @@ async function gpuAskDialog(g, t, allocate) {
     { name: 'purpose', label: tr('用途', 'Purpose'), type: 'textarea', rows: 2, wide: true, placeholder: tr('例：ASR 模型訓練', 'e.g. training an ASR model') },
   ];
   let dlg;
-  const form = makeForm({
+  form = makeForm({
     fields, submitText: allocate ? tr('分配', 'Allocate') : tr('送出申請', 'Send'),
     cancel: h('button', { type: 'button', onclick: () => dlg.close() }, tr('取消', 'Cancel')),
     onSubmit: async (v, f) => {
       const gpus = [...f.querySelectorAll('input[name=gpu]:checked')].map((x) => Number(x.value));
-      if (!gpus.length) throw new Error(tr('至少選一張 GPU', 'Pick at least one GPU'));
-      const res = await api('POST', `/groups/${g.id}/gpu-requests`, {
+      const res = await api('POST', to.everyone ? `/teams/${t.id}/everyone/gpu-requests` : `/groups/${to.group.id}/gpu-requests`, {
         node: Number(nodeSel.value), gpus, start_at: fromLocal(v.start), end_at: v.end ? fromLocal(v.end) : null, purpose: v.purpose, allocate,
       });
       dlg.close();
@@ -4334,12 +4436,19 @@ async function gpuAskDialog(g, t, allocate) {
       await refresh();
     },
   });
+  for (const k of ['start', 'end']) {
+    const input = form.querySelector(`[name=${k}]`);
+    if (input) input.addEventListener('change', draw);
+  }
+  await draw();
   // Where first, then when and why.
   form.prepend(h('div', { class: 'stack' },
     allocate ? h('p', { class: 'muted' }, tr('直接生效，不用審核，也不受天數上限限制。', 'In force at once: no approval, and no limit on days.')) : null,
     h('label', { class: 'field wide' }, h('span', null, tr('節點', 'Node')), nodeSel),
-    h('div', { class: 'field wide' }, h('span', null, 'GPU'), boxes), busy, shared));
-  dlg = openDialog(allocate ? tr(`分配 GPU 給 ${groupLabel(g)}`, `Allocate GPUs to ${groupLabel(g)}`) : tr(`${groupLabel(g)} 申請 GPU`, `GPUs for ${groupLabel(g)}`), form);
+    h('div', { class: 'field wide' }, h('span', null, 'GPU'), boxes,
+      h('small', { class: 'muted' }, tr('不勾 GPU：只佔用伺服器（能登入）。勾了 GPU 也一併能登入。', 'No GPU ticked: the server only (logging in). GPUs come with logging in.'))),
+    preview));
+  dlg = openDialog(allocate ? tr(`分配給 ${name}`, `Allocate to ${name}`) : tr(`${name} 申請伺服器與 GPU`, `Ask for a server and GPUs for ${name}`), form);
 }
 
 // ---- machines: docker / sudo per machine (DESIGN §2.8) -----------------------------------

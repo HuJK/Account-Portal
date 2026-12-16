@@ -5,8 +5,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use portal_core::entity::*;
 use portal_core::service::{
-    GpuService, IdentityPatch, IdentityService, MountService, NewGpuRequest, NewIdentity, NodeService, NodeView,
-    RequestView,
+    GpuService, Holder, HolderView, IdentityPatch, IdentityService, MountService, NewGpuRequest, NewIdentity,
+    NodeService, NodeView, RequestView,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -395,7 +395,7 @@ fn default_identity(cx: &portal_core::service::Cx<'_>, org: OrgId) -> Result<Val
 fn node(v: &NodeView) -> Value {
     json!({
         "id": v.node.id.0, "team_id": v.node.team_id.0, "hostname": v.node.hostname, "seen_at": v.node.seen_at,
-        "gpu_mode": v.node.gpu_mode.as_str(), "identity": v.identity.as_ref().map(identity_ref),
+        "identity": v.identity.as_ref().map(identity_ref),
         "may_edit": v.may_edit,
         "gpus": v.gpus.iter().map(|g| json!({
             "id": g.gpu.id.0, "uuid": g.gpu.uuid, "index": g.gpu.index, "model": g.gpu.model,
@@ -421,11 +421,27 @@ fn end(r: &GpuRequest) -> Option<i64> {
     (!r.forever()).then_some(r.end_at)
 }
 
+/// `{kind: everyone}`, `{kind: group, id, label, personal}`, or `{kind: hidden}` for a
+/// project the viewer may not see.
+fn holder(h: &HolderView) -> Value {
+    match h {
+        HolderView::Everyone => json!({ "kind": "everyone", "label": "team-everyone" }),
+        HolderView::Group { id, label, personal } => {
+            json!({ "kind": "group", "id": id.0, "label": label, "personal": personal })
+        }
+        HolderView::Hidden => json!({ "kind": "hidden" }),
+    }
+}
+
 fn gpu_request(v: &RequestView, now: i64) -> Value {
     let r = &v.request;
     json!({
         "id": r.id.0, "team_id": r.team_id.0, "node": { "id": r.node.0, "hostname": v.hostname },
-        "group": v.group.as_ref().map(|(id, label)| json!({ "id": id.0, "label": label })),
+        "holder": holder(&v.holder),
+        "overlaps": v.overlaps.iter().map(|o| json!({
+            "id": o.request.id.0, "holder": holder(&o.holder), "gpus": o.gpus, "people": o.people,
+            "start_at": o.request.start_at, "end_at": end(&o.request), "state": state(&o.request, now),
+        })).collect::<Vec<_>>(),
         "gpus": v.gpus.iter().map(|(id, index)| json!({ "id": id.0, "index": index })).collect::<Vec<_>>(),
         "start_at": r.start_at, "end_at": end(r), "purpose": r.purpose, "status": r.status.as_str(),
         "state": state(r, now), "requested_by": v.requested_by, "reason": r.reason,
@@ -451,7 +467,7 @@ pub async fn nodes(State(app): State<AppRef>, headers: HeaderMap, Path(team): Pa
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct NodeReq {
-    gpu_mode: Option<String>,
+    /// `null`: none, the org's default; left out: as it is.
     #[serde(default, deserialize_with = "nullable")]
     identity: Option<Option<i64>>,
 }
@@ -463,20 +479,10 @@ pub async fn node_update(
     Body(req): Body<NodeReq>,
 ) -> Api {
     app.write_as(&headers, move |cx, who| {
-        let mode = match req.gpu_mode.as_deref() {
-            None => None,
-            Some(m) => Some(
-                GpuMode::parse(m)
-                    .ok_or_else(|| portal_core::DomainError::Invalid("gpu_mode is shared, mixed or reserved".into()))?,
-            ),
+        let v = match req.identity {
+            Some(i) => GpuService::set_node(cx, &who.actor, NodeId(id), i.map(IdentityId))?,
+            None => GpuService::node(cx, &who.actor, NodeId(id))?,
         };
-        let v = GpuService::set_node(
-            cx,
-            &who.actor,
-            NodeId(id),
-            mode,
-            req.identity.map(|i| i.map(IdentityId)),
-        )?;
         Ok(Json(node(&v)))
     })
     .await
@@ -563,11 +569,37 @@ pub async fn group_request(
     Path(group): Path<i64>,
     Body(req): Body<AskGpuReq>,
 ) -> Api<(StatusCode, Json<Value>)> {
+    claim(app, headers, Holder::Group(GroupId(group)), req).await
+}
+
+/// team-everyone's claims (§11.2).
+pub async fn everyone_requests(State(app): State<AppRef>, headers: HeaderMap, Path(team): Path<i64>) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        let list = GpuService::of_everyone(cx, &who.actor, TeamId(team))?;
+        Ok(Json(json!(list
+            .iter()
+            .map(|v| gpu_request(v, cx.now))
+            .collect::<Vec<_>>())))
+    })
+    .await
+}
+
+/// Allocates to team-everyone: whoever approves.
+pub async fn everyone_request(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(team): Path<i64>,
+    Body(req): Body<AskGpuReq>,
+) -> Api<(StatusCode, Json<Value>)> {
+    claim(app, headers, Holder::Everyone(TeamId(team)), req).await
+}
+
+async fn claim(app: AppRef, headers: HeaderMap, to: Holder, req: AskGpuReq) -> Api<(StatusCode, Json<Value>)> {
     app.write_as(&headers, move |cx, who| {
         let r = GpuService::request(
             cx,
             &who.actor,
-            GroupId(group),
+            to,
             NewGpuRequest {
                 node: NodeId(req.node),
                 gpus: req.gpus.into_iter().map(GpuId).collect(),
@@ -647,6 +679,29 @@ pub async fn gpu_release(State(app): State<AppRef>, headers: HeaderMap, Path(id)
     app.write_as(&headers, move |cx, who| {
         GpuService::release(cx, &who.actor, GpuRequestId(id))?;
         Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TakeBackReq {
+    gpus: Vec<i64>,
+}
+
+/// Takes GPUs out of an approved claim; answers the claim that goes on with the rest.
+pub async fn gpu_take_back(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<TakeBackReq>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        let gpus: Vec<GpuId> = req.gpus.into_iter().map(GpuId).collect();
+        let r = GpuService::take_back(cx, &who.actor, GpuRequestId(id), &gpus)?;
+        Ok(Json(
+            json!({ "id": r.id.0, "gpus": r.gpus.iter().map(|g| g.0).collect::<Vec<_>>() }),
+        ))
     })
     .await
 }
@@ -771,10 +826,13 @@ pub fn todo_items(
         let team = cx.store.team_get(v.request.team_id)?;
         out.push(json!({
             "kind": "gpu", "team_id": team.id.0, "team": team.name, "id": v.request.id.0,
-            "name": v.group.as_ref().map(|(_, l)| l.clone()).unwrap_or_default(),
+            "name": match &v.holder { HolderView::Group { label, .. } => label.clone(), _ => String::new() },
             "by": v.requested_by, "at": v.request.created_at,
             "detail": gpu_request(&v, cx.now),
-            "link": match &v.group { Some((g, _)) => format!("/groups/{}", g.0), None => format!("/teams/{}/gpus", team.id.0) },
+            "link": match &v.holder {
+                HolderView::Group { id, .. } => format!("/groups/{}", id.0),
+                _ => format!("/teams/{}/gpus", team.id.0),
+            },
         }));
     }
     Ok(out)

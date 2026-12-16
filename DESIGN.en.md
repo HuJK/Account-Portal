@@ -64,7 +64,7 @@ Org ──< Team ──< User ──(1:1)── UserGroup (special group)
 Resource (org_id / team_id / group_id, all nullable; kind='storage' is a resource pool, §10)
 Storage ──< Volume ──< Volume ──< …       a tree; every Volume belongs to one Group of the same team
 Org ──< Identity (§2.11) ──< members / admins (all Accounts)
-Team ──< Node ──< GPU (§11); GPU requests belong to project groups
+Team ──< Node ──< GPU (§11); claims (§11.2) belong to project groups, a person's own user group or team-everyone
 ```
 
 ### 2.3 Team ranges
@@ -120,7 +120,7 @@ line, the DB is the backstop:
 | Delete org | Rejected while it has teams (RESTRICT); resource.org_id → NULL |
 | Delete team | CASCADE deletes users/groups/ranges/machine tokens; resource.team_id → NULL (group_id nulled via group deletion). UI requires typing the team name to confirm |
 | Delete user | CASCADE deletes the user group, ssh keys, group memberships; group.owner → NULL; the Account is untouched. Refused while the user group owns volumes that are not archived (§10.6); **also refused while files on the NAS still have the uid or the user group's gid** (v0.26): a deleted uid is given to a new user later, who would take those files over, the home folder too. The uid is checked on the mount points that measure users, the gid on those that measure user groups, by the same rule as the next row; but the uid's files count wherever they are, archived volumes included, since a restore does not change owners. The data has to be moved away or given to somebody else first; to only keep the person from logging in, lock the user. In a bulk delete one refusal stops the whole batch, and the error names the user |
-| Delete group | See invariant 7; memberships CASCADE; resource.group_id → NULL. Refused while it owns volumes that are not archived (§10.6); **also refused while files on the NAS still have its gid** (v0.26): a deleted gid is given to a new project later (the lowest free one in the range), which would take those files over. It goes by the group usage each mount point last reported (§10.11, about every 5 minutes), on the mount points that measure projects; archived volumes are in the trash, out of everybody's reach, so their measured size (`trash_bytes`) is taken off, and a mount point whose archived volumes are not measured yet is not checked this time. The error lists the usage on each mount point and how long ago it was read. Also refused while it has approved GPU requests that have not ended (v0.27, §11.2) |
+| Delete group | See invariant 7; memberships CASCADE; resource.group_id → NULL. Refused while it owns volumes that are not archived (§10.6); **also refused while files on the NAS still have its gid** (v0.26): a deleted gid is given to a new project later (the lowest free one in the range), which would take those files over. It goes by the group usage each mount point last reported (§10.11, about every 5 minutes), on the mount points that measure projects; archived volumes are in the trash, out of everybody's reach, so their measured size (`trash_bytes`) is taken off, and a mount point whose archived volumes are not measured yet is not checked this time. The error lists the usage on each mount point and how long ago it was read. Also refused while it has approved claims (servers, GPUs) that have not ended (v0.27, §11.2) |
 | Delete identity | Refused while resources (nodes, GPUs, mount points) belong to it; members, identity admins and identity requests CASCADE (v0.27, §2.11) |
 | Delete account | posix users' account_id → SET NULL (the posix account survives, back to unclaimed) |
 
@@ -335,7 +335,7 @@ The sidebar has "To do" and "Notifications", each with a count, refreshed on eve
 - **Nobody is told what they did themselves**: a reviewer does not hear of their own rejection, for one.
 - Each is read or unread; opening one marks it read and goes to the page it is about; all can be marked read at once. The newest 200 of an account are kept.
 - Notifications are in the web interface only; no email yet (accounts have an email field, so it can be added later).
-- **Identities and GPUs** (v0.27): identity requests go on the to-do list of that identity's admins; GPU requests on the list of those with `gpus.approve` who fit the GPUs' identity (§11.4). `/me/todo` gains the kinds `identity` and `gpu`.
+- **Identities and GPUs** (v0.27): identity requests go on the to-do list of that identity's admins; server and GPU requests on the list of those with `gpus.approve` who see the whole request, with their overlaps (§11.4). `/me/todo` gains the kinds `identity` and `gpu`.
 
 ```
 GET  /me/badges                                   # {unread, todo}: the sidebar's two numbers
@@ -2327,52 +2327,56 @@ POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{k
 
 ---
 
-## 11. Resources: Compute Nodes and GPUs (v0.27)
+## 11. Resources: Servers and GPUs of the Compute Nodes (v0.27; claims since v0.28)
 
-Projects ask for the GPUs of compute nodes and use them for a set time. The portal keeps which GPUs each node has, and who may use them when. The portal does not touch containers: it hands the rules to `portal-agent` on the node, the agent works out what everybody may use right now and writes it into local files, and whatever starts containers (code-server-hub) reads them and decides when to restart a container.
+A compute node has two kinds of resources: the **server** (logging in) and its **GPUs** (seen in a container). Both go by **claims**: a project group, a person's own user group or team-everyone holds a node and some of its GPUs for a time, or with no end; identities (§2.11) are checked on top. The portal does not touch containers: it hands the rules to `portal-agent` on the node, the agent works out what everybody may use right now and writes it into local files, and whatever starts containers (code-server-hub) reads them and decides when to restart a container. Who may log in where goes to the nodes with the account snapshot (§2.8).
 
-### 11.1 Nodes and GPUs
+### 11.1 Nodes, GPUs and who gets them
 
 - **A node is a machine token** (§6.1): every node already has its own token, named after the host. The node (`nodes`) is made the first time its token reports, and belongs to the token's team. Which identity it belongs to is an org-level setting (§2.11).
-- **A machine installed again**: a new token that reports the hostname of a node of the team takes that node over, with its mode and identities.
-- **Report first, sync later**: `portal-agent report` tells the portal the hostname and GPUs and syncs nothing. Once the node is in the portal its identity can be set (§2.11) before accounts are synced, so nobody logs in before the identity is in place.
+- **A new node is team-everyone's first** (v0.28): when it first reports, team-everyone holds its server and every GPU it reported, with no end, which is what the default `shared` used to be. To give it to some people only, take GPUs back from team-everyone or release its server (§11.2). A GPU that shows up later (a card swap, say) is nobody's until it is allocated.
+- **A machine installed again**: a new token that reports the hostname of a node of the team takes that node over, with its identities and claims.
+- **Report first, sync later**: `portal-agent report` tells the portal the hostname and GPUs and syncs nothing. Once the node is in the portal its identity and claims can be set before accounts are synced, so nobody logs in before that.
 - **The list of machines**: the team's Servers tab lists every node with its docker / sudo (§2.8).
 - **The agent reports** (`POST /sync/v1/node`): `portal-agent follow` reports the hostname and the GPUs `nvidia-smi` sees (UUID, index, model, memory). It sends them when they change, and once an hour as a heartbeat. When `nvidia-smi` fails nothing is sent, rather than a node without GPUs.
-- **GPUs are known by UUID**: the index can change after a reboot or a card swap; the UUID does not. The web shows the index. A GPU missing from the report is marked absent, and its past requests are kept.
+- **GPUs are known by UUID**: the index can change after a reboot or a card swap; the UUID does not. The web shows the index. A GPU missing from the report is marked absent, and its past claims are kept.
+- **Who gets what** (checked twice):
+  - **Logging in to a node**: a member of the holder of an active claim on it (on its server, or on any of its GPUs), **and** fitting the node's identity.
+  - **Seeing a GPU in a container**: a member of the holder of an active claim on that GPU, **and** fitting the GPU's identity (its own, or the node's).
+  - Members of a holder: a project group's members; for a person's own group, that person; for team-everyone, everybody of the team.
+  - A locked user gets nothing. Whoever may not log in has their account synced all the same, locked on that node.
 - **Identity** (§2.11): a node can belong to an identity, and its GPUs follow it unless a GPU is given its own.
-- **Mode**: one per node, saying who gets the GPUs nobody asked for.
-
-| Mode | GPUs nobody asked for | When |
-|---|---|---|
-| `shared` (the default for new nodes) | everybody whose identities fit gets them | the same as code-server-hub's former `"all"` |
-| `mixed` | the same, but a GPU with an active request goes only to the project that asked, for that time | suggested when requests start being used |
-| `reserved` | nobody; only projects that asked get GPUs | requests only |
-
-- Going from `shared` to `mixed` takes no GPU from anybody as long as no request is active.
-- **Who may change them** (the mode, the node's identity, a single GPU's identity): the org admin, and team admins of the node's team who hold that identity.
+- **What one sees**: nodes and GPUs go by identity; whoever does not fit does not see them, team admins included (the org admin sees all). A claim shows as soon as one of its GPUs can be seen, with just those GPUs; a claim for logging in only, when the node's identity fits.
+- **No more node modes** (v0.28): the per-node `shared` / `mixed` / `reserved` are gone. Migrating made `shared` and `mixed` a claim of team-everyone on the server and all GPUs with no end, and `reserved` one on the server only; everybody has what they had, and no container restarts for it.
+- **Who may change identities** (the node's, a single GPU's): the org admin, and team admins of the node's team who hold that identity.
   - A single GPU: the team admin must hold the GPU's current identity; a GPU with no identity can be changed by any team admin of that team.
-  - A whole node (mode, the node's identity): the team admin must be able to see every GPU on the node, since the change touches all of them.
+  - The node's identity: the team admin must be able to see every GPU on the node, since the change touches all of them.
   - When changing an identity, a team admin can only pick one they hold, or none. Picking one they do not hold would hand the resource to an identity they are not in, which they could then neither see nor undo; that is for the org admin.
   - Model, memory and UUID come from the agent and cannot be changed.
   - Every change is audited.
 
-### 11.2 Requests
+### 11.2 Claims: asking and allocating
 
-- **They belong to a project**: a request is "this project group, this node, these GPUs, from then to then, for this".
-- **Who may ask**: the owner and admins of the project group (and team admins). The person asking must fit the identity of those GPUs.
-- **Time**: it can start now or later; a start up to 10 minutes in the past counts as now. The longest is set per team (`gpu_max_days`, 14 days by default).
-- **Clashes**: on one GPU, approved requests may not overlap. Pending ones may; approving checks again, and the first approved wins.
-- **States**: pending → approved (not started, "scheduled" on the pages) → active → ended; also rejected, withdrawn (while pending) and released early (by the project's owner or an admin). Starting and ending happen when the time comes; the database only stores "approved", active and ended follow from the time.
-- **Extending**: asking to move the end later is a pending request pointing at the original (`extends`), reviewed like a new one; approving moves the original's end and drops the extension. Until then the old end stands.
-- **Approval**: a new permission, `gpus.approve` (§3.1). Team admins have it; it can be bound to reviewers or a role of its own. A reviewer must fit the GPUs' identity to see the request at all (§2.11). A team can let requests up to a threshold (at most so many GPUs for so many days) through on their own; it is off by default, so every request needs somebody to approve it. Extensions go by the same threshold.
-- **Who gets them**: while a request is active, the members of its project group who fit each GPU's identity. A project's members share its GPUs and work out among themselves who uses which.
-- **Allocating** (v0.27): whoever has `gpus.approve` can give GPUs to a project straight from its page: in force at once, with no approval and no limit on days; the end may be left out, for no end.
-  - That is how a service gets its GPUs: a service running on the node (an ASR or a TTS in docker, say) belongs to a project (lab-admin, say), and the GPUs it uses are allocated to that project with no end. The project's members look after the service, and their containers get those GPUs too.
-  - Nobody else gets them only on a `mixed` or `reserved` node; on a `shared` one everybody keeps them (§11.1), and the page says so when allocating.
-  - An allocation with no end cannot be extended; to take it back, release it. Until then the project cannot be deleted.
+- **A claim** is "this holder, this node, these of its GPUs (maybe none: logging in only), from then to then (maybe with no end), for this". Holding a GPU holds its server too.
+- **Holders** are of three kinds:
+  - **A project group**: its owner and admins (and team admins) ask.
+  - **A person's own user group**: a GPU or a node for one person alone. The person may ask; whoever approves allocates on the user's page or their group's page.
+  - **team-everyone**: one per team, with everybody of the team in it; nobody is added or removed, it cannot be deleted, and only whoever approves allocates to it. What it holds is what everybody shares; to give a GPU to some project alone, take it back from team-everyone first.
+- **Asking**: the person asking must fit the identity of those GPUs (for logging in only: the node's). It can start now or later; a start up to 10 minutes in the past counts as now. The longest is set per team (`gpu_max_days`, 14 days by default).
+- **Allocating**: whoever has `gpus.approve` gives to a project, a person or team-everyone directly: in force at once, with no approval and no limit on days; the end may be left out, for no end.
+  - That is how a service gets its GPUs: a service running on the node (an ASR or a TTS in docker, say) belongs to a project (lab-admin, say); its GPUs are taken back from team-everyone and allocated to that project with no end.
   - The database stores 9999-12-31 23:59:59 UTC (`end_at` = 253402300799): overlap checks, reminders and agents of any version take it as an end that never comes; the API says `null`.
-- **Deleting the project group**: refused while it has approved requests that have not ended (§2.5).
-- **The project page** lists only the requests on GPUs the viewer may see.
+- **Overlaps**: only on GPUs; everybody logs into a server together anyway. A GPU may have several holders at overlapping times: technically a GPU is not exclusive, but usually it needs to be, so whoever approves decides.
+  - The form lists the claims a request would overlap as it is filled in (which holder, which GPUs, when); the to-do list shows them for every request too, with how many people each holder is.
+  - Approving lets them share; it takes nothing from anybody.
+  - **Approving on its own only without overlaps**: otherwise, while a project holds GPU 3, a short request for GPU 3 within the threshold would go through by itself and get in that project's way. Overlapping team-everyone counts too.
+- **Taking GPUs back**: whoever approves takes some GPUs out of an approved claim and the rest stays (GPUs 0 and 1 out of team-everyone's, say). A claim that has started ends now and stays in the history, and the rest goes on from now as a claim of its own; one that has not started just changes. Only GPUs one sees can be taken; pending extensions are dropped.
+- **States**: pending → approved (not started, "scheduled" on the pages) → active → ended; also rejected, withdrawn (while pending) and released early (by the holder's managers or whoever approves; team-everyone's only by whoever approves). Starting and ending happen when the time comes; the database only stores "approved", active and ended follow from the time.
+- **Logging in follows the time**: when a claim starts or ends, who may log in changes. Once a minute the server notes claims that just started or ended (`started_seen`, `ended_seen`), which moves the team's serial, and the nodes lock and unlock accounts at their next sync.
+- **Extending**: asking to move the end later is a pending request pointing at the original (`extends`), reviewed like a new one; approving moves the original's end and drops the extension. Until then the old end stands. A claim with no end cannot be extended.
+- **Approval**: the permission `gpus.approve` (§3.1). Team admins have it; it can be bound to reviewers or a role of its own. Deciding takes seeing the whole request (fitting the identity of all its GPUs). A team can let requests up to a threshold (at most so many GPUs for so many days) through on their own; it is off by default. Extensions go by the same threshold.
+- **The members of a holder share** its GPUs and work out among themselves who uses which.
+- **Deleting the project group**: refused while it has approved claims that have not ended (§2.5).
 
 ### 11.3 On the node: portal-agent and code-server-hub
 
@@ -2380,25 +2384,25 @@ The portal does not give a node "what everybody has now" but **the rules and the
 
 - every user of the team who is not locked, and those who are;
 - the identities used, with their members (usernames) and when each membership ends;
-- the node's mode, and each GPU's UUID, index and identity;
-- approved requests that have not ended: GPUs, start, end, the project's members;
+- the mode, always `reserved` (every GPU goes by claims; agents of any version read it so), and each GPU's UUID, index and identity;
+- approved claims with GPUs that have not ended: GPUs, start, end, the holder's members (everybody for team-everyone);
 - the team's mount points with their identities (§2.11).
 
 What everybody has at a given moment is worked out in `portal-types` (`AccessPlan::gpus_at`): the portal's pages and the agent on the node use the same code.
 
 ```
 The GPUs person u has at time t:
-  GPUs of active requests: t within the time, u a member of the project that asked, u fitting that GPU's identity
-  plus GPUs nobody asked for: shared   → every GPU whose identity u fits
-                              mixed    → the same, less those with an active request at t
-                              reserved → none
+  GPUs of active claims: t within the time, u a member of the holder, u fitting that GPU's identity
   a locked user: none
+Whether u may log in to node n (machines[n].only in the account snapshot, worked out by the server):
+  an active claim on n at t, u a member of its holder, u fitting the node's identity
+  held by team-everyone and the node has no identity: anybody (no only)
 ```
 
 **portal-agent** (`follow`, the sync service already running on every node):
 
-- After every long poll (at most 25 seconds): reports the node when due, fetches the plan with `If-None-Match` (304 when unchanged), works out "now" from the last plan, and rewrites the two files atomically when they changed. So a request takes effect within half a minute of its start or end. `/sync/v1/watch` gained an `access` parameter: a changed plan wakes the long poll.
-- The plan is kept in the agent's state directory, and **while the portal cannot be reached the agent keeps using the last one**: approved requests start and end on time; new approvals wait until it is back.
+- After every long poll (at most 25 seconds): reports the node when due, fetches the plan with `If-None-Match` (304 when unchanged), works out "now" from the last plan, and rewrites the two files atomically when they changed. So a claim takes effect within half a minute of its start or end. `/sync/v1/watch` gained an `access` parameter: a changed plan wakes the long poll.
+- The plan is kept in the agent's state directory, and **while the portal cannot be reached the agent keeps using the last one**: approved claims start and end on time; new approvals wait until it is back.
 - `portal-agent sync` (the 15-minute safety net) does it too.
 - The agent never touches containers.
 
@@ -2418,7 +2422,7 @@ The GPUs person u has at time t:
 **code-server-hub**: through the hooks it already has (`/etc/code-server-hub/conf_gpu.py`); the hub's code is not changed. The portal's `conf_gpu.py` (`deploy/code-server-hub-conf_gpu.py` in the repo, served as `/install/code-server-hub/conf_gpu.py`):
 
 - `get_gpus(user)`: reads `gpus.json`. Listed people get what it says; those not listed keep what they had (`util/gpuuser.json`, or every GPU); before there is a file, the hub's mirror, then the old policy.
-- **GPUs are named as the node's NVIDIA CDI spec names them**: newer `nvidia-ctk` by index, older ones (1.13, say) only by UUID. `conf_gpu.py` reads the hub's `nvidia-cdi.json` and uses the index when there is one, otherwise the UUID. So `shared` gives exactly the GPUs `"all"` gave, and taking over restarts no container as "GPUs taken away".
+- **GPUs are named as the node's NVIDIA CDI spec names them**: newer `nvidia-ctk` by index, older ones (1.13, say) only by UUID. `conf_gpu.py` reads the hub's `nvidia-cdi.json` and uses the index when there is one, otherwise the UUID. So team-everyone's claims give exactly the GPUs `"all"` gave, and taking over restarts no container as "GPUs taken away".
 - `watch_gpus(hub)`: looks at the file every 2 seconds and, when it changed, hands it to `cshub-policy-watch` (`hub.snapshot`), which works it out again and restarts as `restart_policy` says.
 - `restart_policy`: when GPUs or mounts are taken away, five minutes of grace (to save a checkpoint) before the restart; additions restart nothing and apply at the container's next start.
 - **Installing**: the node install command (`install/node.sh`) puts it in place when the node has `/etc/code-server-hub` and no `conf_gpu.py` yet; it never overwrites one. The hub only accepts settings files and directories owned by root and not writable by group or others.
@@ -2427,29 +2431,40 @@ The GPUs person u has at time t:
 
 ### 11.4 Web, notifications and limits
 
-- **GPU tab** (under each team in the sidebar, and a tab of the team page): the nodes one may see (by identity) and each of their GPUs, with its identity and how many people have it now; per GPU a timeline of the next 14 days (solid approved, dashed pending); each node's mode and last report. The org admin and team admins whose identities fit change modes and identities there; team admins set the request rules (longest request, threshold for approving on its own).
-- **The project page** gets a "GPU" panel: the project's requests and their state. The owner and admins can ask, extend, withdraw and release early. Asking starts with the node and GPUs, shows the requests that node already has, then the time and the purpose.
-- **To do** (§2.10): people with `gpus.approve` see pending GPU requests and extensions (only those whose identities they fit); identity admins see identity requests.
-- **Notifications**: a request approved, rejected or released early by somebody else (to whoever asked and the project owner); a day and an hour before the end (the server looks every minute); ended; the outcome of an identity request; an identity about to end (to the person and the identity's admins).
-- **Limits**: GPUs are controlled only inside containers. On the host `/dev/nvidia*` is 0666, so anybody who logs into the host directly can use any of them, and the docker group (§2.8) is root anyway. For requests to really bind, logging into hosts has to be limited too (§12).
+- **Servers & GPUs tab** (under each team in the sidebar, and a tab of the team page):
+  - **team-everyone**: its claims; whoever approves takes GPUs back, releases, and allocates to team-everyone here.
+  - **Every node one may see** (by identity): its identity, last report and the holders who may log in now; each GPU's identity, the holders it has now and how many people have it; a timeline of the next 14 days with a row per GPU, overlapping claims stacked, solid approved, dashed pending, light team-everyone, and a row for claims to log in only. The org admin and team admins whose identities fit change identities here.
+  - Team admins set the request rules (longest request, threshold for approving on its own).
+- **The project page**, and **a person's own**, get a "Servers and GPUs" panel: the holder's claims, their state and overlaps. The owner and admins ask, extend, withdraw and release early; whoever approves allocates, takes GPUs back and releases there. The user's page (for team admins) has one too, for the user's own group.
+  - Asking starts with the node, each GPU marked with who holds it now; ticking no GPU means logging in only; the claims it would overlap show as the time is filled in.
+- **To do** (§2.10): people with `gpus.approve` see pending requests and extensions with their overlaps (only those they see whole); identity admins see identity requests.
+- **Notifications**: a request approved, rejected or released early by somebody else; an allocation; GPUs taken back (to whoever asked and the holder's owner, for a person's own group the person); a day and an hour before the end (the server looks every minute); ended; the outcome of an identity request; an identity about to end (to the person and the identity's admins).
+- **Limits**: GPUs are controlled only inside containers. On the host `/dev/nvidia*` is 0666, so anybody who logs into the host can use any of them, and the docker group (§2.8) is root anyway. Logging in itself is limited by claims (accounts are locked on nodes they may not log into); for GPU claims to really bind, using GPUs on the host directly has to be limited too (§12).
 
 ```
-GET    /teams/{team}/nodes                       # the nodes one may see: {nodes: [{id, hostname, seen_at, gpu_mode, identity, may_edit,
+GET    /teams/{team}/nodes                       # the nodes one may see: {nodes: [{id, hostname, seen_at, identity, may_edit,
                                                  #   gpus: [{id, uuid, index, model, memory_mb, present, identity, own_identity, may_edit}]}],
                                                  #   max_days, auto: {gpus, days} | null}
-PATCH  /nodes/{n}                                # {gpu_mode?, identity?}: org admin, or a team admin who sees the whole node (§11.1)
+PATCH  /nodes/{n}                                # {identity}: org admin, or a team admin who sees the whole node (§11.1)
 PATCH  /gpus/{g}                                 # {identity}: org admin, or a team admin who holds the GPU's identity; null = follow the node
 GET    /nodes/{n}/schedule?from=&to=             # {from, to, requests: [...], now: {username: [uuid]}}: now and 14 days on by default; what one may see
 PUT    /teams/{team}/gpu-settings                # {max_days?, auto?: {gpus, days} | null}: team admin
-GET    /groups/{g}/gpu-requests                  # the project's requests: [{id, node, group, gpus: [{id, index}], start_at, end_at (null: no end), purpose,
-                                                 #   status, state: pending|scheduled|active|ended|rejected|withdrawn|released, extension?}]
-POST   /groups/{g}/gpu-requests                  # {node, gpus: [id], start_at, end_at, purpose, allocate?}: the project's owner, admins; answers its status
+GET    /groups/{g}/gpu-requests                  # a project's or a person's claims: [{id, node, holder, gpus: [{id, index}] (those one sees; [] = log in only),
+                                                 #   start_at, end_at (null: no end), purpose, status,
+                                                 #   state: pending|scheduled|active|ended|rejected|withdrawn|released, extension?,
+                                                 #   overlaps: [{id, holder, gpus: [index], people, start_at, end_at, state}]}]
+                                                 #   holder: {kind: everyone} | {kind: group, id, label, personal} | {kind: hidden}
+POST   /groups/{g}/gpu-requests                  # {node, gpus: [id] ([] = log in only), start_at, end_at, purpose, allocate?}:
+                                                 #   the project's owner, admins, or the person for their own; answers its status
                                                  #   allocate = allocating (gpus.approve): approved at once, no day limit, end_at may be null (no end)
+GET    /teams/{team}/everyone/gpu-requests       # team-everyone's claims
+POST   /teams/{team}/everyone/gpu-requests       # allocates to team-everyone: gpus.approve, allocate must be true
+POST   /gpu-requests/{r}/take-back               # {gpus: [id]}: takes GPUs back (gpus.approve); answers the claim that goes on, {id, gpus}
 POST   /gpu-requests/{r}/extend                  # {end_at}: makes a request to extend
 POST   /gpu-requests/{r}/approve                 # gpus.approve
 POST   /gpu-requests/{r}/reject                  # {reason?}
-POST   /gpu-requests/{r}/withdraw                # while pending: whoever asked, the project's owner or admins
-POST   /gpu-requests/{r}/release                 # approved and not ended: the project's owner or admins; one not started is cancelled
+POST   /gpu-requests/{r}/withdraw                # while pending: whoever asked, the holder's managers
+POST   /gpu-requests/{r}/release                 # approved and not ended: the holder's managers or whoever approves; one not started is cancelled
 GET    /me/todo                                  # gains the kinds identity and gpu
 GET    /sync/v1/access                           # the node's AccessPlan; ETag, ?wait= long poll
 GET    /sync/v1/watch?accounts=&nodes=&access=   # gains access: the plan's tag
@@ -2460,18 +2475,18 @@ CREATE TABLE nodes (id INTEGER PRIMARY KEY,
                     team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
                     token_id INTEGER NOT NULL UNIQUE REFERENCES machine_tokens(id) ON DELETE CASCADE,
                     hostname TEXT NOT NULL, seen_at INTEGER,
-                    gpu_mode TEXT NOT NULL DEFAULT 'shared' CHECK (gpu_mode IN ('shared','mixed','reserved')),
-                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;
+                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;   -- gpu_mode gone in v0.28
 CREATE TABLE gpus (id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
                    uuid TEXT NOT NULL UNIQUE, idx INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '',
                    memory_mb INTEGER NOT NULL DEFAULT 0, present INTEGER NOT NULL DEFAULT 1,
                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;   -- NULL: follow the node
-CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,
+CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,     -- claims (asked for, allocated)
                            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
-                           group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,  -- live ones block in the service
+                           group_id INTEGER REFERENCES groups(id) ON DELETE CASCADE,  -- NULL: team-everyone; live ones block in the service
                            node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-                           gpus TEXT NOT NULL,                 -- JSON array of gpus.id
-                           start_at INTEGER NOT NULL, end_at INTEGER NOT NULL, purpose TEXT NOT NULL DEFAULT '',
+                           gpus TEXT NOT NULL,                 -- JSON array of gpus.id; [] = log in only
+                           start_at INTEGER NOT NULL, end_at INTEGER NOT NULL,   -- 253402300799: no end
+                           purpose TEXT NOT NULL DEFAULT '',
                            status TEXT NOT NULL DEFAULT 'pending'
                                   CHECK (status IN ('pending','approved','rejected','withdrawn','released')),
                            extends INTEGER REFERENCES gpu_requests(id) ON DELETE CASCADE,
@@ -2480,7 +2495,9 @@ CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,
                            reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
                            decided_at INTEGER, released_at INTEGER,
                            told INTEGER NOT NULL DEFAULT 0,    -- reminders sent: 1 a day before, 2 an hour before, 3 ended
+                           started_seen INTEGER, ended_seen INTEGER,   -- when the server noted the start / end (moves the serial)
                            CHECK (end_at > start_at)) STRICT;
+-- an approved claim added, changed or deleted, or noted as started / ended, moves the team's serial (logging in is in the account snapshot)
 ALTER TABLE teams ADD COLUMN gpu_max_days INTEGER NOT NULL DEFAULT 14;
 ALTER TABLE teams ADD COLUMN gpu_auto_gpus INTEGER;   -- threshold for approving on its own; NULL: every request needs somebody
 ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
@@ -2491,7 +2508,8 @@ ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
 1. **Identities** (§2.11): done.
 2. **Nodes and GPUs**: done; code-server-hub reads them.
 3. **Isolating mount points by identity** (§2.11): the portal's side is done (visibility on the web, the agent's `mounts.json`); permissions on the NAS and the hub's `conf_storage.py` are not.
-4. **Limiting host logins** (§12).
+4. **Claims instead of node modes** (v0.28, §11.1, §11.2): done.
+5. **Limiting direct GPU use on hosts** (§12).
 
 ---
 
@@ -2504,6 +2522,6 @@ ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
 - libSQL embedded replicas for multi-site reads.
 - A per-team `posix_hash_scheme` fallback switch (generate `$6$` instead) for
   legacy machines without yescrypt (CentOS 7 / musl).
-- Limiting host logins: one more host group, `login`, and `AllowGroups` in the nodes' sshd; `/dev/nvidia*` reachable only from containers. Without it GPU requests bind containers only (§11.4).
+- Limiting direct GPU use on hosts: `/dev/nvidia*` reachable only from containers. Logging in is limited by claims already (v0.28, §11.1); without this GPU claims bind containers only (§11.4).
 - Different access for several groups on one directory: needs ACLs, or node-side enforcement with an eBPF LSM (single identity on the NAS).
 - Turning `portal_nfs` (§10.7) into a filesystem-agnostic stacking filesystem, so the same rules can apply to storage other than NFS.

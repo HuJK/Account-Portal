@@ -68,7 +68,11 @@ impl SyncService {
                 }
                 rules.host_groups = Some(own);
             }
-            if let Some(i) = node.identity.filter(|i| Some(*i) != default) {
+            // Who may log in (§11.1): whoever a live claim on the node covers, and of them
+            // only the members of the node's identity. team-everyone with no identity: anybody.
+            let claimed = super::gpu::logins(store, &node, now)?;
+            let identity = node.identity.filter(|i| Some(*i) != default);
+            if let Some(i) = identity {
                 if let std::collections::btree_map::Entry::Vacant(slot) = members_of.entry(i) {
                     let accounts: Vec<AccountId> = store
                         .identity_members(i)?
@@ -83,7 +87,17 @@ impl SyncService {
                         .collect();
                     slot.insert(names);
                 }
-                rules.only = members_of.get(&i).cloned();
+            }
+            if claimed.is_some() || identity.is_some() {
+                let held = identity.and_then(|i| members_of.get(&i));
+                rules.only = Some(
+                    users
+                        .iter()
+                        .filter(|u| claimed.as_ref().is_none_or(|c| c.contains(&u.id)))
+                        .map(|u| u.username.as_str().to_string())
+                        .filter(|name| held.is_none_or(|h| h.contains(name)))
+                        .collect(),
+                );
             }
             if rules != MachineRules::default() {
                 machines.insert(node.hostname.clone(), rules);

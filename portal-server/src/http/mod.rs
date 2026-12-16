@@ -352,11 +352,16 @@ fn management() -> Router<AppRef> {
             "/groups/{group}/gpu-requests",
             get(access::group_requests).post(access::group_request),
         )
+        .route(
+            "/teams/{team}/everyone/gpu-requests",
+            get(access::everyone_requests).post(access::everyone_request),
+        )
         .route("/gpu-requests/{request}/extend", post(access::extend))
         .route("/gpu-requests/{request}/approve", post(access::gpu_approve))
         .route("/gpu-requests/{request}/reject", post(access::gpu_reject))
         .route("/gpu-requests/{request}/withdraw", post(access::gpu_withdraw))
         .route("/gpu-requests/{request}/release", post(access::gpu_release))
+        .route("/gpu-requests/{request}/take-back", post(access::gpu_take_back))
         // accounts (system admin)
         .route("/accounts", get(admin::accounts).post(admin::account_create))
         .route(
