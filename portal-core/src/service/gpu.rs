@@ -1060,6 +1060,29 @@ impl GpuService {
             .collect())
     }
 
+    /// The actor's own user in the node's team, and whether it may log in there now: a live
+    /// claim covers it and it holds the node's identity, as the node's accounts say (§11.1).
+    /// None when the actor has no user in the team.
+    pub fn login_of(cx: &Cx<'_>, actor: &Actor, node: NodeId) -> Result<Option<(String, bool)>> {
+        let view = Self::node(cx, actor, node)?;
+        let team = view.node.team_id;
+        let Some(&(_, id)) = actor.posix_users.iter().find(|(t, _)| *t == team) else {
+            return Ok(None);
+        };
+        let user = cx.store.user_get(id)?;
+        let default = cx.store.org_get(cx.scope(team)?.org)?.default_identity;
+        let fits = view
+            .node
+            .identity
+            .filter(|i| Some(*i) != default)
+            .is_none_or(|i| actor.holds(i, cx.now));
+        let claimed = logins(cx.store, &view.node, cx.now)?.is_none_or(|c| c.contains(&id));
+        Ok(Some((
+            user.username.as_str().to_string(),
+            fits && claimed && !user.locked,
+        )))
+    }
+
     /// How long requests may be, and what is approved without anybody looking: team admins.
     pub fn set_team(
         cx: &mut Cx<'_>,

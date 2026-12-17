@@ -120,6 +120,9 @@ pub struct StoragePatchReq {
     name: Option<String>,
     nfs_host: Option<String>,
     nfs_path: Option<String>,
+    /// Where people find it on the servers, e.g. `/data/nas07`; `null` or empty: not said.
+    #[serde(default, deserialize_with = "present")]
+    server_path: Option<Option<String>>,
     /// `managers` (team admins) or `everyone`: who may create volumes directly in it.
     child_policy: Option<ChildPolicy>,
     /// Template key a volume created directly in it gets by default; `null`: none.
@@ -136,7 +139,7 @@ pub async fn storage_update(
     app.write_as(&headers, move |cx, who| {
         let id = ResourceId(id);
         // Where it is on the NAS is the org's to say; what goes for creating in it, the team's.
-        if req.name.is_some() || req.nfs_host.is_some() || req.nfs_path.is_some() {
+        if req.name.is_some() || req.nfs_host.is_some() || req.nfs_path.is_some() || req.server_path.is_some() {
             StorageService::update(
                 cx,
                 &who.actor,
@@ -144,6 +147,7 @@ pub async fn storage_update(
                 req.name.as_deref(),
                 req.nfs_host.as_deref(),
                 req.nfs_path.as_deref(),
+                req.server_path.as_ref().map(|p| p.as_deref()),
             )?;
         }
         if req.child_policy.is_some() || req.child_template.is_some() {

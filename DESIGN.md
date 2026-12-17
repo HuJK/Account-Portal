@@ -1346,7 +1346,7 @@ v0.13 起，storage 底下每一層都是同一種東西。之前是三種：系
 
 | 概念 | 定義 |
 |---|---|
-| **Storage** | `resources` 表 `kind='storage'` 的一列，以 **NAS 上的位置**登記：位址加路徑，例：`10.0.0.7` 與 `/mnt/MainPool/Storage`。運算節點把它掛在哪裡由各節點決定，portal 不記錄。必須綁定單一 team：不同 team 的 gid range 可以重疊，共用一台 NAS 會撞號。它是樹的根，自己沒有 group |
+| **Storage** | `resources` 表 `kind='storage'` 的一列，以 **NAS 上的位置**登記：位址加路徑，例：`10.0.0.7` 與 `/mnt/MainPool/Storage`。運算節點把它掛在哪裡由各節點決定；storage 可以另記一個**伺服器上的路徑**（v0.29，例：`/data/nas07`），只用來顯示：每個存放區都標出它在伺服器上的位置（`/data/nas07/Dataset/Audio/AVSR`），使用者才知道去哪裡找。必須綁定單一 team：不同 team 的 gid range 可以重疊，共用一台 NAS 會撞號。它是樹的根，自己沒有 group |
 | **專案** | 就是 group（網頁上稱「專案群組」，強調一個專案 = 一個群組）。一般 user 可以自建並成為 owner 與第一個成員，gid 自動配號；每人可擁有的 group 數受 `teams.max_owned_groups` 限制（預設 10），避免耗盡 gid range |
 | **存放區**（volume） | 樹上的一個節點，也就是 NAS 上的一個目錄。每一個都屬於一個 group，有自己的讀寫權限，以及「誰能在它底下建立下層」。路徑是上層的路徑加自己的名稱，例：`Dataset/Audio/AVSR` |
 | **分區、分類** | 不是另一種東西，只是慣用的稱呼：管理員建在 storage 第一層的存放區（`Dataset`、`Models`、`Code`、`Other`）叫分區，分區底下用來歸類的（`Audio`、`Image`、`LLM`）叫分類。它們屬於一個管理用的 group（例：`lab-admin`），那個 group 的 owner 與 admins 就是能調整結構的人 |
@@ -1583,7 +1583,7 @@ daemon 套用後 `POST /sync/v1/storage/status` 回報已套用的 serial 與問
 
 ```
 GET/POST/PATCH/DELETE /teams/{team}/storages     # resources kind='storage'；system / org admin
-PATCH  /storages/{s}                             # {name?, nfs_host?, nfs_path?}：org admin；{child_policy?: managers|everyone, child_template?}：team admin
+PATCH  /storages/{s}                             # {name?, nfs_host?, nfs_path?, server_path?}：org admin（server_path：絕對路徑，null 或空字串 = 不顯示）；{child_policy?: managers|everyone, child_template?}：team admin
 GET/POST/DELETE /storages/{s}/tokens             # storage token（給 portal-nasd），明文只顯示一次
 GET/POST/PATCH/DELETE /volume-templates          # system / org admin
 POST   /teams/{team}/groups                      # 一般 user 也可呼叫：自建專案，受 max_owned_groups 限制
@@ -2046,7 +2046,7 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 
 ---
 
-## 11. 資源：運算節點的伺服器與 GPU（v0.27，v0.28 改成佔用）
+## 11. 資源：運算節點的伺服器與 GPU（v0.27，v0.28 改成佔用，v0.29 網頁改成卡片）
 
 運算節點上有兩種資源：**伺服器**（能不能登入）與 **GPU**（開容器時看不看得到）。兩者都由「佔用」決定：專案群組、個人的 user group 或 team-everyone 佔用某台節點與其中幾張 GPU 一段時間，或不設結束；身分（§2.11）再檢查一次。portal 不碰容器：它把規則交給節點上的 `portal-agent`，agent 算出「現在每個人能用哪些 GPU」寫成本機檔案，由啟動容器的程式（code-server-hub）讀取並決定何時重啟容器；誰能登入哪台則隨帳號快照（§2.8）送到節點。
 
@@ -2150,12 +2150,15 @@ portal 給節點的不是「現在每個人有什麼」，而是**規則與資�
 
 ### 11.4 網頁、通知與限制
 
-- **伺服器與 GPU 分頁**（側邊欄 team 底下、team 頁的分頁）：
-  - **team-everyone** 一塊：它的佔用；審核的人在這裡收回 GPU、釋出、分配給 team-everyone。
-  - **每台看得到的節點**（照身分）：身分、最後回報、現在能登入的持有者；每張 GPU 的身分、現在佔用它的持有者、拿得到的人數；時間軸是未來 14 天，每張 GPU 一列，重疊的佔用疊成好幾條，實線已核准、虛線待審、淺色是 team-everyone，只登入的佔用另有一列。org admin 與符合身分的 team admin 在這裡改身分。
+- **伺服器與 GPU 分頁**（側邊欄 team 底下、team 頁的分頁；v0.29 改成卡片）：
+  - **每台看得到的伺服器一塊**（照身分）：自己的身分（預設身分不標）、**你能不能登入**、GPU 型號與張數、最後回報。
+  - **GPU 卡片兩欄排列**：每張標出現在佔用它的專案（到何時）、「共用：大家都能用」（team-everyone）或沒有人佔用；你的容器現在看得到的標「你拿得到」；接下來的佔用（含待審）也標出來。佔用它的專案看不到時寫「其他專案」。
+  - **點卡片**：有專案佔用的進專案頁；共用或沒人佔用的進「申請」頁：列出你自己（個人的 user group）與你的專案，選一個就到它的專案頁，申請視窗已選好那台伺服器與那張 GPU。只是成員的專案標明要請 owner 或 admin 申請。審核的人在那裡改成分配，也能分配給其他專案或 team-everyone。
+  - **收合的「未來 14 天與所有佔用」**：時間軸（每張 GPU 一列，重疊的佔用疊成好幾條，實線已核准、虛線待審、淺色是 team-everyone）與這台的所有佔用；審核的人在這裡收回 GPU、釋出、核准或退回。
+  - 伺服器的「身分」視窗一次改伺服器與各張 GPU 的身分（org admin 與符合身分的 team admin）。
   - team admin 設定申請規則（最長天數、自動核准門檻）。
 - **專案頁**與**個人**多一塊「伺服器與 GPU」：持有者的佔用、狀態與重疊。owner 與 admin 可以申請、延長、撤回、提前釋出；審核的人在這裡分配、收回 GPU、釋出。使用者頁（team admin 看）也有一塊，是他個人的 user group 的。
-  - 申請時先選節點，每張 GPU 標出現在誰佔用；不勾 GPU 就是只登入；填時段時即時列出會重疊的佔用。
+  - 申請時先選伺服器（從卡片來的已經選好），每張 GPU 標出現在誰佔用；不勾 GPU 就是只登入；填時段時即時列出會重疊的佔用。
 - **待辦**（§2.10）：有 `gpus.approve` 的人看到待審的申請與延長，各自列出重疊（只限自己看得到整筆的）；身分 admin 看到身分申請。
 - **通知**：申請被核准、退回或被別人提前釋出；被分配；被收回 GPU（給申請人與持有者的 owner，個人的就是本人）；結束前一天與一小時（server 每分鐘檢查一次）；已結束；身分申請的結果；身分即將到期（給本人與身分 admin）。
 - **限制**：GPU 只在容器裡受控制。主機上 `/dev/nvidia*` 是 0666，能登入主機的人可以用任何一張；docker 群組（§2.8）等於 root。登入本身已由佔用限制（帳號在不能登入的節點上被鎖住），要讓 GPU 佔用真的有約束力，還要限制主機上直接用 GPU（§12）。
@@ -2166,7 +2169,8 @@ GET    /teams/{team}/nodes                       # 看得到的節點：{nodes: 
                                                  #   max_days, auto: {gpus, days} | null}
 PATCH  /nodes/{n}                                # {identity}：org admin，或看得到整台節點的 team admin（§11.1）
 PATCH  /gpus/{g}                                 # {identity}：org admin，或有這張 GPU 身分的 team admin；null = 跟著節點
-GET    /nodes/{n}/schedule?from=&to=             # {from, to, requests: [...], now: {username: [uuid]}}：預設現在起 14 天；看得到的
+GET    /nodes/{n}/schedule?from=&to=             # {from, to, requests: [...], now: {username: [uuid]}, you: {username, login, gpus: [uuid]} | null}：
+                                                 #   預設現在起 14 天；看得到的。you 是看的人自己在這個 team 的 user 現在能不能登入、拿到哪些 GPU，沒有 user 是 null
 PUT    /teams/{team}/gpu-settings                # {max_days?, auto?: {gpus, days} | null}：team admin
 GET    /groups/{g}/gpu-requests                  # 專案或個人的佔用：[{id, node, holder, gpus: [{id, index}]（只列看得到的；[] = 只登入）,
                                                  #   start_at, end_at（null：不設結束）, purpose, status,
@@ -2228,7 +2232,8 @@ ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
 2. **節點與 GPU**：已完成，code-server-hub 已接上。
 3. **掛載點的身分隔離**（§2.11）：portal 這邊已完成（網頁的可見度、agent 的 `mounts.json`）；NAS 上的權限與 hub 的 `conf_storage.py` 還沒做。
 4. **佔用取代節點的模式**（v0.28，§11.1、§11.2）：已完成。
-5. **限制主機上直接用 GPU**（§12）。
+5. **網頁改成 GPU 卡片**（v0.29，§11.4）：已完成。
+6. **限制主機上直接用 GPU**（§12）。
 
 ---
 

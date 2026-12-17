@@ -1488,6 +1488,21 @@ async fn storages_volumes_and_the_node_list() {
         .await
         .is(404);
     t.patch(&st, &team_admin, json!({ "name": "nas08" })).await.is(403);
+    // where people find it on the servers: the org's to say, like where it is on the NAS
+    t.patch(&st, &team_admin, json!({ "server_path": "/data/nas07" }))
+        .await
+        .is(403);
+    for bad in ["data/nas07", "/data/../etc", "/", "/data/\nx"] {
+        t.patch(&st, &t.root, json!({ "server_path": bad })).await.is(422);
+    }
+    let r = t
+        .patch(&st, &t.root, json!({ "server_path": " /data//nas07/ " }))
+        .await
+        .ok();
+    assert_eq!(r.body["server_path"], "/data/nas07");
+    assert_eq!(t.get(&st, &alice_s).await.ok().body["server_path"], "/data/nas07");
+    t.patch(&st, &t.root, json!({ "server_path": null })).await.ok();
+    assert_eq!(t.get(&st, &alice_s).await.ok().body["server_path"], Value::Null);
     let r = t
         .patch(&st, &team_admin, json!({ "child_policy": "everyone" }))
         .await
@@ -6383,6 +6398,20 @@ async fn claims_for_logging_in() {
     t.post(&everyone, &tad, login(now, Some(now + 3600), false))
         .await
         .is(422);
+    // the servers page tells each viewer whether they log in; one without a user is told nothing
+    let sched = format!("/api/v1/nodes/{node}/schedule");
+    let you = |who: &'static str| {
+        let sched = sched.clone();
+        let t = &t;
+        let token = match who {
+            "alice" => alice.clone(),
+            _ => tad.clone(),
+        };
+        async move { t.get(&sched, &token).await.ok().body["you"].clone() }
+    };
+    assert_eq!(you("alice").await["login"], true);
+    assert_eq!(you("alice").await["username"], "alice");
+    assert_eq!(you("tad").await, Value::Null);
     // released, nobody logs in
     let all = t.get(&everyone, &tad).await.ok().body[0]["id"].as_i64().unwrap();
     t.post(&format!("/api/v1/gpu-requests/{all}/release"), &alice, json!({}))
@@ -6392,6 +6421,7 @@ async fn claims_for_logging_in() {
         .await
         .is(204);
     assert_eq!(only().await, json!([]));
+    assert_eq!(you("alice").await["login"], false);
 
     // alice asks for herself, in her own group, from a little later
     let mine = t.get(&format!("/api/v1/teams/{team}/groups"), &alice).await.ok().body;
@@ -6422,6 +6452,7 @@ async fn claims_for_logging_in() {
     let later = t.get("/sync/v1/snapshot", &n).await.ok().body;
     assert!(later["serial"].as_u64().unwrap() > snap["serial"].as_u64().unwrap());
     assert_eq!(later["machines"]["cpu01"]["only"], json!(["alice"]));
+    assert_eq!(you("alice").await["login"], true);
 
     // a node of an identity: the claim and the identity both
     let (phd, _) = identities(&t, org).await;
@@ -6433,6 +6464,7 @@ async fn claims_for_logging_in() {
         .await
         .is(204);
     assert_eq!(only().await, json!(["alice"]));
+    assert_eq!(you("alice").await["login"], true);
 }
 
 /// docker / sudo per machine (§2.8): the users' own attributes are the default machine; a

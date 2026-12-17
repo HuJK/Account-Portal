@@ -268,7 +268,7 @@ pub enum ResourceKind {
     Generic,
     /// A storage pool, named the way the NAS exports it, e.g. `10.0.0.7` and
     /// `/mnt/MainPool/Storage` (DESIGN §10.1). Where a compute node mounts it is that
-    /// node's own business and is not recorded.
+    /// node's own business; the storage only says where people find it there, for show.
     Storage {
         nfs_host: String,
         nfs_path: String,
@@ -284,6 +284,9 @@ pub struct Storage {
     pub name: String,
     pub nfs_host: String,
     pub nfs_path: String,
+    /// Where people find it on the servers, e.g. `/data/nas07`: shown with every volume, so
+    /// they know where to look. Nothing mounts by it.
+    pub server_path: Option<String>,
     /// Who may create volumes directly in the storage: team admins (`Managers`), or
     /// everyone in the team.
     pub child_policy: ChildPolicy,

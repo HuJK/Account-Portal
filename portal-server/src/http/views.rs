@@ -113,7 +113,7 @@ pub fn token(t: &MachineToken) -> Value {
 
 pub fn storage(s: &Storage) -> Value {
     json!({ "id": s.id.0, "team_id": s.team_id.0, "name": s.name,
-            "nfs_host": s.nfs_host, "nfs_path": s.nfs_path,
+            "nfs_host": s.nfs_host, "nfs_path": s.nfs_path, "server_path": s.server_path,
             "child_policy": s.child_policy.as_str(), "child_template": s.child_template })
 }
 

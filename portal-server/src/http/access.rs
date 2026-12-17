@@ -527,10 +527,15 @@ pub async fn schedule(
         let to = q.to.unwrap_or(from + 14 * 86_400);
         let list = GpuService::schedule(cx, &who.actor, NodeId(id), from, to)?;
         let now = GpuService::now_on(cx, &who.actor, NodeId(id))?;
+        // What the viewer gets here now: logging in, and which GPUs.
+        let you = GpuService::login_of(cx, &who.actor, NodeId(id))?.map(|(name, login)| {
+            json!({ "username": name, "login": login, "gpus": now.get(&name).cloned().unwrap_or_default() })
+        });
         Ok(Json(json!({
             "from": from, "to": to,
             "requests": list.iter().map(|v| gpu_request(v, cx.now)).collect::<Vec<_>>(),
             "now": now,
+            "you": you,
         })))
     })
     .await

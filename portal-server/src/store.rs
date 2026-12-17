@@ -218,6 +218,7 @@ fn storage(r: &Row<'_>) -> rusqlite::Result<Storage> {
         name: r.get(3)?,
         nfs_host: field("nfs_host"),
         nfs_path: field("nfs_path"),
+        server_path: text("server_path").map(str::to_string),
         child_policy: match text("child_policy") {
             Some(p) => policy(p)?,
             None => ChildPolicy::Managers,
@@ -227,7 +228,7 @@ fn storage(r: &Row<'_>) -> rusqlite::Result<Storage> {
 }
 
 fn storage_meta(s: &Storage) -> String {
-    serde_json::json!({ "nfs_host": s.nfs_host, "nfs_path": s.nfs_path,
+    serde_json::json!({ "nfs_host": s.nfs_host, "nfs_path": s.nfs_path, "server_path": s.server_path,
                         "child_policy": s.child_policy.as_str(), "child_template": s.child_template })
     .to_string()
 }

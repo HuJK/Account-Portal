@@ -97,6 +97,7 @@ impl StorageService {
         name: Option<&str>,
         host: Option<&str>,
         path: Option<&str>,
+        server_path: Option<Option<&str>>,
     ) -> Result<Storage> {
         let mut storage = Self::load_for(cx, actor, id)?;
         let scope = cx.scope(storage.team_id)?;
@@ -113,15 +114,37 @@ impl StorageService {
         let (h, p) = Self::canonical(host.unwrap_or(&storage.nfs_host), path.unwrap_or(&storage.nfs_path))?;
         storage.nfs_host = h;
         storage.nfs_path = p;
+        if let Some(at) = server_path {
+            storage.server_path = at.map(Self::server_path).transpose()?.flatten();
+        }
         cx.store.storage_update(&storage)?;
         cx.audit(
             actor,
             AuditScope::Team(scope),
             "storage.update",
             format!("storage:{old}"),
-            json!({ "name": storage.name, "nfs_host": storage.nfs_host, "nfs_path": storage.nfs_path }),
+            json!({ "name": storage.name, "nfs_host": storage.nfs_host, "nfs_path": storage.nfs_path,
+                    "server_path": storage.server_path }),
         )?;
         cx.store.storage_get(id)
+    }
+
+    /// Where the storage is on the servers: an absolute path, written plainly; empty for none.
+    fn server_path(path: &str) -> Result<Option<String>> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Ok(None);
+        }
+        let parts: Vec<&str> = path.split('/').skip(1).filter(|p| !p.is_empty()).collect();
+        let plain = path.starts_with('/')
+            && path.len() <= 1024
+            && !parts.is_empty()
+            && !path.chars().any(char::is_control)
+            && parts.iter().all(|p| *p != "." && *p != "..");
+        if !plain {
+            return invalid("the path on the servers is an absolute path such as /data/nas07");
+        }
+        Ok(Some(format!("/{}", parts.join("/"))))
     }
 
     /// Who may create volumes directly in the storage, and with which template by default

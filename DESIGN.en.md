@@ -1485,7 +1485,7 @@ simply where in the tree it was created.
 
 | Concept | Definition |
 |---|---|
-| **Storage** | A `resources` row with `kind='storage'`, registered by its **location on the NAS**: address and path, for example `10.0.0.7` and `/mnt/MainPool/Storage`. Where a compute node mounts it is up to that node and is not recorded. Bound to exactly one team: gid ranges of different teams may overlap, so sharing a NAS would collide. It is the root of the tree and has no group of its own |
+| **Storage** | A `resources` row with `kind='storage'`, registered by its **location on the NAS**: address and path, for example `10.0.0.7` and `/mnt/MainPool/Storage`. Where a compute node mounts it is up to that node; a storage may also record a **path on the servers** (v0.29, e.g. `/data/nas07`), for show only: every volume then shows where it is on the servers (`/data/nas07/Dataset/Audio/AVSR`), so people know where to look. Bound to exactly one team: gid ranges of different teams may overlap, so sharing a NAS would collide. It is the root of the tree and has no group of its own |
 | **Project** | Simply a group (the web UI calls it a "project group", to stress that one project = one group). Plain users may create one and become its owner and first member; the gid is auto-assigned. `teams.max_owned_groups` (default 10) caps how many groups a user may own so the gid range is not exhausted |
 | **Volume** | A node of the tree, that is, a directory on the NAS. Each one belongs to one group and has its own read / write permissions and its own "who may create below it". Its path is the parent's path plus its own name, for example `Dataset/Audio/AVSR` |
 | **Partition, category** | Not another kind of thing, only customary names: a volume an administrator creates at the first level of a storage (`Dataset`, `Models`, `Code`, `Other`) is called a partition, and one below a partition that is used for sorting (`Audio`, `Image`, `LLM`) a category. They belong to an administrative group (for example `lab-admin`); that group's owner and admins are the people who can change the structure |
@@ -1793,7 +1793,7 @@ The TrueNAS Core and Synology paragraphs below are the settings for the NAS-side
 
 ```
 GET/POST/PATCH/DELETE /teams/{team}/storages     # resources with kind='storage'; system / org admin
-PATCH  /storages/{s}                             # {name?, nfs_host?, nfs_path?}: org admin; {child_policy?: managers|everyone, child_template?}: team admin
+PATCH  /storages/{s}                             # {name?, nfs_host?, nfs_path?, server_path?}: org admin (server_path: an absolute path; null or empty = none); {child_policy?: managers|everyone, child_template?}: team admin
 GET/POST/DELETE /storages/{s}/tokens             # storage tokens (for portal-nasd); plaintext shown once
 GET/POST/PATCH/DELETE /volume-templates          # system / org admin
 POST   /teams/{team}/groups                      # also open to plain users: self-created projects, capped by max_owned_groups
@@ -2327,7 +2327,7 @@ POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{k
 
 ---
 
-## 11. Resources: Servers and GPUs of the Compute Nodes (v0.27; claims since v0.28)
+## 11. Resources: Servers and GPUs of the Compute Nodes (v0.27; claims since v0.28; cards on the web since v0.29)
 
 A compute node has two kinds of resources: the **server** (logging in) and its **GPUs** (seen in a container). Both go by **claims**: a project group, a person's own user group or team-everyone holds a node and some of its GPUs for a time, or with no end; identities (§2.11) are checked on top. The portal does not touch containers: it hands the rules to `portal-agent` on the node, the agent works out what everybody may use right now and writes it into local files, and whatever starts containers (code-server-hub) reads them and decides when to restart a container. Who may log in where goes to the nodes with the account snapshot (§2.8).
 
@@ -2431,12 +2431,15 @@ Whether u may log in to node n (machines[n].only in the account snapshot, worked
 
 ### 11.4 Web, notifications and limits
 
-- **Servers & GPUs tab** (under each team in the sidebar, and a tab of the team page):
-  - **team-everyone**: its claims; whoever approves takes GPUs back, releases, and allocates to team-everyone here.
-  - **Every node one may see** (by identity): its identity, last report and the holders who may log in now; each GPU's identity, the holders it has now and how many people have it; a timeline of the next 14 days with a row per GPU, overlapping claims stacked, solid approved, dashed pending, light team-everyone, and a row for claims to log in only. The org admin and team admins whose identities fit change identities here.
+- **Servers & GPUs tab** (under each team in the sidebar, and a tab of the team page; cards since v0.29):
+  - **A block per server one may see** (by identity): its own identity (the default one is not marked), **whether you may log in**, the GPU models and counts, the last report.
+  - **GPU cards, two a row**: each shows the project holding it now (and until when), "shared: everybody's" (team-everyone) or that nobody holds it; those in your containers now are marked "yours now"; the next claim (pending ones too) is shown. A project the viewer may not see is "another project".
+  - **Clicking a card**: one a project holds opens the project; a shared one or one nobody holds opens an "ask" page listing yourself (your own user group) and your projects. Picking one opens its project page with the request dialog open, that server and GPU already chosen. Projects one is only a member of say to ask the owner or an admin. Whoever approves allocates there instead, and may also allocate to another project or to team-everyone.
+  - **A fold, "the next 14 days and every claim"**: the timeline (a row per GPU, overlapping claims stacked, solid approved, dashed pending, light team-everyone) and every claim on the server; whoever approves takes GPUs back, releases, approves or rejects there.
+  - The server's "Identity" dialog sets the identity of the server and of each GPU at once (the org admin and team admins whose identities fit).
   - Team admins set the request rules (longest request, threshold for approving on its own).
 - **The project page**, and **a person's own**, get a "Servers and GPUs" panel: the holder's claims, their state and overlaps. The owner and admins ask, extend, withdraw and release early; whoever approves allocates, takes GPUs back and releases there. The user's page (for team admins) has one too, for the user's own group.
-  - Asking starts with the node, each GPU marked with who holds it now; ticking no GPU means logging in only; the claims it would overlap show as the time is filled in.
+  - Asking starts with the server (already chosen when coming from a card), each GPU marked with who holds it now; ticking no GPU means logging in only; the claims it would overlap show as the time is filled in.
 - **To do** (§2.10): people with `gpus.approve` see pending requests and extensions with their overlaps (only those they see whole); identity admins see identity requests.
 - **Notifications**: a request approved, rejected or released early by somebody else; an allocation; GPUs taken back (to whoever asked and the holder's owner, for a person's own group the person); a day and an hour before the end (the server looks every minute); ended; the outcome of an identity request; an identity about to end (to the person and the identity's admins).
 - **Limits**: GPUs are controlled only inside containers. On the host `/dev/nvidia*` is 0666, so anybody who logs into the host can use any of them, and the docker group (§2.8) is root anyway. Logging in itself is limited by claims (accounts are locked on nodes they may not log into); for GPU claims to really bind, using GPUs on the host directly has to be limited too (§12).
@@ -2447,7 +2450,9 @@ GET    /teams/{team}/nodes                       # the nodes one may see: {nodes
                                                  #   max_days, auto: {gpus, days} | null}
 PATCH  /nodes/{n}                                # {identity}: org admin, or a team admin who sees the whole node (§11.1)
 PATCH  /gpus/{g}                                 # {identity}: org admin, or a team admin who holds the GPU's identity; null = follow the node
-GET    /nodes/{n}/schedule?from=&to=             # {from, to, requests: [...], now: {username: [uuid]}}: now and 14 days on by default; what one may see
+GET    /nodes/{n}/schedule?from=&to=             # {from, to, requests: [...], now: {username: [uuid]}, you: {username, login, gpus: [uuid]} | null}:
+                                                 #   now and 14 days on by default; what one may see. you: whether the viewer's own user in the team
+                                                 #   may log in now and which GPUs it has; null without a user there
 PUT    /teams/{team}/gpu-settings                # {max_days?, auto?: {gpus, days} | null}: team admin
 GET    /groups/{g}/gpu-requests                  # a project's or a person's claims: [{id, node, holder, gpus: [{id, index}] (those one sees; [] = log in only),
                                                  #   start_at, end_at (null: no end), purpose, status,
@@ -2509,7 +2514,8 @@ ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
 2. **Nodes and GPUs**: done; code-server-hub reads them.
 3. **Isolating mount points by identity** (§2.11): the portal's side is done (visibility on the web, the agent's `mounts.json`); permissions on the NAS and the hub's `conf_storage.py` are not.
 4. **Claims instead of node modes** (v0.28, §11.1, §11.2): done.
-5. **Limiting direct GPU use on hosts** (§12).
+5. **GPU cards on the web** (v0.29, §11.4): done.
+6. **Limiting direct GPU use on hosts** (§12).
 
 ---
 
