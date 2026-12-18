@@ -93,8 +93,10 @@ def watch_gpus(hub):
 
 
 def restart_policy(change):
-    # GPUs or mounts taken away (a request ended, an identity was removed): five minutes
-    # to save a checkpoint. Additions wait for the next start of the container.
-    if change.removed or change.mounts_removed:
+    # Any change of GPUs, more or fewer, and mounts taken away: the container restarts after
+    # five minutes, time to save a checkpoint (the hub tells the user). A container only
+    # sees the GPUs it started with, so GPUs given while it runs would otherwise wait,
+    # unseen, for its next start. Not for a user's very first allocation.
+    if (change.added and not change.first) or change.removed or change.mounts_removed:
         return 300
     return None

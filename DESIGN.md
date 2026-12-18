@@ -2197,7 +2197,7 @@ portal 給節點的不是「現在每個人有什麼」，而是**規則與資�
 - `get_gpus(user)`：讀 `gpus.json`。名單上的人照檔案；不在名單上的人照原本的 `util/gpuuser.json` 或全部；還沒有檔案時用 hub 的 mirror，再不然照原本的。
 - **GPU 名稱照節點的 NVIDIA CDI spec**：較新的 `nvidia-ctk` 用編號命名，舊版（例如 1.13）只用 UUID；`conf_gpu.py` 讀 hub 的 `nvidia-cdi.json`，有編號用編號、否則用 UUID。所以 team-everyone 的計畫給的就是原本 `"all"` 給的那幾張，接手時不會有容器被判定「GPU 被收走」而重啟。
 - `watch_gpus(hub)`：每 2 秒看一次檔案，變了就交給 `cshub-policy-watch`（`hub.snapshot`），由它重算、照 `restart_policy` 重啟。
-- `restart_policy`：GPU 或掛載被收回時寬限 5 分鐘再重啟（存 checkpoint）；只是多了不重啟，下次啟動容器時生效。
+- `restart_policy`（v0.33 起）：**GPU 有任何變動**（多了或少了）以及掛載被收回時，寬限 5 分鐘再重啟（存 checkpoint，hub 會通知使用者）。容器只看得到啟動時給的 GPU，多給的不重啟就一直看不到（以前「只是多了不重啟」，使用者會以為沒拿到）。使用者第一次拿到配置時不重啟。換規則只影響之後的變動：hub 只在配置變化的那一刻判斷。
 - **安裝**：節點安裝指令（`install/node.sh`）在節點上有 `/etc/code-server-hub`、而且還沒有 `conf_gpu.py` 時放一份，不覆蓋已經有的。hub 只接受 root 擁有、群組與其他人不可寫的設定檔與目錄。
 
 **掛載點**：agent 同樣寫 `/var/lib/account-agent/mounts.json`（每個掛載點在本機掛在哪裡，以及每個人能用哪些），見 §2.11；hub 那邊還沒有接上。
