@@ -2582,8 +2582,7 @@ ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON 
 3. **Isolating mount points by identity** (§2.11): the portal's side is done (visibility on the web, the agent's `mounts.json`); permissions on the NAS and the hub's `conf_storage.py` are not.
 4. **Claims instead of node modes** (v0.28, §11.1, §11.2): done.
 5. **GPU cards on the web** (v0.29, §11.4): done.
-6. **team-everyone a group** (v0.31, §2.4 invariant 10): done. The claims that had `group_id` NULL are pointed at a new team-everyone group by hand when deploying; there is no migration for it.
-   v0.32 makes it a special group (as a user group: members, admins and owner locked, never deleted), made with the team; migration 0029 only adds triggers, and an existing team keeps the one named by hand in v0.31. Nobody is added to a user group any more either: prod has one such row (somebody added themselves to their own user group), deleted by hand when deploying.
+6. **team-everyone a group** (v0.31, §2.4 invariant 10): done. The claims that had `group_id` NULL are pointed at a new team-everyone group by hand when deploying; there is no migration for it. v0.32 makes it a special group (as a user group: members, admins and owner locked, never deleted), made with the team; migration 0029 only adds triggers, and an existing team keeps the one named by hand in v0.31. Nobody is added to a user group any more either: prod has one such row (somebody added themselves to their own user group), deleted by hand when deploying.
 7. **Limiting direct GPU use on hosts** (§12).
 
 ---

@@ -2285,8 +2285,7 @@ ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON 
 3. **掛載點的身分隔離**（§2.11）：portal 這邊已完成（網頁的可見度、agent 的 `mounts.json`）；NAS 上的權限與 hub 的 `conf_storage.py` 還沒做。
 4. **佔用取代節點的模式**（v0.28，§11.1、§11.2）：已完成。
 5. **網頁改成 GPU 卡片**（v0.29，§11.4）：已完成。
-6. **team-everyone 改成群組**（v0.31，§2.4 不變量 10）：已完成。原本 `group_id` 是 NULL 的佔用，部署時手動改成指向新建的 team-everyone 群組，沒有寫成遷移。
-   v0.32 改成特殊 group（和 user group 一樣：成員、admin、owner 鎖住，不能刪），建 team 時自動建立；遷移 0029 只加 trigger，既有 team 用 v0.31 手動指定的那個。user group 也不能再加成員：prod 上有一筆（使用者把自己加進自己的 user group），部署時手動刪掉。
+6. **team-everyone 改成群組**（v0.31，§2.4 不變量 10）：已完成。原本 `group_id` 是 NULL 的佔用，部署時手動改成指向新建的 team-everyone 群組，沒有寫成遷移。 v0.32 改成特殊 group（和 user group 一樣：成員、admin、owner 鎖住，不能刪），建 team 時自動建立；遷移 0029 只加 trigger，既有 team 用 v0.31 手動指定的那個。user group 也不能再加成員：prod 上有一筆（使用者把自己加進自己的 user group），部署時手動刪掉。
 7. **限制主機上直接用 GPU**（§12）。
 
 ---
