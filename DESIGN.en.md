@@ -65,7 +65,7 @@ Resource (org_id / team_id / group_id, all nullable; kind='storage' is a resourc
 Storage ──< Volume ──< Volume ──< …       a tree; every Volume belongs to one Group of the same team
 Org ──< Identity (§2.11) ──< members / admins (all Accounts)
 Team ──(1:1)── team-everyone (special group): made with the team, with every user of the team in it (v0.32)
-Team ──< Node ──< GPU (§11); a claim (§11.2) belongs to a group: a project group, a person's own user group or team-everyone
+Team ──< Node ──< GPU (§11); a plan (§11.2) belongs to a group: a project group, a person's own user group or team-everyone
 ```
 
 ### 2.3 Team ranges
@@ -126,7 +126,7 @@ line, the DB is the backstop:
     in the database.
 
     **Rules of the special groups** (user groups and team-everyone): whatever is about members, admins
-    and the owner is locked; whatever is about resources (volumes, claims, quota, visibility,
+    and the owner is locked; whatever is about resources (volumes, plans for servers and GPUs, quota, visibility,
     description) is as for any group, with one set of permission checks. As a meaning: what is for one
     person belongs to their user group, what is for everybody in the team belongs to team-everyone.
 
@@ -137,7 +137,7 @@ line, the DB is the backstop:
 | Delete org | Rejected while it has teams (RESTRICT); resource.org_id → NULL |
 | Delete team | CASCADE deletes users/groups/ranges/machine tokens; resource.team_id → NULL (group_id nulled via group deletion). UI requires typing the team name to confirm |
 | Delete user | CASCADE deletes the user group, ssh keys, group memberships; group.owner → NULL; the Account is untouched. Refused while the user group owns volumes that are not archived (§10.6); **also refused while files on the NAS still have the uid or the user group's gid** (v0.26): a deleted uid is given to a new user later, who would take those files over, the home folder too. The uid is checked on the mount points that measure users, the gid on those that measure user groups, by the same rule as the next row; but the uid's files count wherever they are, archived volumes included, since a restore does not change owners. The data has to be moved away or given to somebody else first; to only keep the person from logging in, lock the user. In a bulk delete one refusal stops the whole batch, and the error names the user |
-| Delete group | See invariant 7; memberships CASCADE; resource.group_id → NULL. Refused while it owns volumes that are not archived (§10.6); **also refused while files on the NAS still have its gid** (v0.26): a deleted gid is given to a new project later (the lowest free one in the range), which would take those files over. It goes by the group usage each mount point last reported (§10.11, about every 5 minutes), on the mount points that measure projects; archived volumes are in the trash, out of everybody's reach, so their measured size (`trash_bytes`) is taken off, and a mount point whose archived volumes are not measured yet is not checked this time. The error lists the usage on each mount point and how long ago it was read. Also refused while it has approved claims (servers, GPUs) that have not ended (v0.27, §11.2). User groups and team-everyone cannot be deleted (invariants 4, 10); team-everyone goes with its team |
+| Delete group | See invariant 7; memberships CASCADE; resource.group_id → NULL. Refused while it owns volumes that are not archived (§10.6); **also refused while files on the NAS still have its gid** (v0.26): a deleted gid is given to a new project later (the lowest free one in the range), which would take those files over. It goes by the group usage each mount point last reported (§10.11, about every 5 minutes), on the mount points that measure projects; archived volumes are in the trash, out of everybody's reach, so their measured size (`trash_bytes`) is taken off, and a mount point whose archived volumes are not measured yet is not checked this time. The error lists the usage on each mount point and how long ago it was read. Also refused while it has approved plans (servers, GPUs) that have not ended (v0.27, §11.2). User groups and team-everyone cannot be deleted (invariants 4, 10); team-everyone goes with its team |
 | Delete identity | Refused while resources (nodes, GPUs, mount points) belong to it; members, identity admins and identity requests CASCADE (v0.27, §2.11) |
 | Delete account | posix users' account_id → SET NULL (the posix account survives, back to unclaimed) |
 
@@ -2390,26 +2390,26 @@ POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{k
 
 ---
 
-## 11. Resources: Servers and GPUs of the Compute Nodes (v0.27; claims since v0.28; cards on the web since v0.29; team-everyone a group since v0.31)
+## 11. Resources: Servers and GPUs of the Compute Nodes (v0.27; claims since v0.28; cards on the web since v0.29; team-everyone a group since v0.31; plans since v0.33)
 
-A compute node has two kinds of resources: the **server** (logging in) and its **GPUs** (seen in a container). Both go by **claims**: a group (a project group, a person's own user group or team-everyone) holds a node and some of its GPUs for a time, or with no end; identities (§2.11) are checked on top. The portal does not touch containers: it hands the rules to `portal-agent` on the node, the agent works out what everybody may use right now and writes it into local files, and whatever starts containers (code-server-hub) reads them and decides when to restart a container. Who may log in where goes to the nodes with the account snapshot (§2.8).
+A compute node has two kinds of resources: the **server** (logging in) and its **GPUs** (seen in a container). Both go by **plans**: a group (a project group, a person's own user group or team-everyone) has some plans, each some servers and some of their GPUs for a time, or with no end; what the group has now is all of its active plans together. Identities (§2.11) are checked on top. The portal does not touch containers: it hands the rules to `portal-agent` on the node, the agent works out what everybody may use right now and writes it into local files, and whatever starts containers (code-server-hub) reads them and decides when to restart a container. Who may log in where goes to the nodes with the account snapshot (§2.8).
 
 ### 11.1 Nodes, GPUs and who gets them
 
 - **A node is a machine token** (§6.1): every node already has its own token, named after the host. The node (`nodes`) is made the first time its token reports, and belongs to the token's team. Which identity it belongs to is an org-level setting (§2.11).
-- **A new node is team-everyone's first** (v0.28): when it first reports, the team's team-everyone (invariant 10) holds its server and every GPU it reported, with no end, which is what the default `shared` used to be. To give it to some people only, take GPUs back from team-everyone or release its server (§11.2). A GPU that shows up later (a card swap, say) is nobody's until it is allocated. Since v0.32 every team has its team-everyone from the start; in one without (an older team nobody named one for) a new node is nobody's, and nobody logs in until it is allocated.
-- **A machine installed again**: a new token that reports the hostname of a node of the team takes that node over, with its identities and claims.
-- **Report first, sync later**: `portal-agent report` tells the portal the hostname and GPUs and syncs nothing. Once the node is in the portal its identity and claims can be set before accounts are synced, so nobody logs in before that.
+- **A new node is team-everyone's first** (v0.28): when it first reports, the team's team-everyone (invariant 10) gets a plan with no end: its server and every GPU it reported, which is what the default `shared` used to be. To give it to some people only, edit team-everyone's plan to take those GPUs out, or end it (§11.2). A GPU that shows up later (a card swap, say) is nobody's until it is allocated. Since v0.32 every team has its team-everyone from the start; in one without (an older team nobody named one for) a new node is nobody's, and nobody logs in until it is allocated.
+- **A machine installed again**: a new token that reports the hostname of a node of the team takes that node over, with its identities and plans.
+- **Report first, sync later**: `portal-agent report` tells the portal the hostname and GPUs and syncs nothing. Once the node is in the portal its identity and plans can be set before accounts are synced, so nobody logs in before that.
 - **The list of machines**: the team's Servers tab lists every node with its docker / sudo (§2.8).
 - **The agent reports** (`POST /sync/v1/node`): `portal-agent follow` reports the hostname and the GPUs `nvidia-smi` sees (UUID, index, model, memory). It sends them when they change, and once an hour as a heartbeat. When `nvidia-smi` fails nothing is sent, rather than a node without GPUs.
-- **GPUs are known by UUID**: the index can change after a reboot or a card swap; the UUID does not. The web shows the index. A GPU missing from the report is marked absent, and its past claims are kept.
+- **GPUs are known by UUID**: the index can change after a reboot or a card swap; the UUID does not. The web shows the index. A GPU missing from the report is marked absent, and its past plans are kept.
 - **Who gets what** (checked twice):
-  - **Logging in to a node**: a member of the holder of an active claim on it (on its server, or on any of its GPUs), **and** fitting the node's identity.
-  - **Seeing a GPU in a container**: a member of the holder of an active claim on that GPU, **and** fitting the GPU's identity (its own, or the node's).
+  - **Logging in to a node**: a member of the holder of an active plan with the node among its servers (a plan with one of its GPUs always has it), **and** fitting the node's identity.
+  - **Seeing a GPU in a container**: a member of the holder of an active plan with that GPU, **and** fitting the GPU's identity (its own, or the node's).
   - Members of a holder: for a person's own group, that person; for any other group, its members, which for team-everyone is everybody of the team.
   - A locked user gets nothing. Whoever may not log in has their account synced all the same, locked on that node.
 - **Identity** (§2.11): a node can belong to an identity, and its GPUs follow it unless a GPU is given its own.
-- **What one sees**: nodes and GPUs go by identity; whoever does not fit does not see them, team admins included (the org admin sees all). A claim shows as soon as one of its GPUs can be seen, with just those GPUs; a claim for logging in only, when the node's identity fits.
+- **What one sees**: nodes and GPUs go by identity; whoever does not fit does not see them, team admins included (the org admin sees all). A plan shows as soon as some of it can be seen, with just the servers and GPUs one sees; a server for logging in only, when the node's identity fits.
 - **No more node modes** (v0.28): the per-node `shared` / `mixed` / `reserved` are gone. Migrating made `shared` and `mixed` a claim of team-everyone on the server and all GPUs with no end, and `reserved` one on the server only; everybody has what they had, and no container restarts for it.
 - **Who may change identities** (the node's, a single GPU's): the org admin, and team admins of the node's team who hold that identity.
   - A single GPU: the team admin must hold the GPU's current identity; a GPU with no identity can be changed by any team admin of that team.
@@ -2418,28 +2418,33 @@ A compute node has two kinds of resources: the **server** (logging in) and its *
   - Model, memory and UUID come from the agent and cannot be changed.
   - Every change is audited.
 
-### 11.2 Claims: asking and allocating
+### 11.2 Plans: asking, editing and allocating (v0.33)
 
-- **A claim** is "this holder, this node, these of its GPUs (maybe none: logging in only), from then to then (maybe with no end), for this". Holding a GPU holds its server too.
-- **A holder** is a group, all by the same rules: its managers (owner, admins, team admins) ask, extend, withdraw and release; whoever approves allocates and takes back. Three kinds are usual:
+- **A plan** is "this holder, what it is for, a start (now by default), an end (two days on by default, or none), these servers, these of their GPUs". Ticking a GPU brings its server; a server with none of its GPUs ticked is for logging in only. A holder may have several plans, and **what it has now is all of its active plans together**.
+- **A holder** is a group, all by the same rules: its managers (owner, admins, team admins) add, edit, withdraw and end plans, and so does whoever approves, in force at once. Three kinds are usual:
   - **A project group**.
-  - **A person's own user group**: a GPU or a node for one person alone. The person may ask; whoever approves allocates on the user's page or their group's page.
-  - **team-everyone** (invariant 10): the special group made with the team, with everybody of the team in it. What it holds is what everybody shares; to give a GPU to some project alone, take it back from team-everyone first. Its owner is root and it has no admins, so team admins and whoever approves look after it. Before v0.31 it was no group (its claims had `group_id` NULL) and had rules of its own ("allocated only, released only by whoever approves"); those are gone.
-- **Asking**: the person asking must fit the identity of those GPUs (for logging in only: the node's). It can start now or later; a start up to 10 minutes in the past counts as now. The longest is set per team (`gpu_max_days`, 14 days by default).
-- **Allocating**: whoever has `gpus.approve` gives to a project, a person or team-everyone directly: in force at once, with no approval and no limit on days; the end may be left out, for no end.
-  - That is how a service gets its GPUs: a service running on the node (an ASR or a TTS in docker, say) belongs to a project (lab-admin, say); its GPUs are taken back from team-everyone and allocated to that project with no end.
-  - The database stores 9999-12-31 23:59:59 UTC (`end_at` = 253402300799): overlap checks, reminders and agents of any version take it as an end that never comes; the API says `null`.
+  - **A person's own user group**: for one person alone. The person may ask; whoever approves allocates on the user's page or their group's page.
+  - **team-everyone** (invariant 10): the special group made with the team, with everybody of the team in it. Its plans are what everybody shares; to give a GPU to some project alone, edit team-everyone's plan to take it out first. Its owner is root and it has no admins, so team admins and whoever approves look after it.
+- **Adding**: the person asking must fit the identity of those GPUs (for a server for logging in only: the node's). It can start now or later; a start up to 10 minutes in the past counts as now. With an end, the longest is set per team (`gpu_max_days`, 14 days by default). **Anybody may ask for no end, and that always needs approval**: it never goes through on its own, and the day limit does not apply.
+- **Whoever approves is in force at once**: with `gpus.approve`, adding or editing any plan takes effect on the spot, with no day limit.
+  - That is how a service gets its GPUs: a service running on the node (an ASR or a TTS in docker, say) belongs to a project (lab-admin, say); its GPUs are taken out of team-everyone's plan, and the project gets a plan with them and no end.
+  - No end is stored as 9999-12-31 23:59:59 UTC (`end_at` = 253402300799): overlap checks, reminders and agents of any version take it as an end that never comes; the API says `null`.
+- **Editing**: a plan changes in place.
+  - One that waits for approval just changes, and is looked at again for approving on its own.
+  - One that is approved: **taking away is in force at once** (an earlier end, fewer servers or GPUs, a later start); **more waits for approval** (more servers or GPUs, a later end, an earlier start). More is stored as a pending change (`change_of` points at the plan, and it holds the whole plan as asked for), and **the plan goes on as it is until then**; approving puts the change in the plan's place, rejecting leaves the plan as it is. Editing again replaces a change that still waits.
+  - A plan that has started keeps its start. What the editor does not see of it (servers or GPUs of an identity they lack) stays as it is.
+  - What it is for can change any time, at once.
 - **Overlaps**: only on GPUs; everybody logs into a server together anyway. A GPU may have several holders at overlapping times: technically a GPU is not exclusive, but usually it needs to be, so whoever approves decides.
-  - The form lists the claims a request would overlap as it is filled in (which holder, which GPUs, when); the to-do list shows them for every request too, with how many people each holder is.
+  - The plan dialog lists the plans it would overlap as it is filled in (which holder, which GPUs, when); the to-do list shows them for every plan and change too, with how many people each holder is.
   - Approving lets them share; it takes nothing from anybody.
-  - **Approving on its own only without overlaps**: otherwise, while a project holds GPU 3, a short request for GPU 3 within the threshold would go through by itself and get in that project's way. Overlapping team-everyone counts too.
-- **Taking GPUs back**: whoever approves takes some GPUs out of an approved claim and the rest stays (GPUs 0 and 1 out of team-everyone's, say). A claim that has started ends now and stays in the history, and the rest goes on from now as a claim of its own; one that has not started just changes. Only GPUs one sees can be taken; pending extensions are dropped.
-- **States**: pending → approved (not started, "scheduled" on the pages) → active → ended; also rejected, withdrawn (while pending) and released early (by the holder's managers or whoever approves). Starting and ending happen when the time comes; the database only stores "approved", active and ended follow from the time.
-- **Logging in follows the time**: when a claim starts or ends, who may log in changes. Once a minute the server notes claims that just started or ended (`started_seen`, `ended_seen`), which moves the team's serial, and the nodes lock and unlock accounts at their next sync.
-- **Extending**: asking to move the end later is a pending request pointing at the original (`extends`), reviewed like a new one; approving moves the original's end and drops the extension. Until then the old end stands. A claim with no end cannot be extended.
-- **Approval**: the permission `gpus.approve` (§3.1). Team admins have it; it can be bound to reviewers or a role of its own. Deciding takes seeing the whole request (fitting the identity of all its GPUs). A team can let requests up to a threshold (at most so many GPUs for so many days) through on their own; it is off by default. Extensions go by the same threshold.
-- **The members of a holder share** its GPUs and work out among themselves who uses which.
-- **Deleting the project group**: refused while it has approved claims that have not ended (§2.5).
+  - **Approving on its own only without overlaps**: otherwise, while a project has GPU 3, a short request for GPU 3 within the threshold would go through by itself and get in that project's way. Overlapping team-everyone counts too.
+- **Approving on its own**: a team can set a threshold (at most so many GPUs for so many days); it is off by default. New plans and changes go by it alike, the days counted from now (a later end of a plan that has started counts what is left). One with no end never goes through on its own.
+- **States**: pending → approved (not started, "scheduled" on the pages) → active → ended; also rejected, withdrawn (while pending) and ended early (by the holder's managers or whoever approves). Starting and ending happen when the time comes; the database only stores "approved", active and ended follow from the time. A change has its own pending / rejected.
+- **Logging in follows the time**: when a plan starts or ends, who may log in changes. Once a minute the server notes plans that just started or ended (`started_seen`, `ended_seen`), which moves the team's serial, and the nodes lock and unlock accounts at their next sync.
+- **Approval**: the permission `gpus.approve` (§3.1). Team admins have it; it can be bound to reviewers or a role of its own. Deciding takes seeing the whole plan or change (fitting the identity of all its servers and GPUs).
+- **The members of a holder share** its servers and GPUs and work out among themselves who uses which.
+- **Deleting the project group**: refused while it has approved plans that have not ended (§2.5).
+- **Before v0.33 these were "claims"**: one server each, not edited but extended (a pending request pointing at the original with the new end only), with GPUs taken back (by whoever approves; one that had started was split in two) and released. Migration 0030 makes each claim a plan with its one server, and a request to extend a change (the original's start, servers and GPUs, the end asked for); nobody's access changes.
 
 ### 11.3 On the node: portal-agent and code-server-hub
 
@@ -2447,25 +2452,25 @@ The portal does not give a node "what everybody has now" but **the rules and the
 
 - every user of the team who is not locked, and those who are;
 - the identities used, with their members (usernames) and when each membership ends;
-- the mode, always `reserved` (every GPU goes by claims; agents of any version read it so), and each GPU's UUID, index and identity;
-- approved claims with GPUs that have not ended: GPUs, start, end, the holder's members;
+- the mode, always `reserved` (every GPU goes by plans; agents of any version read it so), and each GPU's UUID, index and identity;
+- approved plans with GPUs on this node that have not ended: those GPUs (its GPUs on its other servers are theirs), start, end, the holder's members;
 - the team's mount points with their identities (§2.11).
 
 What everybody has at a given moment is worked out in `portal-types` (`AccessPlan::gpus_at`): the portal's pages and the agent on the node use the same code.
 
 ```
 The GPUs person u has at time t:
-  GPUs of active claims: t within the time, u a member of the holder, u fitting that GPU's identity
+  GPUs of active plans: t within the time, u a member of the holder, u fitting that GPU's identity
   a locked user: none
 Whether u may log in to node n (machines[n].only in the account snapshot, worked out by the server):
-  an active claim on n at t, u a member of its holder, u fitting the node's identity
+  an active plan with n among its servers at t, u a member of its holder, u fitting the node's identity
   every user of the team may (held by team-everyone and the node has no identity, say): no only, which means the same
 ```
 
 **portal-agent** (`follow`, the sync service already running on every node):
 
-- After every long poll (at most 25 seconds): reports the node when due, fetches the plan with `If-None-Match` (304 when unchanged), works out "now" from the last plan, and rewrites the two files atomically when they changed. So a claim takes effect within half a minute of its start or end. `/sync/v1/watch` gained an `access` parameter: a changed plan wakes the long poll.
-- The plan is kept in the agent's state directory, and **while the portal cannot be reached the agent keeps using the last one**: approved claims start and end on time; new approvals wait until it is back.
+- After every long poll (at most 25 seconds): reports the node when due, fetches the plan with `If-None-Match` (304 when unchanged), works out "now" from the last plan, and rewrites the two files atomically when they changed. So a plan takes effect within half a minute of its start or end. `/sync/v1/watch` gained an `access` parameter: a changed plan wakes the long poll.
+- The plan is kept in the agent's state directory, and **while the portal cannot be reached the agent keeps using the last one**: approved plans start and end on time; new approvals wait until it is back.
 - `portal-agent sync` (the 15-minute safety net) does it too.
 - The agent never touches containers.
 
@@ -2485,7 +2490,7 @@ Whether u may log in to node n (machines[n].only in the account snapshot, worked
 **code-server-hub**: through the hooks it already has (`/etc/code-server-hub/conf_gpu.py`); the hub's code is not changed. The portal's `conf_gpu.py` (`deploy/code-server-hub-conf_gpu.py` in the repo, served as `/install/code-server-hub/conf_gpu.py`):
 
 - `get_gpus(user)`: reads `gpus.json`. Listed people get what it says; those not listed keep what they had (`util/gpuuser.json`, or every GPU); before there is a file, the hub's mirror, then the old policy.
-- **GPUs are named as the node's NVIDIA CDI spec names them**: newer `nvidia-ctk` by index, older ones (1.13, say) only by UUID. `conf_gpu.py` reads the hub's `nvidia-cdi.json` and uses the index when there is one, otherwise the UUID. So team-everyone's claims give exactly the GPUs `"all"` gave, and taking over restarts no container as "GPUs taken away".
+- **GPUs are named as the node's NVIDIA CDI spec names them**: newer `nvidia-ctk` by index, older ones (1.13, say) only by UUID. `conf_gpu.py` reads the hub's `nvidia-cdi.json` and uses the index when there is one, otherwise the UUID. So team-everyone's plans give exactly the GPUs `"all"` gave, and taking over restarts no container as "GPUs taken away".
 - `watch_gpus(hub)`: looks at the file every 2 seconds and, when it changed, hands it to `cshub-policy-watch` (`hub.snapshot`), which works it out again and restarts as `restart_policy` says.
 - `restart_policy`: when GPUs or mounts are taken away, five minutes of grace (to save a checkpoint) before the restart; additions restart nothing and apply at the container's next start.
 - **Installing**: the node install command (`install/node.sh`) puts it in place when the node has `/etc/code-server-hub` and no `conf_gpu.py` yet; it never overwrites one. The hub only accepts settings files and directories owned by root and not writable by group or others.
@@ -2496,19 +2501,18 @@ Whether u may log in to node n (machines[n].only in the account snapshot, worked
 
 - **Servers & GPUs tab** (under each team in the sidebar, and a tab of the team page; cards since v0.29):
   - **A block per server one may see** (by identity): its own identity (the default one is not marked), **whether you may log in**, the GPU models and counts, the last report.
-  - **GPU cards, two a row**: each shows the project holding it now (and until when), "shared: everybody's" (team-everyone) or that nobody holds it; those in your containers now are marked "yours now"; the next claim (pending ones too) is shown. A project the viewer may not see is "another project".
-  - **Clicking a card**: one a project holds opens the project; a shared one or one nobody holds opens an "ask" page listing yourself (your own user group) and your projects. Picking one opens its project page with the request dialog open, that server and GPU already chosen. Projects one is only a member of say to ask the owner or an admin. Whoever approves allocates there instead, and may also allocate to another project or to team-everyone.
-  - Whoever approves also has "Give it to everybody (team-everyone)" on the "ask" page: it opens team-everyone's group page to allocate, as for any other project. team-everyone is not listed among "your projects".
-  - **A fold, "the next 14 days and every claim"**: the timeline (a row per GPU, overlapping claims stacked, solid approved, dashed pending, light team-everyone) and every claim on the server; whoever approves takes GPUs back, releases, approves or rejects there.
+  - **GPU cards, two a row**: each shows the project that has it now (and until when), "shared: everybody's" (team-everyone) or that nobody holds it; those in your containers now are marked "yours now"; the next plan (pending ones too) is shown. A project the viewer may not see is "another project".
+  - **Clicking a card** (v0.33): a dialog lists the plans that have it now and next (who, when, what for), and below, "Ask for it": pick yourself (your own user group) or a project you own or are an admin of, and a new plan opens with that server and GPU picked. Projects one is only a member of say to ask the owner or an admin. Whoever approves may pick any project or team-everyone, and allocates.
+  - **A fold, "the next 14 days and every plan"**: the timeline (a row per GPU, overlapping plans stacked, solid approved, dashed pending, light team-everyone) and every plan with the server; whoever approves edits, ends, approves or rejects there.
   - The server's "Identity" dialog sets the identity of the server and of each GPU at once (the org admin and team admins whose identities fit).
   - Team admins set the request rules (longest request, threshold for approving on its own).
 - **team-everyone**: the group list and its group page mark it "team-everyone: everybody", with owner root; its members panel says everybody of the team, with nobody added or taken out by hand (the names show when unfolded); there is nothing for admins or the owner, and no delete. Team admins may change its display name, gid, visibility, quota and description (v0.32; in v0.31 the team's settings named it).
 - **User groups**: the members panel says only that person, with nobody to add (v0.32).
-- **The project page**, and **a person's own**, get a "Servers and GPUs" panel: the holder's claims, their state and overlaps. The owner and admins ask, extend, withdraw and release early; whoever approves allocates, takes GPUs back and releases there. The user's page (for team admins) has one too, for the user's own group.
-  - Asking starts with the server (already chosen when coming from a card), each GPU marked with who holds it now; ticking no GPU means logging in only; the claims it would overlap show as the time is filled in.
-- **To do** (§2.10): people with `gpus.approve` see pending requests and extensions with their overlaps (only those they see whole); identity admins see identity requests.
-- **Notifications**: a request approved, rejected or released early by somebody else; an allocation; GPUs taken back (to whoever asked and the holder's owner, for a person's own group the person); a day and an hour before the end (the server looks every minute); ended; the outcome of an identity request; an identity about to end (to the person and the identity's admins).
-- **Limits**: GPUs are controlled only inside containers. On the host `/dev/nvidia*` is 0666, so anybody who logs into the host can use any of them, and the docker group (§2.8) is root anyway. Logging in itself is limited by claims (accounts are locked on nodes they may not log into); for GPU claims to really bind, using GPUs on the host directly has to be limited too (§12).
+- **The project page**, and **a person's own**, "Servers and GPUs" (v0.33): on top what it **has now** (all of its active plans together, each server with its GPUs), then every plan: what it is for, servers and GPUs, time, state, overlaps, and a change that waits (what it asks for and who asked; whoever approves approves or rejects it there, the managers may withdraw it). The owner and admins add, edit, withdraw and end plans; so does whoever approves, in force at once. Past plans fold away below. The user's page (for team admins) has one too, for the user's own group.
+  - **The plan dialog** (the same for adding and editing): what it is for, the start (now by default; fixed once started), the end (two days on by default; empty for no end), then a row per server with its GPUs below it, each marked with who has it now. Ticking a GPU ticks its server, unticking a server unticks its GPUs. The plans it would overlap show as it is filled in, and the top says whether saving is in force at once or waits for approval.
+- **To do** (§2.10): people with `gpus.approve` see pending plans and changes with their overlaps (only those they see whole), a change with the plan as it is now; identity admins see identity requests.
+- **Notifications** (to whoever asked and the holder's owner, for a person's own group the person; never to whoever did it): a plan or a change approved or rejected; an allocation; a plan edited (`gpu.changed`) or ended early by somebody else; a day and an hour before the end (the server looks every minute); ended; the outcome of an identity request; an identity about to end (to the person and the identity's admins). They list each server with its GPUs.
+- **Limits**: GPUs are controlled only inside containers. On the host `/dev/nvidia*` is 0666, so anybody who logs into the host can use any of them, and the docker group (§2.8) is root anyway. Logging in itself is limited by plans (accounts are locked on nodes they may not log into); for GPU plans to really bind, using GPUs on the host directly has to be limited too (§12).
 
 ```
 GET    /teams/{team}/nodes                       # the nodes one may see: {nodes: [{id, hostname, seen_at, identity, may_edit,
@@ -2516,26 +2520,29 @@ GET    /teams/{team}/nodes                       # the nodes one may see: {nodes
                                                  #   max_days, auto: {gpus, days} | null}
 PATCH  /nodes/{n}                                # {identity}: org admin, or a team admin who sees the whole node (§11.1)
 PATCH  /gpus/{g}                                 # {identity}: org admin, or a team admin who holds the GPU's identity; null = follow the node
-GET    /nodes/{n}/schedule?from=&to=             # {from, to, requests: [...], now: {username: [uuid]}, you: {username, login, gpus: [uuid]} | null}:
+GET    /nodes/{n}/schedule?from=&to=             # {from, to, plans: [...], now: {username: [uuid]}, you: {username, login, gpus: [uuid]} | null}:
                                                  #   now and 14 days on by default; what one may see. you: whether the viewer's own user in the team
                                                  #   may log in now and which GPUs it has; null without a user there
 PUT    /teams/{team}/gpu-settings                # {max_days?, auto?: {gpus, days} | null}: team admin
-GET    /groups/{g}/gpu-requests                  # a project's or a person's claims: [{id, node, holder, gpus: [{id, index}] (those one sees; [] = log in only),
-                                                 #   start_at, end_at (null: no end), purpose, status,
-                                                 #   state: pending|scheduled|active|ended|rejected|withdrawn|released, extension?,
-                                                 #   overlaps: [{id, holder, gpus: [index], people, start_at, end_at, state}]}]
+GET    /groups/{g}/plans                         # a project's or a person's plans (v0.33): [{id, holder, servers: [{id, hostname}],
+                                                 #   gpus: [{id, node, hostname, index}] (those one sees; a server without GPUs = log in only),
+                                                 #   start_at, end_at (null: no end), purpose, status, reason, requested_by,
+                                                 #   state: pending|scheduled|active|ended|rejected|withdrawn|released,
+                                                 #   change: the change that waits (the same shape) | null,
+                                                 #   overlaps: [{id, holder, gpus: [{hostname, index}], people, start_at, end_at, state}]}]
                                                  #   holder: {kind: group, id, label, personal, everyone} | {kind: hidden} (everyone: the team's team-everyone, for display only)
-POST   /groups/{g}/gpu-requests                  # {node, gpus: [id] ([] = log in only), start_at, end_at, purpose, allocate?}:
-                                                 #   the project's owner, admins, or the person for their own; answers its status
-                                                 #   allocate = allocating (gpus.approve): approved at once, no day limit, end_at may be null (no end)
+                                                 #   a change has change_of (the plan's id); on the to-do list also plan (the plan as it is now)
+POST   /groups/{g}/plans                         # {servers: [id], gpus: [id], start_at, end_at?, purpose}: a GPU's server comes along;
+                                                 #   the project's owner, admins, or the person for their own: waits or goes through on its own;
+                                                 #   whoever approves: in force at once. Answers {id, status, start_at, end_at}
+PATCH  /plans/{p}                                # {servers?, gpus?, start_at?, end_at? (null: no end), purpose?}:
+                                                 #   answers {id, status, change: {id, status} | null}; change: more than it had, waiting for approval
+POST   /plans/{p}/approve                        # gpus.approve; a plan or a change
+POST   /plans/{p}/reject                         # {reason?}
+POST   /plans/{p}/withdraw                       # a pending plan or change: whoever asked, the holder's managers
+POST   /plans/{p}/end                            # approved and not ended: the holder's managers or whoever approves; one not started is called off
 # a team's JSON has everyone_group (read only, §2.4 invariant 10); v0.31's PATCH /teams/{team} {everyone_group} is gone in v0.32.
-# v0.31 drops /teams/{team}/everyone/gpu-requests: use /groups/{g}/gpu-requests
-POST   /gpu-requests/{r}/take-back               # {gpus: [id]}: takes GPUs back (gpus.approve); answers the claim that goes on, {id, gpus}
-POST   /gpu-requests/{r}/extend                  # {end_at}: makes a request to extend
-POST   /gpu-requests/{r}/approve                 # gpus.approve
-POST   /gpu-requests/{r}/reject                  # {reason?}
-POST   /gpu-requests/{r}/withdraw                # while pending: whoever asked, the holder's managers
-POST   /gpu-requests/{r}/release                 # approved and not ended: the holder's managers or whoever approves; one not started is cancelled
+# v0.33 drops /groups/{g}/gpu-requests and /gpu-requests/{r}/{extend,take-back,release,…} for the plans above
 GET    /me/todo                                  # gains the kinds identity and gpu
 GET    /sync/v1/access                           # the node's AccessPlan; ETag, ?wait= long poll
 GET    /sync/v1/watch?accounts=&nodes=&access=   # gains access: the plan's tag
@@ -2551,16 +2558,16 @@ CREATE TABLE gpus (id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES n
                    uuid TEXT NOT NULL UNIQUE, idx INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '',
                    memory_mb INTEGER NOT NULL DEFAULT 0, present INTEGER NOT NULL DEFAULT 1,
                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;   -- NULL: follow the node
-CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,     -- claims (asked for, allocated)
+CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,     -- plans (v0.33; claims before), and changes that wait
                            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
                            group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,  -- live ones block in the service; before v0.31 NULL was team-everyone
-                           node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-                           gpus TEXT NOT NULL,                 -- JSON array of gpus.id; [] = log in only
+                           nodes TEXT NOT NULL,                -- JSON array of nodes.id: the servers, never empty (node_id before v0.33)
+                           gpus TEXT NOT NULL,                 -- JSON array of gpus.id, each on one of the nodes
                            start_at INTEGER NOT NULL, end_at INTEGER NOT NULL,   -- 253402300799: no end
                            purpose TEXT NOT NULL DEFAULT '',
                            status TEXT NOT NULL DEFAULT 'pending'
                                   CHECK (status IN ('pending','approved','rejected','withdrawn','released')),
-                           extends INTEGER REFERENCES gpu_requests(id) ON DELETE CASCADE,
+                           change_of INTEGER REFERENCES gpu_requests(id) ON DELETE CASCADE,  -- a change: the whole plan as asked for (extends, for extending, before v0.33)
                            requested_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
                            decided_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
                            reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
@@ -2568,7 +2575,7 @@ CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,     -- claims (asked for, all
                            told INTEGER NOT NULL DEFAULT 0,    -- reminders sent: 1 a day before, 2 an hour before, 3 ended
                            started_seen INTEGER, ended_seen INTEGER,   -- when the server noted the start / end (moves the serial)
                            CHECK (end_at > start_at)) STRICT;
--- an approved claim added, changed or deleted, or noted as started / ended, moves the team's serial (logging in is in the account snapshot)
+-- an approved plan added, changed (servers, GPUs, time) or deleted, or noted as started / ended, moves the team's serial (logging in is in the account snapshot)
 ALTER TABLE teams ADD COLUMN gpu_max_days INTEGER NOT NULL DEFAULT 14;
 ALTER TABLE teams ADD COLUMN gpu_auto_gpus INTEGER;   -- threshold for approving on its own; NULL: every request needs somebody
 ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
@@ -2583,7 +2590,8 @@ ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON 
 4. **Claims instead of node modes** (v0.28, §11.1, §11.2): done.
 5. **GPU cards on the web** (v0.29, §11.4): done.
 6. **team-everyone a group** (v0.31, §2.4 invariant 10): done. The claims that had `group_id` NULL are pointed at a new team-everyone group by hand when deploying; there is no migration for it. v0.32 makes it a special group (as a user group: members, admins and owner locked, never deleted), made with the team; migration 0029 only adds triggers, and an existing team keeps the one named by hand in v0.31. Nobody is added to a user group any more either: prod has one such row (somebody added themselves to their own user group), deleted by hand when deploying.
-7. **Limiting direct GPU use on hosts** (§12).
+7. **Plans instead of claims** (v0.33, §11.2, §11.4): done. A plan may have several servers and is edited; taking away is at once, more waits for approval; anybody may ask for no end, which always waits. Migration 0030 makes each claim a plan.
+8. **Limiting direct GPU use on hosts** (§12).
 
 ---
 
@@ -2596,6 +2604,6 @@ ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON 
 - libSQL embedded replicas for multi-site reads.
 - A per-team `posix_hash_scheme` fallback switch (generate `$6$` instead) for
   legacy machines without yescrypt (CentOS 7 / musl).
-- Limiting direct GPU use on hosts: `/dev/nvidia*` reachable only from containers. Logging in is limited by claims already (v0.28, §11.1); without this GPU claims bind containers only (§11.4).
+- Limiting direct GPU use on hosts: `/dev/nvidia*` reachable only from containers. Logging in is limited by plans already (v0.28, §11.1); without this GPU plans bind containers only (§11.4).
 - Different access for several groups on one directory: needs ACLs, or node-side enforcement with an eBPF LSM (single identity on the NAS).
 - Turning `portal_nfs` (§10.7) into a filesystem-agnostic stacking filesystem, so the same rules can apply to storage other than NFS.

@@ -1,8 +1,10 @@
-//! Servers and GPUs of the compute nodes (DESIGN §11). A claim gives its holder a node (logging
-//! in) and some of its GPUs (seen in a container) for a time; the identity is checked on top.
-//! Holders are groups: project groups, a user's own group, or the team's team-everyone, which
-//! the database keeps every user of the team in (§2.4). They all go by the same rules.
-//! Claims may overlap: whoever approves sees it and decides.
+//! Servers and GPUs of the compute nodes (DESIGN §11). A plan gives its holder some servers
+//! (logging in) and some of their GPUs (seen in a container) for a time; the identity is checked
+//! on top. Holders are groups: project groups, a user's own group, or the team's team-everyone,
+//! which the database keeps every user of the team in (§2.4). They all go by the same rules, and
+//! what a group has is all of its plans together. Plans may overlap: whoever approves sees it and
+//! decides. A plan is edited in place: taking from it is done at once, asking for more waits for
+//! approval as a change while the plan goes on as it is.
 //!
 //! The portal never touches containers: it hands each node an [`AccessPlan`], and
 //! `portal-agent` there works out what everybody has at any time and writes it where
@@ -45,20 +47,40 @@ pub struct GpuView {
     pub may_edit: bool,
 }
 
+/// What a plan is to be (DESIGN §11.2).
 #[derive(Debug, Clone)]
-pub struct NewGpuRequest {
-    pub node: NodeId,
+pub struct PlanSpec {
+    /// The servers; a GPU's server comes with it.
+    pub nodes: Vec<NodeId>,
     /// None of them: logging in only.
     pub gpus: Vec<GpuId>,
     pub start_at: i64,
-    /// None: no end, only with `allocate`.
+    /// None: no end, which whoever approves has to say yes to.
     pub end_at: Option<i64>,
     pub purpose: String,
-    /// Given by whoever approves, approved on the spot and as long as they like (§11.2).
-    pub allocate: bool,
 }
 
-/// Who holds a claim, as one person sees it.
+/// What to change of a plan; left out, it stays.
+#[derive(Debug, Clone, Default)]
+pub struct PlanPatch {
+    pub nodes: Option<Vec<NodeId>>,
+    pub gpus: Option<Vec<GpuId>>,
+    pub start_at: Option<i64>,
+    /// `Some(None)`: no end.
+    pub end_at: Option<Option<i64>>,
+    pub purpose: Option<String>,
+}
+
+/// What became of an edit.
+#[derive(Debug, Clone)]
+pub enum Edited {
+    /// In force: the plan as it is now.
+    Applied(GpuRequest),
+    /// More than it had: a change that waits for whoever approves; the plan goes on meanwhile.
+    Asked(GpuRequest),
+}
+
+/// Who holds a plan, as one person sees it.
 #[derive(Debug, Clone)]
 pub enum HolderView {
     Group {
@@ -72,29 +94,32 @@ pub enum HolderView {
     Hidden,
 }
 
-/// Another holder's claim on some of the same GPUs at an overlapping time.
+/// Another holder's plan on some of the same GPUs at an overlapping time.
 #[derive(Debug, Clone)]
 pub struct Overlap {
     pub request: GpuRequest,
     pub holder: HolderView,
-    /// Indexes of the GPUs both have.
-    pub gpus: Vec<u32>,
+    /// `(server, index)` of the GPUs both have.
+    pub gpus: Vec<(String, u32)>,
     /// How many people the holder stands for.
     pub people: usize,
 }
 
-/// A claim with what a page needs to show it.
+/// A plan, or a change of one, with what a page needs to show it: the parts the viewer sees.
 #[derive(Debug, Clone)]
 pub struct RequestView {
     pub request: GpuRequest,
-    pub hostname: String,
-    /// `(id, index)` of its GPUs.
-    pub gpus: Vec<(GpuId, u32)>,
+    /// `(id, hostname)` of its servers.
+    pub servers: Vec<(NodeId, String)>,
+    /// `(id, server, index)` of its GPUs.
+    pub gpus: Vec<(GpuId, NodeId, u32)>,
     pub holder: HolderView,
     pub requested_by: Option<String>,
-    /// A request to extend this one that waits for a decision.
-    pub extension: Option<GpuRequest>,
-    /// Other holders on the same GPUs at the same time, while this one is pending or live.
+    /// A plan's change that waits for a decision.
+    pub change: Option<Box<RequestView>>,
+    /// A change's plan, as it is now.
+    pub plan: Option<Box<RequestView>>,
+    /// Other holders on the same GPUs at the same time, while it is pending or live.
     pub overlaps: Vec<Overlap>,
 }
 
@@ -116,12 +141,12 @@ pub fn holder_users(store: &dyn Store, group: GroupId) -> Result<Vec<UserId>> {
     }
 }
 
-/// Who may log in to the node at `now` by its claims (§11.1). Identities are checked on top,
-/// by the caller.
+/// Who may log in to the node at `now` by the plans that have it (§11.1). Identities are checked
+/// on top, by the caller.
 pub fn logins(store: &dyn Store, node: &Node, now: i64) -> Result<BTreeSet<UserId>> {
     let mut out = BTreeSet::new();
     for r in store.gpu_requests_of_node(node.id, now)? {
-        if r.extends.is_some() || !r.active(now) {
+        if r.change_of.is_some() || !r.active(now) {
             continue;
         }
         out.extend(holder_users(store, r.group)?);
@@ -179,13 +204,13 @@ impl GpuService {
                 id: GpuRequestId(0),
                 team_id: machine.team_id,
                 group,
-                node,
+                nodes: vec![node],
                 gpus,
                 start_at: cx.now,
                 end_at: GpuRequest::FOREVER,
                 purpose: String::new(),
                 status: GpuRequestStatus::Approved,
-                extends: None,
+                change_of: None,
                 requested_by: None,
                 decided_by: None,
                 reason: String::new(),
@@ -261,8 +286,9 @@ impl GpuService {
                     identity: key(cx, g.identity.or(node.identity))?,
                 });
             }
+            // A plan's GPUs on this node; those on its other servers are theirs.
             for r in cx.store.gpu_requests_of_node(node.id, cx.now)? {
-                if r.status != GpuRequestStatus::Approved || r.extends.is_some() {
+                if r.status != GpuRequestStatus::Approved || r.change_of.is_some() {
                     continue;
                 }
                 let on: Vec<String> = r.gpus.iter().filter_map(|g| uuid.get(g).cloned()).collect();
@@ -423,7 +449,7 @@ impl GpuService {
         )
     }
 
-    // ---- claims -----------------------------------------------------------------------------
+    // ---- plans ------------------------------------------------------------------------------
 
     fn group(cx: &Cx<'_>, actor: &Actor, id: GroupId) -> Result<(Group, TeamScope)> {
         let g = cx.store.group_get(id)?;
@@ -433,14 +459,17 @@ impl GpuService {
         Ok((g, scope))
     }
 
-    /// The project's owner and admins (and team admins) ask, extend, withdraw and release;
-    /// a user so for their own group.
+    /// The project's owner and admins (and team admins) ask, change, withdraw and end; a user so
+    /// for their own group.
     fn manage(actor: &Actor, scope: TeamScope, group: GroupId) -> Result<()> {
         authorize(actor, Action::ManageVolumes { scope, group })
     }
 
-    /// Who may extend, withdraw or release a claim: the holder's managers, and whoever
-    /// approves.
+    fn approver(actor: &Actor, scope: TeamScope) -> bool {
+        authorize(actor, Action::ApproveGpus(scope)).is_ok()
+    }
+
+    /// Who may change, withdraw or end a plan: the holder's managers, and whoever approves.
     fn manage_claim(cx: &Cx<'_>, actor: &Actor, r: &GpuRequest) -> Result<TeamScope> {
         let (g, scope) = Self::group(cx, actor, r.group)?;
         if Self::manage(actor, scope, g.id).is_err() {
@@ -458,35 +487,108 @@ impl GpuService {
         cx.store.gpu_requests_of_group(r.group)
     }
 
-    /// Other holders' pending or approved claims on any of the GPUs of `r` at a time that
+    /// Other holders' pending or approved plans on any of the GPUs of `r` at a time that
     /// overlaps it. Logging in never overlaps: anybody may share a node (§11.2).
     fn overlapping(cx: &Cx<'_>, r: &GpuRequest) -> Result<Vec<GpuRequest>> {
+        let mut out: Vec<GpuRequest> = Vec::new();
         if r.gpus.is_empty() {
-            return Ok(Vec::new());
+            return Ok(out);
         }
-        Ok(cx
-            .store
-            .gpu_requests_of_node(r.node, r.start_at)?
-            .into_iter()
-            .filter(|x| {
-                x.id != r.id
-                    && x.extends.is_none()
+        for n in &r.nodes {
+            for x in cx.store.gpu_requests_of_node(*n, r.start_at)? {
+                let hit = x.id != r.id
+                    && x.change_of.is_none()
                     && x.group != r.group
                     && matches!(x.status, GpuRequestStatus::Pending | GpuRequestStatus::Approved)
                     && x.start_at < r.end_at
                     && r.start_at < x.end_at
-                    && x.gpus.iter().any(|g| r.gpus.contains(g))
-            })
-            .collect())
+                    && x.gpus.iter().any(|g| r.gpus.contains(g));
+                if hit && !out.iter().any(|o| o.id == x.id) {
+                    out.push(x);
+                }
+            }
+        }
+        Ok(out)
     }
 
-    /// A holder's managers ask for a node and GPUs; or, with `allocate`, whoever approves
-    /// gives them at once, for as long as they like or with no end.
-    pub fn request(cx: &mut Cx<'_>, actor: &Actor, group: GroupId, new: NewGpuRequest) -> Result<GpuRequest> {
+    /// The servers and GPUs as the actor may give them: of the team, GPUs they see and that are
+    /// there, each GPU's server among the servers. A server none of whose GPUs are in it is for
+    /// logging in, and its own identity has to fit (§2.11). Sorted, no repeats.
+    fn resolve(
+        cx: &Cx<'_>,
+        actor: &Actor,
+        scope: TeamScope,
+        nodes: &[NodeId],
+        gpus: &[GpuId],
+    ) -> Result<(Vec<NodeId>, Vec<GpuId>)> {
+        let mut ns: BTreeSet<NodeId> = nodes.iter().copied().collect();
+        let mut gs: BTreeMap<GpuId, Gpu> = BTreeMap::new();
+        for id in gpus {
+            let gpu = cx
+                .store
+                .gpu_get(*id)
+                .map_err(|_| DomainError::NotFound(format!("GPU {}", id.0)))?;
+            ns.insert(gpu.node);
+            gs.insert(*id, gpu);
+        }
+        if ns.is_empty() {
+            return invalid("pick at least one server");
+        }
+        for n in &ns {
+            let view = Self::node(cx, actor, *n)?;
+            if view.node.team_id != scope.team {
+                return Err(DomainError::NotFound(format!("node {}", n.0)));
+            }
+            let mine: Vec<&Gpu> = gs.values().filter(|g| g.node == *n).collect();
+            for g in &mine {
+                let Some(v) = view.gpus.iter().find(|v| v.gpu.id == g.id) else {
+                    return Err(DomainError::NotFound(format!(
+                        "GPU {} on {}",
+                        g.id.0, view.node.hostname
+                    )));
+                };
+                if !v.gpu.present {
+                    return conflict(format!("GPU {} is not on {} any more", v.gpu.index, view.node.hostname));
+                }
+            }
+            if mine.is_empty() && !actor.fits(scope.org, view.node.identity, cx.now) {
+                return Err(DomainError::NotFound(format!("node {}", n.0)));
+            }
+        }
+        Ok((ns.into_iter().collect(), gs.into_keys().collect()))
+    }
+
+    /// Longer than the team lets anybody ask for, counted from now for one that has started
+    /// (DESIGN §11.2). No end is never too long: it always waits for whoever approves.
+    fn too_long(cx: &Cx<'_>, team: &Team, r: &GpuRequest) -> Result<()> {
+        if !r.forever() && r.end_at - r.start_at.max(cx.now) > i64::from(team.gpu_max_days) * DAY {
+            return invalid(format!("a plan is at most {} days long", team.gpu_max_days));
+        }
+        Ok(())
+    }
+
+    /// A start in the future, or now.
+    fn start(cx: &Cx<'_>, at: i64) -> Result<i64> {
+        if at < cx.now - SKEW {
+            return invalid("the start is in the past");
+        }
+        Ok(at.max(cx.now))
+    }
+
+    fn end(at: Option<i64>) -> Result<i64> {
+        match at {
+            Some(e) if e >= GpuRequest::FOREVER => invalid("the end is too far away; leave it out for no end"),
+            Some(e) => Ok(e),
+            None => Ok(GpuRequest::FOREVER),
+        }
+    }
+
+    /// A new plan of a group. Its managers ask, and it waits for approval unless the team lets
+    /// it through on its own; whoever approves gives it at once (§11.2).
+    pub fn request(cx: &mut Cx<'_>, actor: &Actor, group: GroupId, new: PlanSpec) -> Result<GpuRequest> {
         let (g, scope) = Self::group(cx, actor, group)?;
-        if new.allocate {
-            authorize(actor, Action::ApproveGpus(scope))?;
-        } else {
+        let approver = Self::approver(actor, scope);
+        if !approver {
             Self::manage(actor, scope, g.id)?;
         }
         let ready = match g.kind {
@@ -496,97 +598,209 @@ impl GpuService {
         if !ready {
             return invalid("a project group that is not approved holds nothing");
         }
-        let team = g.team_id;
-        let view = Self::node(cx, actor, new.node)?;
-        if view.node.team_id != team {
-            return Err(DomainError::NotFound(format!("node {}", new.node.0)));
-        }
-        let mut gpus: Vec<GpuId> = Vec::new();
-        for id in &new.gpus {
-            let Some(v) = view.gpus.iter().find(|v| v.gpu.id == *id) else {
-                return Err(DomainError::NotFound(format!("GPU {} on {}", id.0, view.node.hostname)));
-            };
-            if !v.gpu.present {
-                return conflict(format!("GPU {} is not on {} any more", v.gpu.index, view.node.hostname));
-            }
-            if !gpus.contains(id) {
-                gpus.push(*id);
-            }
-        }
-        // Logging in only: the node's own identity has to fit (§2.11).
-        if gpus.is_empty() && !actor.fits(scope.org, view.node.identity, cx.now) {
-            return Err(DomainError::NotFound(format!("node {}", new.node.0)));
-        }
+        let (nodes, gpus) = Self::resolve(cx, actor, scope, &new.nodes, &new.gpus)?;
         check_text("purpose", &new.purpose, 1000)?;
-        let t = cx.store.team_get(team)?;
-        let start = if new.start_at < cx.now - SKEW {
-            return invalid("the start is in the past");
-        } else {
-            new.start_at.max(cx.now)
-        };
-        let end = match new.end_at {
-            Some(e) if e >= GpuRequest::FOREVER => return invalid("the end is too far away; leave it out for no end"),
-            Some(e) => e,
-            None if new.allocate => GpuRequest::FOREVER,
-            None => return invalid("a request needs an end"),
-        };
+        let t = cx.store.team_get(g.team_id)?;
+        let start = Self::start(cx, new.start_at)?;
+        let end = Self::end(new.end_at)?;
         if end <= start {
             return invalid("the end has to be after the start");
         }
-        if !new.allocate && end - start > i64::from(t.gpu_max_days) * DAY {
-            return invalid(format!("a request is at most {} days long", t.gpu_max_days));
-        }
         let mut r = GpuRequest {
             id: GpuRequestId(0),
-            team_id: team,
+            team_id: g.team_id,
             group,
-            node: view.node.id,
+            nodes,
             gpus,
             start_at: start,
             end_at: end,
             purpose: new.purpose.trim().to_string(),
-            status: if new.allocate {
+            status: if approver {
                 GpuRequestStatus::Approved
             } else {
                 GpuRequestStatus::Pending
             },
-            extends: None,
+            change_of: None,
             requested_by: actor.account_id,
-            decided_by: if new.allocate { actor.account_id } else { None },
+            decided_by: if approver { actor.account_id } else { None },
             reason: String::new(),
             created_at: cx.now,
-            decided_at: new.allocate.then_some(cx.now),
+            decided_at: approver.then_some(cx.now),
             released_at: None,
             told: 0,
         };
+        if !approver {
+            Self::too_long(cx, &t, &r)?;
+        }
         r.id = cx.store.gpu_request_insert(&r)?;
         cx.audit(
             actor,
             AuditScope::Team(scope),
-            if new.allocate { "gpu.allocate" } else { "gpu.request" },
-            format!("{}/node:{}", Self::target(cx, group)?, view.node.hostname),
-            json!({ "request": r.id.0, "gpus": r.gpus.iter().map(|g| g.0).collect::<Vec<_>>(),
-                    "start_at": r.start_at, "end_at": (!r.forever()).then_some(r.end_at) }),
+            if approver { "gpu.allocate" } else { "gpu.request" },
+            Self::target(cx, group)?,
+            Self::audit_detail(&r),
         )?;
-        if new.allocate {
-            let by = actor
-                .account_id
-                .map(|a| cx.store.account_get(a).map(|a| a.login))
-                .transpose()?;
+        if approver {
+            let by = Self::login(cx, actor)?;
             Self::tell(cx, Some(actor), &r, "gpu.allocated", json!({ "by": by }))?;
             return Ok(r);
         }
         Self::maybe_auto(cx, &t, r)
     }
 
+    fn audit_detail(r: &GpuRequest) -> serde_json::Value {
+        json!({ "plan": r.change_of.unwrap_or(r.id).0, "change": r.change_of.map(|_| r.id.0),
+                "nodes": r.nodes.iter().map(|n| n.0).collect::<Vec<_>>(),
+                "gpus": r.gpus.iter().map(|g| g.0).collect::<Vec<_>>(),
+                "start_at": r.start_at, "end_at": (!r.forever()).then_some(r.end_at) })
+    }
+
+    fn login(cx: &Cx<'_>, actor: &Actor) -> Result<Option<String>> {
+        actor
+            .account_id
+            .map(|a| cx.store.account_get(a).map(|a| a.login))
+            .transpose()
+    }
+
+    /// Changes a plan. One that waits for approval just changes, and is looked at again. Of one
+    /// that is approved, taking away (fewer servers or GPUs, a shorter time) and anything whoever
+    /// approves does are in force at once; more than it has is a change that waits for approval,
+    /// and the plan goes on as it is meanwhile (§11.2). What the actor does not see of it stays.
+    pub fn edit(cx: &mut Cx<'_>, actor: &Actor, id: GpuRequestId, patch: PlanPatch) -> Result<Edited> {
+        let r = cx.store.gpu_request_get(id)?;
+        if r.change_of.is_some() {
+            return conflict("that is a change asked for: change the plan itself");
+        }
+        let scope = Self::manage_claim(cx, actor, &r)?;
+        let approver = Self::approver(actor, scope);
+        let (seen_nodes, seen_gpus) = Self::seen(cx, actor, &r)?;
+        let pending = r.status == GpuRequestStatus::Pending;
+        if !pending && !r.live(cx.now) {
+            return conflict("only a plan that waits for approval or has not ended can be changed");
+        }
+        let want_nodes = patch.nodes.clone().unwrap_or_else(|| seen_nodes.clone());
+        let want_gpus = patch.gpus.clone().unwrap_or_else(|| seen_gpus.clone());
+        let (mut nodes, mut gpus) = Self::resolve(cx, actor, scope, &want_nodes, &want_gpus)?;
+        nodes.extend(r.nodes.iter().filter(|n| !seen_nodes.contains(n)));
+        gpus.extend(r.gpus.iter().filter(|g| !seen_gpus.contains(g)));
+        nodes.sort();
+        nodes.dedup();
+        gpus.sort();
+        gpus.dedup();
+        let started = !pending && r.start_at <= cx.now;
+        let start = match patch.start_at {
+            Some(s) if started && s != r.start_at => return invalid("it has started: its start stays"),
+            Some(s) if !started => Self::start(cx, s)?,
+            _ => r.start_at,
+        };
+        let end = match patch.end_at {
+            None => r.end_at,
+            Some(e) => Self::end(e)?,
+        };
+        if end <= start || end <= cx.now {
+            return invalid("the end has to be after the start and after now; to stop it now, end it");
+        }
+        let purpose = match &patch.purpose {
+            Some(p) => {
+                check_text("purpose", p, 1000)?;
+                p.trim().to_string()
+            }
+            None => r.purpose.clone(),
+        };
+        let new = GpuRequest {
+            nodes,
+            gpus,
+            start_at: start,
+            end_at: end,
+            purpose,
+            ..r.clone()
+        };
+        let same = new.nodes == r.nodes
+            && new.gpus == r.gpus
+            && new.start_at == r.start_at
+            && new.end_at == r.end_at
+            && new.purpose == r.purpose;
+        if same {
+            return Ok(Edited::Applied(r));
+        }
+        let team = cx.store.team_get(r.team_id)?;
+        // This edit takes the place of a change asked for before.
+        Self::drop_changes(cx, &r)?;
+        if pending {
+            let mut x = new;
+            if approver {
+                x.status = GpuRequestStatus::Approved;
+                x.decided_by = actor.account_id;
+                x.decided_at = Some(cx.now);
+            } else {
+                Self::too_long(cx, &team, &x)?;
+            }
+            cx.store.gpu_request_update(&x)?;
+            cx.audit(
+                actor,
+                AuditScope::Team(scope),
+                "gpu.edit",
+                Self::target(cx, x.group)?,
+                Self::audit_detail(&x),
+            )?;
+            if approver {
+                let by = Self::login(cx, actor)?;
+                Self::tell(cx, Some(actor), &x, "gpu.allocated", json!({ "by": by }))?;
+                return Ok(Edited::Applied(x));
+            }
+            return Ok(Edited::Applied(Self::maybe_auto(cx, &team, x)?));
+        }
+        if approver || new.within(&r) {
+            let mut x = new;
+            if x.end_at != r.end_at {
+                x.told = 0;
+            }
+            cx.store.gpu_request_update(&x)?;
+            cx.audit(
+                actor,
+                AuditScope::Team(scope),
+                "gpu.edit",
+                Self::target(cx, x.group)?,
+                Self::audit_detail(&x),
+            )?;
+            let by = Self::login(cx, actor)?;
+            Self::tell(cx, Some(actor), &x, "gpu.changed", json!({ "by": by }))?;
+            return Ok(Edited::Applied(x));
+        }
+        Self::too_long(cx, &team, &new)?;
+        let mut c = GpuRequest {
+            id: GpuRequestId(0),
+            status: GpuRequestStatus::Pending,
+            change_of: Some(r.id),
+            requested_by: actor.account_id,
+            decided_by: None,
+            reason: String::new(),
+            created_at: cx.now,
+            decided_at: None,
+            released_at: None,
+            told: 0,
+            ..new
+        };
+        c.id = cx.store.gpu_request_insert(&c)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "gpu.change",
+            Self::target(cx, c.group)?,
+            Self::audit_detail(&c),
+        )?;
+        Ok(Edited::Asked(Self::maybe_auto(cx, &team, c)?))
+    }
+
     /// Approves on the spot what the team lets through without anybody looking, as long as it
-    /// takes nothing anybody else holds: a short claim on GPUs a project has would otherwise
-    /// go through on its own and get in that project's way (§11.2).
+    /// takes nothing anybody else holds: a short plan on GPUs a project has would otherwise go
+    /// through on its own and get in that project's way (§11.2). Counted from now for a change
+    /// of a plan that has started; one with no end always waits.
     fn maybe_auto(cx: &mut Cx<'_>, team: &Team, r: GpuRequest) -> Result<GpuRequest> {
         let Some((gpus, days)) = team.gpu_auto else {
             return Ok(r);
         };
-        if r.gpus.len() as u32 > gpus || r.end_at - r.start_at > i64::from(days) * DAY {
+        if r.forever() || r.gpus.len() as u32 > gpus || r.end_at - r.start_at.max(cx.now) > i64::from(days) * DAY {
             return Ok(r);
         }
         if Self::overlapping(cx, &r)?
@@ -602,93 +816,41 @@ impl GpuService {
         Self::approve(cx, &system, r.id)
     }
 
-    /// Asks to move the end of an approved claim later.
-    pub fn extend(cx: &mut Cx<'_>, actor: &Actor, id: GpuRequestId, end_at: i64) -> Result<GpuRequest> {
-        let r = cx.store.gpu_request_get(id)?;
-        let scope = Self::manage_claim(cx, actor, &r)?;
-        Self::visible_request(cx, actor, &r)?;
-        if r.extends.is_some() || !r.live(cx.now) {
-            return conflict("only an approved request that has not ended can be extended");
+    /// `(servers, GPUs)` of the plan the viewer may see; NotFound when that is nothing. A server
+    /// counts when they see one of its GPUs in the plan, or, for logging in, its identity fits.
+    /// A plan of team-everyone has every GPU of a node, some of them maybe of an identity: the
+    /// others see the rest of it.
+    fn seen(cx: &Cx<'_>, actor: &Actor, r: &GpuRequest) -> Result<(Vec<NodeId>, Vec<GpuId>)> {
+        let (mut nodes, mut gpus) = (Vec::new(), Vec::new());
+        let org = cx.scope(r.team_id)?.org;
+        for n in &r.nodes {
+            let Ok(view) = Self::node(cx, actor, *n) else {
+                continue;
+            };
+            let on: Vec<GpuId> = r
+                .gpus
+                .iter()
+                .copied()
+                .filter(|g| view.gpus.iter().any(|v| v.gpu.id == *g))
+                .collect();
+            if !on.is_empty() || actor.fits(org, view.node.identity, cx.now) {
+                nodes.push(*n);
+                gpus.extend(on);
+            }
         }
-        if r.forever() {
-            return conflict("it has no end to move");
+        if nodes.is_empty() {
+            return Err(DomainError::NotFound(format!("plan {}", r.id.0)));
         }
-        if end_at <= r.end_at {
-            return invalid("the new end has to be later than the current one");
-        }
-        if end_at >= GpuRequest::FOREVER {
-            return invalid("the end is too far away");
-        }
-        let team = cx.store.team_get(r.team_id)?;
-        if end_at - r.start_at.max(cx.now) > i64::from(team.gpu_max_days) * DAY {
-            return invalid(format!("a request is at most {} days long", team.gpu_max_days));
-        }
-        if Self::claims_of(cx, &r)?
-            .iter()
-            .any(|x| x.extends == Some(id) && x.status == GpuRequestStatus::Pending)
-        {
-            return conflict("a request to extend it is waiting already");
-        }
-        let mut x = GpuRequest {
-            id: GpuRequestId(0),
-            start_at: r.end_at,
-            end_at,
-            status: GpuRequestStatus::Pending,
-            extends: Some(id),
-            requested_by: actor.account_id,
-            decided_by: None,
-            reason: String::new(),
-            created_at: cx.now,
-            decided_at: None,
-            released_at: None,
-            told: 0,
-            ..r.clone()
-        };
-        x.id = cx.store.gpu_request_insert(&x)?;
-        cx.audit(
-            actor,
-            AuditScope::Team(scope),
-            "gpu.extend",
-            Self::target(cx, r.group)?,
-            json!({ "request": id.0, "extension": x.id.0, "end_at": end_at }),
-        )?;
-        Self::maybe_auto(cx, &team, x)
+        Ok((nodes, gpus))
     }
 
-    /// The viewer's identities fit every GPU of the claim, and the node's for logging in only.
-    fn visible_request(cx: &Cx<'_>, actor: &Actor, r: &GpuRequest) -> Result<NodeView> {
-        let view = Self::node(cx, actor, r.node)?;
-        let scope = Self::scope_of(cx, &view.node)?;
-        let gpus = r.gpus.iter().all(|g| view.gpus.iter().any(|v| v.gpu.id == *g));
-        let node = !r.gpus.is_empty() || actor.fits(scope.org, view.node.identity, cx.now);
-        if gpus && node {
-            Ok(view)
+    /// Deciding takes seeing all of it.
+    fn visible_request(cx: &Cx<'_>, actor: &Actor, r: &GpuRequest) -> Result<()> {
+        let (nodes, gpus) = Self::seen(cx, actor, r)?;
+        if nodes.len() == r.nodes.len() && gpus.len() == r.gpus.len() {
+            Ok(())
         } else {
-            Err(DomainError::NotFound(format!("GPU request {}", r.id.0)))
-        }
-    }
-
-    /// The GPUs of the claim the viewer may see; NotFound when that is none of them (for
-    /// logging in only: when the node's identity does not fit). A claim of team-everyone has
-    /// every GPU of a node, some of them maybe of an identity: the others see the rest of it.
-    fn seen_gpus(cx: &Cx<'_>, actor: &Actor, r: &GpuRequest) -> Result<Vec<GpuId>> {
-        let view = Self::node(cx, actor, r.node)?;
-        let scope = Self::scope_of(cx, &view.node)?;
-        let seen: Vec<GpuId> = r
-            .gpus
-            .iter()
-            .copied()
-            .filter(|g| view.gpus.iter().any(|v| v.gpu.id == *g))
-            .collect();
-        let ok = if r.gpus.is_empty() {
-            actor.fits(scope.org, view.node.identity, cx.now)
-        } else {
-            !seen.is_empty()
-        };
-        if ok {
-            Ok(seen)
-        } else {
-            Err(DomainError::NotFound(format!("GPU request {}", r.id.0)))
+            Err(DomainError::NotFound(format!("plan {}", r.id.0)))
         }
     }
 
@@ -697,37 +859,46 @@ impl GpuService {
         Self::visible_request(cx, actor, r)?;
         authorize(actor, Action::ApproveGpus(scope))?;
         if r.status != GpuRequestStatus::Pending {
-            return conflict(format!("request {} was decided already", r.id.0));
+            return conflict(format!("plan {} was decided already", r.id.0));
         }
         Ok(scope)
     }
 
-    /// Whoever approves has seen the overlaps (the to-do list shows them) and lets it share.
+    /// Whoever approves has seen the overlaps (the to-do list shows them) and lets it share. A
+    /// change takes its plan's place; the plan is what this answers.
     pub fn approve(cx: &mut Cx<'_>, actor: &Actor, id: GpuRequestId) -> Result<GpuRequest> {
         let mut r = cx.store.gpu_request_get(id)?;
         let scope = Self::decide_scope(cx, actor, &r)?;
         for g in &r.gpus {
             let gpu = cx.store.gpu_get(*g)?;
-            if !gpu.present || gpu.node != r.node {
-                return conflict(format!("GPU {} is not on the node any more", gpu.index));
+            if !gpu.present || !r.on(gpu.node) {
+                return conflict(format!("GPU {} is not on its server any more", gpu.index));
             }
         }
-        let kept = match r.extends {
-            Some(orig) => {
-                let mut o = cx.store.gpu_request_get(orig)?;
+        if r.end_at <= cx.now {
+            return conflict("the time asked for is over");
+        }
+        let kept = match r.change_of {
+            Some(plan) => {
+                let mut o = cx.store.gpu_request_get(plan)?;
                 if !o.live(cx.now) {
-                    return conflict("the request to extend has ended or was released");
+                    return conflict("the plan has ended or was ended");
+                }
+                if o.end_at != r.end_at {
+                    o.told = 0;
+                }
+                o.nodes = r.nodes.clone();
+                o.gpus = r.gpus.clone();
+                if o.start_at > cx.now {
+                    o.start_at = r.start_at;
                 }
                 o.end_at = r.end_at;
-                o.told = 0;
+                o.purpose = r.purpose.clone();
                 cx.store.gpu_request_update(&o)?;
                 cx.store.gpu_request_delete(r.id)?;
                 o
             }
             None => {
-                if r.end_at <= cx.now {
-                    return conflict("the time asked for is over");
-                }
                 r.status = GpuRequestStatus::Approved;
                 r.decided_by = actor.account_id;
                 r.decided_at = Some(cx.now);
@@ -740,9 +911,15 @@ impl GpuService {
             AuditScope::Team(scope),
             "gpu.approve",
             Self::target(cx, r.group)?,
-            json!({ "request": id.0, "extends": r.extends.map(|e| e.0), "end_at": r.end_at }),
+            json!({ "plan": kept.id.0, "change": r.change_of.map(|_| r.id.0) }),
         )?;
-        Self::tell(cx, Some(actor), &r, "gpu.approved", json!({}))?;
+        Self::tell(
+            cx,
+            Some(actor),
+            &kept,
+            "gpu.approved",
+            json!({ "change": r.change_of.is_some() }),
+        )?;
         Ok(kept)
     }
 
@@ -760,12 +937,18 @@ impl GpuService {
             AuditScope::Team(scope),
             "gpu.reject",
             Self::target(cx, r.group)?,
-            json!({ "request": id.0, "reason": r.reason }),
+            json!({ "plan": r.change_of.unwrap_or(r.id).0, "change": r.change_of.map(|_| r.id.0), "reason": r.reason }),
         )?;
-        Self::tell(cx, Some(actor), &r, "gpu.rejected", json!({ "reason": r.reason }))
+        Self::tell(
+            cx,
+            Some(actor),
+            &r,
+            "gpu.rejected",
+            json!({ "reason": r.reason, "change": r.change_of.is_some() }),
+        )
     }
 
-    /// A waiting request taken back by whoever asked or the holder's managers.
+    /// A plan or a change that waits, taken back by whoever asked or the holder's managers.
     pub fn withdraw(cx: &mut Cx<'_>, actor: &Actor, id: GpuRequestId) -> Result<()> {
         let mut r = cx.store.gpu_request_get(id)?;
         let scope = if actor.account_id.is_some() && actor.account_id == r.requested_by {
@@ -774,36 +957,41 @@ impl GpuService {
             Self::manage_claim(cx, actor, &r)?
         };
         if r.status != GpuRequestStatus::Pending {
-            return conflict(format!("request {} was decided already", id.0));
+            return conflict(format!("plan {} was decided already", id.0));
         }
-        r.status = GpuRequestStatus::Withdrawn;
-        r.decided_at = Some(cx.now);
-        cx.store.gpu_request_update(&r)?;
+        if r.change_of.is_some() {
+            cx.store.gpu_request_delete(r.id)?;
+        } else {
+            r.status = GpuRequestStatus::Withdrawn;
+            r.decided_at = Some(cx.now);
+            cx.store.gpu_request_update(&r)?;
+        }
         cx.audit(
             actor,
             AuditScope::Team(scope),
             "gpu.withdraw",
             Self::target(cx, r.group)?,
-            json!({ "request": id.0 }),
+            json!({ "plan": r.change_of.unwrap_or(r.id).0, "change": r.change_of.map(|_| r.id.0) }),
         )
     }
 
-    /// Drops the waiting requests to extend `r`: what they would extend went or changed.
-    fn drop_extensions(cx: &mut Cx<'_>, r: &GpuRequest) -> Result<()> {
+    /// Drops the change of `r` that waits: what it would change went, or changed again.
+    fn drop_changes(cx: &mut Cx<'_>, r: &GpuRequest) -> Result<()> {
         for x in Self::claims_of(cx, r)? {
-            if x.extends == Some(r.id) && x.status == GpuRequestStatus::Pending {
+            if x.change_of == Some(r.id) && x.status == GpuRequestStatus::Pending {
                 cx.store.gpu_request_delete(x.id)?;
             }
         }
         Ok(())
     }
 
-    /// Ends an approved claim now, or cancels one that has not started.
+    /// Ends an approved plan now, or calls off one that has not started.
     pub fn release(cx: &mut Cx<'_>, actor: &Actor, id: GpuRequestId) -> Result<()> {
         let mut r = cx.store.gpu_request_get(id)?;
         let scope = Self::manage_claim(cx, actor, &r)?;
-        if r.extends.is_some() || !r.live(cx.now) {
-            return conflict("only an approved request that has not ended can be released");
+        Self::seen(cx, actor, &r)?;
+        if r.change_of.is_some() || !r.live(cx.now) {
+            return conflict("only an approved plan that has not ended can be ended");
         }
         if r.start_at < cx.now {
             r.end_at = cx.now;
@@ -812,69 +1000,15 @@ impl GpuService {
         r.released_at = Some(cx.now);
         r.told = 3;
         cx.store.gpu_request_update(&r)?;
-        Self::drop_extensions(cx, &r)?;
+        Self::drop_changes(cx, &r)?;
         cx.audit(
             actor,
             AuditScope::Team(scope),
             "gpu.release",
             Self::target(cx, r.group)?,
-            json!({ "request": id.0 }),
+            json!({ "plan": id.0 }),
         )?;
         Self::tell(cx, Some(actor), &r, "gpu.released", json!({}))
-    }
-
-    /// Takes some GPUs out of an approved claim, the rest stays: how a GPU stops being
-    /// everybody's (§11.2). What the claim had until now stays in its history: it ends now,
-    /// and the rest goes on as a claim of its own. One that has not started just changes.
-    pub fn take_back(cx: &mut Cx<'_>, actor: &Actor, id: GpuRequestId, gpus: &[GpuId]) -> Result<GpuRequest> {
-        let mut r = cx.store.gpu_request_get(id)?;
-        let scope = cx.scope(r.team_id)?;
-        // Only GPUs the actor sees; the claim may have others, which stay as they are.
-        let seen = Self::seen_gpus(cx, actor, &r)?;
-        authorize(actor, Action::ApproveGpus(scope))?;
-        if r.extends.is_some() || !r.live(cx.now) {
-            return conflict("only an approved claim that has not ended gives GPUs back");
-        }
-        if gpus.is_empty() || gpus.iter().any(|g| !seen.contains(g)) {
-            return invalid("pick GPUs the claim has");
-        }
-        let rest: Vec<GpuId> = r.gpus.iter().copied().filter(|g| !gpus.contains(g)).collect();
-        Self::drop_extensions(cx, &r)?;
-        let kept = if r.start_at >= cx.now {
-            r.gpus = rest;
-            cx.store.gpu_request_update(&r)?;
-            r
-        } else {
-            let mut next = GpuRequest {
-                id: GpuRequestId(0),
-                gpus: rest,
-                start_at: cx.now,
-                decided_by: actor.account_id,
-                decided_at: Some(cx.now),
-                created_at: cx.now,
-                released_at: None,
-                told: 0,
-                ..r.clone()
-            };
-            r.end_at = cx.now;
-            r.told = 3;
-            cx.store.gpu_request_update(&r)?;
-            next.id = cx.store.gpu_request_insert(&next)?;
-            next
-        };
-        let mut taken = Vec::new();
-        for g in gpus {
-            taken.push(cx.store.gpu_get(*g)?.index);
-        }
-        cx.audit(
-            actor,
-            AuditScope::Team(scope),
-            "gpu.take_back",
-            Self::target(cx, kept.group)?,
-            json!({ "request": id.0, "gpus": gpus.iter().map(|g| g.0).collect::<Vec<_>>(), "claim": kept.id.0 }),
-        )?;
-        Self::tell(cx, Some(actor), &kept, "gpu.taken_back", json!({ "taken": taken }))?;
-        Ok(kept)
     }
 
     fn holder_view(cx: &Cx<'_>, actor: &Actor, id: GroupId) -> Result<HolderView> {
@@ -892,27 +1026,39 @@ impl GpuService {
         })
     }
 
-    /// `shown`: the GPUs of it the viewer may see.
+    /// A plan or change as the viewer sees it; `all`: its group's rows, where its change is.
+    /// NotFound when they see none of it.
     fn view_request(
         cx: &Cx<'_>,
         actor: &Actor,
         r: GpuRequest,
-        shown: &[GpuId],
         all: &[GpuRequest],
         with_overlaps: bool,
     ) -> Result<RequestView> {
-        let node = cx.store.node_get(r.node)?;
+        let (nodes, shown) = Self::seen(cx, actor, &r)?;
+        let mut servers = Vec::new();
+        for n in &nodes {
+            servers.push((*n, cx.store.node_get(*n)?.hostname));
+        }
+        let host = |n: NodeId| {
+            servers
+                .iter()
+                .find(|(id, _)| *id == n)
+                .map(|(_, h)| h.clone())
+                .unwrap_or_default()
+        };
         let mut gpus = Vec::new();
-        for g in shown {
-            gpus.push((*g, cx.store.gpu_get(*g)?.index));
+        for g in &shown {
+            let gpu = cx.store.gpu_get(*g)?;
+            gpus.push((*g, gpu.node, gpu.index));
         }
         let mut overlaps = Vec::new();
         if with_overlaps && (r.status == GpuRequestStatus::Pending || r.live(cx.now)) {
             for x in Self::overlapping(cx, &r)? {
-                let both: Vec<u32> = gpus
+                let both: Vec<(String, u32)> = gpus
                     .iter()
-                    .filter(|(g, _)| x.gpus.contains(g))
-                    .map(|(_, i)| *i)
+                    .filter(|(g, _, _)| x.gpus.contains(g))
+                    .map(|(_, n, i)| (host(*n), *i))
                     .collect();
                 if both.is_empty() {
                     continue;
@@ -925,18 +1071,28 @@ impl GpuService {
                 });
             }
         }
+        let change = match r.change_of {
+            Some(_) => None,
+            None => match all
+                .iter()
+                .find(|x| x.change_of == Some(r.id) && x.status == GpuRequestStatus::Pending)
+            {
+                Some(x) => Self::view_request(cx, actor, x.clone(), &[], with_overlaps)
+                    .ok()
+                    .map(Box::new),
+                None => None,
+            },
+        };
         Ok(RequestView {
-            hostname: node.hostname,
+            servers,
             gpus,
             holder: Self::holder_view(cx, actor, r.group)?,
             requested_by: r
                 .requested_by
                 .map(|a| cx.store.account_get(a).map(|a| a.login))
                 .transpose()?,
-            extension: all
-                .iter()
-                .find(|x| x.extends == Some(r.id) && x.status == GpuRequestStatus::Pending)
-                .cloned(),
+            change,
+            plan: None,
             overlaps,
             request: r,
         })
@@ -944,41 +1100,43 @@ impl GpuService {
 
     fn views(cx: &Cx<'_>, actor: &Actor, all: Vec<GpuRequest>) -> Result<Vec<RequestView>> {
         let mut out = Vec::new();
-        for r in all.iter().filter(|r| r.extends.is_none()) {
-            if let Ok(seen) = Self::seen_gpus(cx, actor, r) {
-                out.push(Self::view_request(cx, actor, r.clone(), &seen, &all, true)?);
+        for r in all.iter().filter(|r| r.change_of.is_none()) {
+            if let Ok(v) = Self::view_request(cx, actor, r.clone(), &all, true) {
+                out.push(v);
             }
         }
         Ok(out)
     }
 
-    /// A group's claims on what the viewer may see; requests to extend are folded in.
+    /// A group's plans on what the viewer may see, each with its change that waits.
     pub fn of_group(cx: &Cx<'_>, actor: &Actor, group: GroupId) -> Result<Vec<RequestView>> {
         Self::group(cx, actor, group)?;
         Self::views(cx, actor, cx.store.gpu_requests_of_group(group)?)
     }
 
-    /// Pending and approved claims on the node that end after `from` and start before `to`.
+    /// Pending and approved plans with the node among their servers that end after `from` and
+    /// start before `to`.
     pub fn schedule(cx: &Cx<'_>, actor: &Actor, node: NodeId, from: i64, to: i64) -> Result<Vec<RequestView>> {
         Self::node(cx, actor, node)?;
         let all = cx.store.gpu_requests_of_node(node, from)?;
         let mut out = Vec::new();
         for r in all.iter() {
             let shown = matches!(r.status, GpuRequestStatus::Pending | GpuRequestStatus::Approved)
-                && r.extends.is_none()
+                && r.change_of.is_none()
                 && r.start_at < to;
             if !shown {
                 continue;
             }
-            if let Ok(seen) = Self::seen_gpus(cx, actor, r) {
-                out.push(Self::view_request(cx, actor, r.clone(), &seen, &all, false)?);
+            let group = Self::claims_of(cx, r)?;
+            if let Ok(v) = Self::view_request(cx, actor, r.clone(), &group, false) {
+                out.push(v);
             }
         }
         Ok(out)
     }
 
-    /// Requests and requests to extend waiting for the actor's decision (the to-do list),
-    /// with whatever they would share.
+    /// Plans and changes waiting for the actor's decision (the to-do list), with whatever they
+    /// would share; a change with its plan as it is now.
     pub fn pending(cx: &Cx<'_>, actor: &Actor) -> Result<Vec<RequestView>> {
         let mut out = Vec::new();
         for team in cx.store.team_list(None)? {
@@ -987,12 +1145,19 @@ impl GpuService {
                 continue;
             }
             for r in cx.store.gpu_requests_pending(team.id)? {
-                // Deciding takes seeing all of it.
-                if Self::visible_request(cx, actor, &r).is_ok() {
-                    let all = Self::claims_of(cx, &r)?;
-                    let gpus = r.gpus.clone();
-                    out.push(Self::view_request(cx, actor, r, &gpus, &all, true)?);
+                if Self::visible_request(cx, actor, &r).is_err() {
+                    continue;
                 }
+                let plan = match r.change_of {
+                    Some(p) => {
+                        let o = cx.store.gpu_request_get(p)?;
+                        Self::view_request(cx, actor, o, &[], false).ok().map(Box::new)
+                    }
+                    None => None,
+                };
+                let mut v = Self::view_request(cx, actor, r, &[], true)?;
+                v.plan = plan;
+                out.push(v);
             }
         }
         Ok(out)
@@ -1068,13 +1233,13 @@ impl GpuService {
         Ok(t)
     }
 
-    /// Whether the group has approved claims that have not ended (they keep it, §2.5).
+    /// Whether the group has approved plans that have not ended (they keep it, §2.5).
     pub fn holds_group(cx: &Cx<'_>, group: GroupId) -> Result<bool> {
         Ok(cx
             .store
             .gpu_requests_of_group(group)?
             .iter()
-            .any(|r| r.extends.is_none() && r.live(cx.now)))
+            .any(|r| r.change_of.is_none() && r.live(cx.now)))
     }
 
     /// Tells whoever asked and the holder's owner (once each): a project's owner, or the user
@@ -1086,10 +1251,20 @@ impl GpuService {
         kind: &'static str,
         extra: serde_json::Value,
     ) -> Result<()> {
-        let node = cx.store.node_get(r.node)?;
-        let mut idx = Vec::new();
-        for g in &r.gpus {
-            idx.push(cx.store.gpu_get(*g)?.index);
+        // Per server its GPUs; `host` and `gpus` flat for notices from before plans.
+        let (mut hosts, mut parts, mut idx) = (Vec::new(), Vec::new(), Vec::new());
+        for n in &r.nodes {
+            let host = cx.store.node_get(*n)?.hostname;
+            let mut on = Vec::new();
+            for g in &r.gpus {
+                let gpu = cx.store.gpu_get(*g)?;
+                if gpu.node == *n {
+                    on.push(gpu.index);
+                }
+            }
+            idx.extend(on.iter().copied());
+            parts.push(json!({ "host": host, "gpus": on }));
+            hosts.push(host);
         }
         let mut to: Vec<AccountId> = r.requested_by.into_iter().collect();
         let group = cx.store.group_get(r.group)?;
@@ -1106,8 +1281,8 @@ impl GpuService {
             }
         }
         let (name, link) = (label(&group), format!("/groups/{}", r.group.0));
-        let mut data = json!({ "group": name, "host": node.hostname, "gpus": idx,
-                               "start_at": r.start_at, "end_at": (!r.forever()).then_some(r.end_at) });
+        let mut data = json!({ "group": name, "host": hosts.join(", "), "parts": parts, "gpus": idx,
+                               "purpose": r.purpose, "start_at": r.start_at, "end_at": (!r.forever()).then_some(r.end_at) });
         if let (Some(d), Some(e)) = (data.as_object_mut(), extra.as_object()) {
             d.extend(e.clone());
         }
@@ -1127,8 +1302,8 @@ impl GpuService {
         Ok(())
     }
 
-    /// Once a minute: claims that started or ended move the team's serial, since who may log in
-    /// is in the account snapshot; reminders a day and an hour before an approved claim ends,
+    /// Once a minute: plans that started or ended move the team's serial, since who may log in
+    /// is in the account snapshot; reminders a day and an hour before an approved plan ends,
     /// and when it ended.
     pub fn tick(cx: &mut Cx<'_>) -> Result<()> {
         for id in cx.store.gpu_requests_to_see(cx.now)? {

@@ -81,6 +81,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0029_everyone_special",
         include_str!("../migrations/0029_everyone_special.sql"),
     ),
+    ("0030_plans", include_str!("../migrations/0030_plans.sql")),
 ];
 
 /// Read connections kept around; more are opened on demand and dropped afterwards.
@@ -260,6 +261,58 @@ mod tests {
         assert_eq!(one::<i64>(&conn, "SELECT count(*) FROM volume_templates"), 2);
     }
 
+    /// DESIGN §11.2 (v0.33): a claim becomes a plan with its one server; a request to extend
+    /// becomes a change with the plan's start, its servers and GPUs, and the new end.
+    #[test]
+    fn claims_become_plans() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        let at = MIGRATIONS.iter().position(|(n, _)| *n == "0030_plans").unwrap();
+        for (i, (_, sql)) in MIGRATIONS.iter().enumerate().take(at) {
+            conn.execute_batch(&format!("BEGIN; {sql}\nPRAGMA user_version = {}; COMMIT;", i + 1))
+                .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO orgs (id, name) VALUES (1, 'ntu');
+             INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'nlplab');
+             INSERT INTO team_ranges (team_id, kind, lo, hi) VALUES (1, 'uid', 5000, 5999), (1, 'gid', 6500, 6599);
+             INSERT INTO groups (id, team_id, name, gid, kind) VALUES (10, 1, 'asr', 6500, 'normal');
+             INSERT INTO machine_tokens (id, team_id, name, token_hash) VALUES (1, 1, 'n1', x'01');
+             INSERT INTO nodes (id, team_id, token_id, hostname) VALUES (7, 1, 1, 'deep01');
+             INSERT INTO gpu_requests (id, team_id, group_id, node_id, gpus, start_at, end_at, purpose, status, created_at)
+               VALUES (1, 1, 10, 7, '[3,4]', 100, 200, 'ASR', 'approved', 50);
+             INSERT INTO gpu_requests (id, team_id, group_id, node_id, gpus, start_at, end_at, status, extends, created_at)
+               VALUES (2, 1, 10, 7, '[3,4]', 200, 300, 'pending', 1, 60);",
+        )
+        .unwrap();
+        let serial = one::<i64>(&conn, "SELECT serial FROM teams WHERE id = 1");
+        migrate(&conn).unwrap();
+        let rows: Vec<(i64, String, String, i64, i64, Option<i64>)> = conn
+            .prepare("SELECT id, nodes, gpus, start_at, end_at, change_of FROM gpu_requests ORDER BY id")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (1, "[7]".into(), "[3,4]".into(), 100, 200, None),
+                (2, "[7]".into(), "[3,4]".into(), 100, 300, Some(1)),
+            ]
+        );
+        // nobody's access changed in it
+        assert_eq!(one::<i64>(&conn, "SELECT serial FROM teams WHERE id = 1"), serial);
+        // a plan's servers count for logging in, its change goes with it
+        conn.execute_batch("UPDATE gpu_requests SET nodes = '[7,8]' WHERE id = 1;")
+            .unwrap();
+        assert!(one::<i64>(&conn, "SELECT serial FROM teams WHERE id = 1") > serial);
+        conn.execute_batch("DELETE FROM gpu_requests WHERE id = 1;").unwrap();
+        assert_eq!(one::<i64>(&conn, "SELECT count(*) FROM gpu_requests"), 0);
+    }
+
     /// DESIGN §2.9: project groups that waited for approval, or were sent back, become
     /// drafts with their members; nothing else is touched.
     #[test]
@@ -410,8 +463,8 @@ mod tests {
         .unwrap();
         assert!(err(
             &conn,
-            "INSERT INTO gpu_requests (team_id, group_id, node_id, gpus, start_at, end_at, status, created_at)
-             VALUES (1, NULL, 1, '[]', 1, 2, 'approved', 1)"
+            "INSERT INTO gpu_requests (team_id, group_id, nodes, gpus, start_at, end_at, status, created_at)
+             VALUES (1, NULL, '[1]', '[]', 1, 2, 'approved', 1)"
         )
         .contains("NOT NULL"));
     }

@@ -363,15 +363,14 @@ fn management() -> Router<AppRef> {
         .route("/nodes/{node}/host-groups/{key}", put(access::host_group_set))
         .route("/gpus/{gpu}", axum::routing::patch(access::gpu_update))
         .route(
-            "/groups/{group}/gpu-requests",
+            "/groups/{group}/plans",
             get(access::group_requests).post(access::group_request),
         )
-        .route("/gpu-requests/{request}/extend", post(access::extend))
-        .route("/gpu-requests/{request}/approve", post(access::gpu_approve))
-        .route("/gpu-requests/{request}/reject", post(access::gpu_reject))
-        .route("/gpu-requests/{request}/withdraw", post(access::gpu_withdraw))
-        .route("/gpu-requests/{request}/release", post(access::gpu_release))
-        .route("/gpu-requests/{request}/take-back", post(access::gpu_take_back))
+        .route("/plans/{plan}", axum::routing::patch(access::plan_update))
+        .route("/plans/{plan}/approve", post(access::gpu_approve))
+        .route("/plans/{plan}/reject", post(access::gpu_reject))
+        .route("/plans/{plan}/withdraw", post(access::gpu_withdraw))
+        .route("/plans/{plan}/end", post(access::gpu_release))
         // accounts (system admin)
         .route("/accounts", get(admin::accounts).post(admin::account_create))
         .route(

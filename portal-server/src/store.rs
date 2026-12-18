@@ -2473,19 +2473,19 @@ impl Store for SqliteStore<'_> {
     }
     fn gpu_request_insert(&mut self, r: &GpuRequest) -> Result<GpuRequestId> {
         self.insert(
-            "INSERT INTO gpu_requests (team_id, group_id, node_id, gpus, start_at, end_at, purpose, status, extends, \
+            "INSERT INTO gpu_requests (team_id, group_id, nodes, gpus, start_at, end_at, purpose, status, change_of, \
              requested_by, decided_by, reason, created_at, decided_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 r.team_id.0,
                 r.group.0,
-                r.node.0,
+                node_ids(&r.nodes),
                 gpu_ids(&r.gpus),
                 r.start_at,
                 r.end_at,
                 r.purpose,
                 r.status.as_str(),
-                r.extends.map(|e| e.0),
+                r.change_of.map(|e| e.0),
                 r.requested_by.map(|a| a.0),
                 r.decided_by.map(|a| a.0),
                 r.reason,
@@ -2506,7 +2506,7 @@ impl Store for SqliteStore<'_> {
     fn gpu_request_update(&mut self, r: &GpuRequest) -> Result<()> {
         self.exec_one(
             "UPDATE gpu_requests SET gpus = ?2, start_at = ?3, end_at = ?4, purpose = ?5, status = ?6, decided_by = ?7, \
-             reason = ?8, decided_at = ?9, released_at = ?10, told = ?11 WHERE id = ?1",
+             reason = ?8, decided_at = ?9, released_at = ?10, told = ?11, nodes = ?12 WHERE id = ?1",
             params![
                 r.id.0,
                 gpu_ids(&r.gpus),
@@ -2518,7 +2518,8 @@ impl Store for SqliteStore<'_> {
                 r.reason,
                 r.decided_at,
                 r.released_at,
-                r.told
+                r.told,
+                node_ids(&r.nodes)
             ],
             "GPU request",
             r.id.0,
@@ -2538,7 +2539,10 @@ impl Store for SqliteStore<'_> {
     }
     fn gpu_requests_of_node(&self, node_id: NodeId, from: i64) -> Result<Vec<GpuRequest>> {
         self.rows(
-            &format!("SELECT {GPU_REQUEST} FROM gpu_requests WHERE node_id = ?1 AND end_at > ?2 ORDER BY start_at, id"),
+            &format!(
+                "SELECT {GPU_REQUEST} FROM gpu_requests WHERE end_at > ?2 \
+                 AND EXISTS (SELECT 1 FROM json_each(nodes) WHERE value = ?1) ORDER BY start_at, id"
+            ),
             params![node_id.0, from],
             gpu_request,
         )
@@ -2553,7 +2557,7 @@ impl Store for SqliteStore<'_> {
     fn gpu_requests_to_tell(&self, to: i64) -> Result<Vec<GpuRequest>> {
         self.rows(
             &format!(
-                "SELECT {GPU_REQUEST} FROM gpu_requests WHERE status = 'approved' AND extends IS NULL \
+                "SELECT {GPU_REQUEST} FROM gpu_requests WHERE status = 'approved' AND change_of IS NULL \
                  AND told < 3 AND end_at <= ?1 ORDER BY end_at"
             ),
             [to],
@@ -2562,7 +2566,7 @@ impl Store for SqliteStore<'_> {
     }
     fn gpu_requests_to_see(&self, now: i64) -> Result<Vec<GpuRequestId>> {
         self.rows(
-            "SELECT id FROM gpu_requests WHERE status = 'approved' AND extends IS NULL \
+            "SELECT id FROM gpu_requests WHERE status = 'approved' AND change_of IS NULL \
              AND ((start_at <= ?1 AND started_seen IS NULL) OR (end_at <= ?1 AND ended_seen IS NULL))",
             [now],
             |r| Ok(GpuRequestId(r.get(0)?)),
@@ -2689,26 +2693,31 @@ fn gpu(r: &Row<'_>) -> rusqlite::Result<Gpu> {
     })
 }
 
-const GPU_REQUEST: &str = "id, team_id, group_id, node_id, gpus, start_at, end_at, purpose, status, extends, \
+const GPU_REQUEST: &str = "id, team_id, group_id, nodes, gpus, start_at, end_at, purpose, status, change_of, \
                            requested_by, decided_by, reason, created_at, decided_at, released_at, told";
 
 fn gpu_ids(ids: &[GpuId]) -> String {
     serde_json::to_string(&ids.iter().map(|g| g.0).collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into())
 }
 
+fn node_ids(ids: &[NodeId]) -> String {
+    serde_json::to_string(&ids.iter().map(|n| n.0).collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into())
+}
+
 fn gpu_request(r: &Row<'_>) -> rusqlite::Result<GpuRequest> {
     let gpus: Vec<i64> = serde_json::from_str(&r.get::<_, String>(4)?).map_err(|_| corrupt("GPU request gpus"))?;
+    let nodes: Vec<i64> = serde_json::from_str(&r.get::<_, String>(3)?).map_err(|_| corrupt("GPU request nodes"))?;
     Ok(GpuRequest {
         id: GpuRequestId(r.get(0)?),
         team_id: TeamId(r.get(1)?),
         group: GroupId(r.get(2)?),
-        node: NodeId(r.get(3)?),
+        nodes: nodes.into_iter().map(NodeId).collect(),
         gpus: gpus.into_iter().map(GpuId).collect(),
         start_at: r.get(5)?,
         end_at: r.get(6)?,
         purpose: r.get(7)?,
         status: GpuRequestStatus::parse(&r.get::<_, String>(8)?).ok_or_else(|| corrupt("GPU request status"))?,
-        extends: r.get::<_, Option<i64>>(9)?.map(GpuRequestId),
+        change_of: r.get::<_, Option<i64>>(9)?.map(GpuRequestId),
         requested_by: r.get::<_, Option<i64>>(10)?.map(AccountId),
         decided_by: r.get::<_, Option<i64>>(11)?.map(AccountId),
         reason: r.get(12)?,

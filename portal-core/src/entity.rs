@@ -711,23 +711,25 @@ impl GpuRequestStatus {
     }
 }
 
+/// A plan (DESIGN §11.2): a group holds some servers, and some GPUs on them (none: logging in
+/// only), for a time; asked for and approved, or given at once by whoever approves. With
+/// `change_of` it is instead a change of that plan asked for: the whole new version.
 #[derive(Debug, Clone)]
-/// A claim (DESIGN §11.2): a holder has a node, some of its GPUs (none: logging in only), for
-/// a time. Asked for and approved, or allocated at once.
 pub struct GpuRequest {
     pub id: GpuRequestId,
     pub team_id: TeamId,
     /// A project group, a user's own group, or the team's team-everyone.
     pub group: GroupId,
-    pub node: NodeId,
+    /// The servers: logging in there. Never empty; every GPU's server is among them.
+    pub nodes: Vec<NodeId>,
     pub gpus: Vec<GpuId>,
     pub start_at: i64,
     /// [`GpuRequest::FOREVER`]: an allocation with no end.
     pub end_at: i64,
     pub purpose: String,
     pub status: GpuRequestStatus,
-    /// A request to move the end of this one later.
-    pub extends: Option<GpuRequestId>,
+    /// The plan this is a change of, waiting for a decision (or decided against).
+    pub change_of: Option<GpuRequestId>,
     pub requested_by: Option<AccountId>,
     pub decided_by: Option<AccountId>,
     pub reason: String,
@@ -756,5 +758,19 @@ impl GpuRequest {
     /// Approved and not ended at `t`.
     pub fn live(&self, t: i64) -> bool {
         self.status == GpuRequestStatus::Approved && t < self.end_at
+    }
+
+    /// One of its servers.
+    pub fn on(&self, node: NodeId) -> bool {
+        self.nodes.contains(&node)
+    }
+
+    /// Nothing in `self` that `of` does not have: the same servers and GPUs or fewer, a time
+    /// within its time. Taking from a plan needs nobody's approval (§11.2).
+    pub fn within(&self, of: &GpuRequest) -> bool {
+        self.nodes.iter().all(|n| of.nodes.contains(n))
+            && self.gpus.iter().all(|g| of.gpus.contains(g))
+            && self.start_at >= of.start_at
+            && self.end_at <= of.end_at
     }
 }

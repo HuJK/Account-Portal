@@ -6110,10 +6110,11 @@ async fn mount_points_by_identity() {
 }
 
 /// Nodes report their GPUs, and team-everyone holds a new node and its GPUs for good, as any
-/// node was before claims. GPUs taken out of it go to projects by claims: asked for and
-/// approved, overlaps shown to whoever decides (§11.2).
+/// node was before plans. GPUs taken out of it go to projects by plans: asked for and approved,
+/// overlaps shown to whoever decides; taking from a plan is done at once, asking for more waits
+/// (§11.2).
 #[tokio::test]
-async fn gpus_claims_and_the_node_plan() {
+async fn gpus_plans_and_the_node_plan() {
     use portal_types::access::{AccessPlan, GpuMode};
     let t = T::new().await;
     let (org, team) = t.team().await;
@@ -6154,9 +6155,10 @@ async fn gpus_claims_and_the_node_plan() {
     assert_eq!(p.users, ["alice", "bob", "carol"]);
     assert_eq!(p.mode, GpuMode::Reserved);
     assert_eq!(p.gpus_at(unix_now())["carol"], ["GPU-0", "GPU-1", "GPU-2"]);
-    let everyone = format!("/api/v1/groups/{eg}/gpu-requests");
+    let everyone = format!("/api/v1/groups/{eg}/plans");
     let mine = t.get(&everyone, &alice).await.ok().body;
     assert_eq!(mine[0]["holder"]["id"], eg);
+    assert_eq!(mine[0]["servers"], json!([{ "id": node, "hostname": "node01" }]));
     assert_eq!(mine[0]["holder"]["everyone"], true);
     assert_eq!(mine[0]["end_at"], Value::Null);
     let all = mine[0]["id"].as_i64().unwrap();
@@ -6176,7 +6178,7 @@ async fn gpus_claims_and_the_node_plan() {
     assert_eq!(seen["nodes"][0]["gpus"].as_array().unwrap().len(), 2);
     let seen = t.get(&format!("/api/v1/teams/{team}/nodes"), &tad).await.ok().body;
     assert_eq!(seen["nodes"][0]["gpus"].as_array().unwrap().len(), 2);
-    // team-everyone's claim has it too: they see the rest of it
+    // team-everyone's plan has it too: they see the rest of it
     assert_eq!(
         t.get(&everyone, &tad).await.ok().body[0]["gpus"]
             .as_array()
@@ -6198,12 +6200,13 @@ async fn gpus_claims_and_the_node_plan() {
     assert_eq!(at["bob"], ["GPU-0", "GPU-1", "GPU-2"]);
     assert_eq!(at["carol"], ["GPU-0", "GPU-1"]);
 
-    // GPUs 0 and 1 stop being everybody's: whoever approves takes them out
-    let back = format!("/api/v1/gpu-requests/{all}/take-back");
-    t.post(&back, &alice, json!({ "gpus": [gpus[0], gpus[1]] }))
+    // GPUs 0 and 1 stop being everybody's: whoever approves takes them out of its plan
+    let everyone_plan = format!("/api/v1/plans/{all}");
+    t.patch(&everyone_plan, &alice, json!({ "gpus": [gpus[2]] }))
         .await
         .is(403);
-    // an approver who is not a PhD student sees the claim without GPU 2, and cannot take it
+    // an approver who is not a PhD student sees the plan without GPU 2: what they change of it
+    // leaves GPU 2 as it is
     let tim = t.account("tim").await;
     t.put(
         &format!("/api/v1/teams/{team}/admins"),
@@ -6212,24 +6215,20 @@ async fn gpus_claims_and_the_node_plan() {
     )
     .await
     .ok();
-    t.post(&back, &tim, json!({ "gpus": [gpus[2]] })).await.is(422);
-    t.post(&back, &tad, json!({ "gpus": [gpus[0], 999] })).await.is(422);
-    // a second on, so that the claim started before now and is split, not changed
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let rest = t
-        .post(&back, &tad, json!({ "gpus": [gpus[0], gpus[1]] }))
+    t.patch(&everyone_plan, &tim, json!({ "gpus": [gpus[0], 999] }))
         .await
-        .ok()
-        .body;
-    assert_eq!(rest["gpus"], json!([gpus[2]]));
+        .is(404);
+    let done = t.patch(&everyone_plan, &tim, json!({ "gpus": [] })).await.ok().body;
+    assert_eq!((&done["status"], &done["change"]), (&json!("approved"), &Value::Null));
     let at = plan().await.gpus_at(unix_now());
     assert_eq!(at["bob"], ["GPU-2"]);
     assert!(at["carol"].is_empty());
-    // the claim's past stays: it ended, the rest goes on
     let mine = t.get(&everyone, &tad).await.ok().body;
-    assert_eq!(mine.as_array().unwrap().len(), 2);
-    assert_eq!(mine[0]["gpus"].as_array().unwrap().len(), 1);
-    assert_eq!(mine[1]["state"], "ended");
+    assert_eq!(mine.as_array().unwrap().len(), 1);
+    assert_eq!(
+        mine[0]["gpus"],
+        json!([{ "id": gpus[2], "node": node, "hostname": "node01", "index": 2 }])
+    );
 
     // a project asks; the plan has it once approved
     let g = t
@@ -6249,8 +6248,8 @@ async fn gpus_claims_and_the_node_plan() {
     .await
     .ok();
     let now = unix_now();
-    let asks = format!("/api/v1/groups/{g}/gpu-requests");
-    let body = |ids: &[i64], from: i64, until: i64| json!({ "node": node, "gpus": ids, "start_at": from, "end_at": until, "purpose": "ASR training" });
+    let asks = format!("/api/v1/groups/{g}/plans");
+    let body = |ids: &[i64], from: i64, until: i64| json!({ "servers": [node], "gpus": ids, "start_at": from, "end_at": until, "purpose": "ASR training" });
     t.post(&asks, &alice, body(&[gpus[2]], now, now + 3600)).await.is(404);
     t.post(&asks, &carol, body(&[gpus[0]], now, now + 3600)).await.is(403);
     t.post(&asks, &alice, body(&[gpus[0]], now, now + 40 * 86_400))
@@ -6267,10 +6266,10 @@ async fn gpus_claims_and_the_node_plan() {
     assert_eq!(todo["items"][0]["detail"]["gpus"][1]["index"], 1);
     assert_eq!(todo["items"][0]["detail"]["overlaps"], json!([]));
     assert_eq!(t.get("/api/v1/me/todo", &alice).await.ok().body["items"], json!([]));
-    t.post(&format!("/api/v1/gpu-requests/{r}/approve"), &alice, json!({}))
+    t.post(&format!("/api/v1/plans/{r}/approve"), &alice, json!({}))
         .await
         .is(403);
-    t.post(&format!("/api/v1/gpu-requests/{r}/approve"), &t.root, json!({}))
+    t.post(&format!("/api/v1/plans/{r}/approve"), &t.root, json!({}))
         .await
         .is(204);
     let p = plan().await;
@@ -6300,7 +6299,7 @@ async fn gpus_claims_and_the_node_plan() {
         .await
         .ok()
         .id();
-    let other = format!("/api/v1/groups/{h}/gpu-requests");
+    let other = format!("/api/v1/groups/{h}/plans");
     let x = t
         .post(&other, &carol, body(&[gpus[1]], now + 600, now + 1200))
         .await
@@ -6316,12 +6315,15 @@ async fn gpus_claims_and_the_node_plan() {
         .unwrap()
         .clone();
     assert_eq!(item["detail"]["overlaps"][0]["holder"]["label"], "speech");
-    assert_eq!(item["detail"]["overlaps"][0]["gpus"], json!([1]));
+    assert_eq!(
+        item["detail"]["overlaps"][0]["gpus"],
+        json!([{ "hostname": "node01", "index": 1 }])
+    );
     assert_eq!(item["detail"]["overlaps"][0]["people"], 2);
     // the project that has it sees who else asks
     let mine = t.get(&asks, &alice).await.ok().body;
     assert_eq!(mine[0]["overlaps"][0]["state"], "pending");
-    t.post(&format!("/api/v1/gpu-requests/{x}/approve"), &tad, json!({}))
+    t.post(&format!("/api/v1/plans/{x}/approve"), &tad, json!({}))
         .await
         .is(204);
     assert_eq!(plan().await.gpus_at(now + 900)["carol"], ["GPU-1"]);
@@ -6332,30 +6334,70 @@ async fn gpus_claims_and_the_node_plan() {
         .is(201);
     assert_eq!(free.body["status"], "approved");
 
-    // extending is asked for and decided the same way
+    // more time is a change asked for and decided the same way; the plan goes on meanwhile
+    let mine_url = format!("/api/v1/plans/{r}");
     let e = t
-        .post(
-            &format!("/api/v1/gpu-requests/{r}/extend"),
-            &alice,
-            json!({ "end_at": now + 7200 }),
-        )
+        .patch(&mine_url, &alice, json!({ "end_at": now + 7200 }))
         .await
-        .is(201);
-    let e = e.id();
-    assert_eq!(t.get(&asks, &alice).await.ok().body[0]["extension"]["id"], e);
-    t.post(&format!("/api/v1/gpu-requests/{e}/approve"), &t.root, json!({}))
+        .ok()
+        .body;
+    assert_eq!(e["change"]["status"], "pending");
+    let e = e["change"]["id"].as_i64().unwrap();
+    let listed = t.get(&asks, &alice).await.ok().body;
+    assert_eq!(
+        (&listed[0]["change"]["id"], &listed[0]["end_at"]),
+        (&json!(e), &json!(now + 3600))
+    );
+    assert_eq!(listed[0]["change"]["end_at"], now + 7200);
+    let todo = t.get("/api/v1/me/todo", &tad).await.ok().body;
+    let item = todo["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == e)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&item["detail"]["change_of"], &item["detail"]["plan"]["end_at"]),
+        (&json!(r), &json!(now + 3600))
+    );
+    t.post(&format!("/api/v1/plans/{e}/approve"), &t.root, json!({}))
         .await
         .is(204);
-    assert_eq!(t.get(&asks, &alice).await.ok().body[0]["end_at"], now + 7200);
+    let listed = t.get(&asks, &alice).await.ok().body;
+    assert_eq!(
+        (&listed[0]["end_at"], &listed[0]["change"]),
+        (&json!(now + 7200), &Value::Null)
+    );
+
+    // less is done at once, whoever asks
+    let fewer = t
+        .patch(
+            &mine_url,
+            &alice,
+            json!({ "gpus": [gpus[0]], "purpose": "ASR, smaller" }),
+        )
+        .await
+        .ok()
+        .body;
+    assert_eq!((&fewer["status"], &fewer["change"]), (&json!("approved"), &Value::Null));
+    assert_eq!(plan().await.gpus_at(now + 60)["alice"], ["GPU-0"]);
+    // its start stays once it has started
+    t.patch(&mine_url, &alice, json!({ "start_at": now + 600 }))
+        .await
+        .is(422);
 
     // the project stays while it holds GPUs
     t.delete(&format!("/api/v1/groups/{g}"), &t.root).await.is(409);
-    t.post(&format!("/api/v1/gpu-requests/{r}/release"), &alice, json!({}))
+    t.post(&format!("/api/v1/plans/{r}/end"), &alice, json!({}))
         .await
         .is(204);
     assert!(plan().await.grants.iter().all(|x| x.id != r));
+    t.patch(&mine_url, &alice, json!({ "end_at": now + 9000 }))
+        .await
+        .is(409);
 
-    // the same machine installed again, with a new token, keeps its node and claims
+    // the same machine installed again, with a new token, keeps its node and plans
     let again = t.machine_token(team, "node01-new").await;
     t.post(
         "/sync/v1/node",
@@ -6366,7 +6408,7 @@ async fn gpus_claims_and_the_node_plan() {
     .is(204);
     let nodes = t.get(&format!("/api/v1/teams/{team}/nodes"), &tad).await.ok().body;
     assert_eq!(nodes["nodes"].as_array().unwrap().len(), 1);
-    assert_eq!(t.get(&everyone, &tad).await.ok().body.as_array().unwrap().len(), 2);
+    assert_eq!(t.get(&everyone, &tad).await.ok().body.as_array().unwrap().len(), 1);
 
     // the agent's watch tells it when the plan changed
     let r = t.get("/sync/v1/access", &again).await.ok();
@@ -6378,8 +6420,9 @@ async fn gpus_claims_and_the_node_plan() {
     assert_eq!(w.body["access"], tag);
 }
 
-/// Whoever approves allocates at once, and may leave the end out: a service's GPUs belong to
-/// the project that runs it, once they are no longer everybody's (§11.2).
+/// Whoever approves gives at once, and may leave the end out: a service's GPUs belong to the
+/// project that runs it, once they are no longer everybody's. Anybody may ask for no end, and
+/// that always waits for whoever approves (§11.2).
 #[tokio::test]
 async fn gpus_allocated_with_no_end() {
     use portal_types::access::AccessPlan;
@@ -6414,15 +6457,11 @@ async fn gpus_allocated_with_no_end() {
         .iter()
         .map(|g| g["id"].as_i64().unwrap())
         .collect();
-    let everyone = format!("/api/v1/groups/{eg}/gpu-requests");
+    let everyone = format!("/api/v1/groups/{eg}/plans");
     let all = t.get(&everyone, &tad).await.ok().body[0]["id"].as_i64().unwrap();
-    t.post(
-        &format!("/api/v1/gpu-requests/{all}/take-back"),
-        &tad,
-        json!({ "gpus": [gpus[0], gpus[1]] }),
-    )
-    .await
-    .ok();
+    t.patch(&format!("/api/v1/plans/{all}"), &tad, json!({ "gpus": [gpus[2]] }))
+        .await
+        .ok();
     let g = t
         .post(
             &format!("/api/v1/teams/{team}/groups"),
@@ -6439,26 +6478,36 @@ async fn gpus_allocated_with_no_end() {
     )
     .await
     .ok();
-    let asks = format!("/api/v1/groups/{g}/gpu-requests");
+    let asks = format!("/api/v1/groups/{g}/plans");
     let now = unix_now();
-    let service = json!({ "node": node, "gpus": [gpus[0], gpus[1]], "start_at": now, "end_at": null,
-                          "purpose": "ASR, TTS", "allocate": true });
+    t.put(
+        &format!("/api/v1/teams/{team}/gpu-settings"),
+        &tad,
+        json!({ "max_days": 14, "auto": { "gpus": 4, "days": 30 } }),
+    )
+    .await
+    .ok();
+    let service = json!({ "servers": [node], "gpus": [gpus[0], gpus[1]], "start_at": now, "end_at": null,
+                          "purpose": "ASR, TTS" });
 
-    // the project's owner asks, and only with an end; whoever approves allocates
-    t.post(&asks, &alice, service.clone()).await.is(403);
-    let ask = json!({ "node": node, "gpus": [gpus[0]], "start_at": now, "end_at": null });
-    t.post(&asks, &alice, ask).await.is(422);
-    let far =
-        json!({ "node": node, "gpus": [gpus[0]], "start_at": now, "end_at": 253_402_300_799_i64, "allocate": true });
+    // the project's owner may ask for no end, and it waits even where small ones go through
+    let asked = t.post(&asks, &alice, service.clone()).await.is(201);
+    assert_eq!(asked.body["status"], "pending");
+    t.post(&format!("/api/v1/plans/{}/withdraw", asked.id()), &alice, json!({}))
+        .await
+        .is(204);
+    let far = json!({ "servers": [node], "gpus": [gpus[0]], "start_at": now, "end_at": 253_402_300_799_i64 });
     t.post(&asks, &tad, far).await.is(422);
+    // whoever approves gives it at once
     let r = t.post(&asks, &tad, service.clone()).await.is(201);
     assert_eq!(r.body["status"], "approved");
     assert_eq!(r.body["end_at"], Value::Null);
     let r = r.id();
     let mine = t.get(&asks, &alice).await.ok().body;
-    assert_eq!(mine[0]["state"], "active");
-    assert_eq!(mine[0]["end_at"], Value::Null);
-    assert_eq!(mine[0]["overlaps"], json!([]));
+    let mine = mine.as_array().unwrap().iter().find(|x| x["id"] == r).unwrap().clone();
+    assert_eq!(mine["state"], "active");
+    assert_eq!(mine["end_at"], Value::Null);
+    assert_eq!(mine["overlaps"], json!([]));
     let told = t.get("/api/v1/me/notifications", &alice).await.ok().body;
     assert_eq!(told["items"][0]["kind"], "gpu.allocated");
     assert_eq!(told["items"][0]["data"]["by"], "tad");
@@ -6469,22 +6518,42 @@ async fn gpus_allocated_with_no_end() {
     assert_eq!(ten_years["bob"], ["GPU-0", "GPU-1", "GPU-2"]);
     assert_eq!(ten_years["carol"], ["GPU-2"]);
 
-    // somebody asking later sees it, it has no end to move, and the project stays
-    let later =
-        json!({ "node": node, "gpus": [gpus[1]], "start_at": now + 365 * 86_400, "end_at": now + 366 * 86_400 });
-    let x = t.post(&asks, &alice, later).await.is(201);
-    assert_eq!(x.body["status"], "pending");
+    // asking for another GPU is a change that waits; the plan goes on as it is
+    let more = t
+        .patch(
+            &format!("/api/v1/plans/{r}"),
+            &alice,
+            json!({ "gpus": [gpus[0], gpus[1], gpus[2]] }),
+        )
+        .await
+        .ok()
+        .body;
+    assert_eq!(more["change"]["status"], "pending");
+    let p = serde_json::from_value::<AccessPlan>(t.get("/sync/v1/access", &node05).await.ok().body).unwrap();
+    assert_eq!(p.gpus_at(now + 60)["carol"], ["GPU-2"]);
     t.post(
-        &format!("/api/v1/gpu-requests/{r}/extend"),
+        &format!("/api/v1/plans/{}/withdraw", more["change"]["id"]),
         &alice,
-        json!({ "end_at": now + 86_400 }),
+        json!({}),
     )
     .await
-    .is(409);
+    .is(204);
+    assert_eq!(
+        t.get(&asks, &alice)
+            .await
+            .ok()
+            .body
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == r)
+            .unwrap()["change"],
+        Value::Null
+    );
     t.delete(&format!("/api/v1/groups/{g}"), &t.root).await.is(409);
 
-    // until it is released
-    t.post(&format!("/api/v1/gpu-requests/{r}/release"), &alice, json!({}))
+    // until it is ended
+    t.post(&format!("/api/v1/plans/{r}/end"), &alice, json!({}))
         .await
         .is(204);
     let p = serde_json::from_value::<AccessPlan>(t.get("/sync/v1/access", &node05).await.ok().body).unwrap();
@@ -6497,11 +6566,11 @@ async fn gpus_allocated_with_no_end() {
         .any(|x| x["id"] == r && x["state"] == "released"));
 }
 
-/// Logging in goes by claims too, and the identity on top: a node nobody holds is closed, a
-/// user's own group holds it for that user, and a claim that starts later lets them in then,
-/// when the minute's round moves the serial (§11.1).
+/// Logging in goes by plans too, and the identity on top: a node nobody holds is closed, a user's
+/// own group holds it for that user, and a plan that starts later lets them in then, when the
+/// minute's round moves the serial (§11.1).
 #[tokio::test]
-async fn claims_for_logging_in() {
+async fn plans_for_logging_in() {
     let t = T::new().await;
     let (org, team) = t.team().await;
     let (_, alice) = t.member(team, "alice").await;
@@ -6527,13 +6596,11 @@ async fn claims_for_logging_in() {
     assert_eq!(only().await, Value::Null);
 
     // as for any group: its members do not ask for it or give to it, whoever approves does
-    let everyone = format!("/api/v1/groups/{eg}/gpu-requests");
+    let everyone = format!("/api/v1/groups/{eg}/plans");
     let now = unix_now();
-    let login = |from: i64, until: Option<i64>, allocate: bool| json!({ "node": node, "gpus": [], "start_at": from, "end_at": until, "allocate": allocate });
-    t.post(&everyone, &alice, login(now, None, true)).await.is(403);
-    t.post(&everyone, &alice, login(now, Some(now + 3600), false))
-        .await
-        .is(403);
+    let login = |from: i64, until: Option<i64>| json!({ "servers": [node], "start_at": from, "end_at": until });
+    t.post(&everyone, &alice, login(now, None)).await.is(403);
+    t.post(&everyone, &alice, login(now, Some(now + 3600))).await.is(403);
     // the servers page tells each viewer whether they log in; one without a user is told nothing
     let sched = format!("/api/v1/nodes/{node}/schedule");
     let you = |who: &'static str| {
@@ -6550,10 +6617,10 @@ async fn claims_for_logging_in() {
     assert_eq!(you("tad").await, Value::Null);
     // released, nobody logs in
     let all = t.get(&everyone, &tad).await.ok().body[0]["id"].as_i64().unwrap();
-    t.post(&format!("/api/v1/gpu-requests/{all}/release"), &alice, json!({}))
+    t.post(&format!("/api/v1/plans/{all}/end"), &alice, json!({}))
         .await
         .is(403);
-    t.post(&format!("/api/v1/gpu-requests/{all}/release"), &tad, json!({}))
+    t.post(&format!("/api/v1/plans/{all}/end"), &tad, json!({}))
         .await
         .is(204);
     assert_eq!(only().await, json!([]));
@@ -6569,16 +6636,11 @@ async fn claims_for_logging_in() {
         .unwrap()["id"]
         .as_i64()
         .unwrap();
-    let asks = format!("/api/v1/groups/{own}/gpu-requests");
-    t.post(&asks, &bob, login(now + 2, Some(now + 3600), false))
-        .await
-        .is(403);
-    let r = t
-        .post(&asks, &alice, login(now + 2, Some(now + 3600), false))
-        .await
-        .is(201);
+    let asks = format!("/api/v1/groups/{own}/plans");
+    t.post(&asks, &bob, login(now + 2, Some(now + 3600))).await.is(403);
+    let r = t.post(&asks, &alice, login(now + 2, Some(now + 3600))).await.is(201);
     assert_eq!(r.body["status"], "pending");
-    t.post(&format!("/api/v1/gpu-requests/{}/approve", r.id()), &tad, json!({}))
+    t.post(&format!("/api/v1/plans/{}/approve", r.id()), &tad, json!({}))
         .await
         .is(204);
     let snap = t.get("/sync/v1/snapshot", &n).await.ok().body;
@@ -6601,6 +6663,141 @@ async fn claims_for_logging_in() {
         .is(204);
     assert_eq!(only().await, json!(["alice"]));
     assert_eq!(you("alice").await["login"], true);
+}
+
+/// A plan may have several servers, and GPUs on any of them: a GPU's server comes with it, and
+/// each node gets its part. Taking a server away is done at once; adding one waits (§11.2).
+#[tokio::test]
+async fn plans_span_servers() {
+    use portal_types::access::AccessPlan;
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice) = t.member(team, "alice").await;
+    t.member(team, "bob").await;
+    let tad = t.account("tad").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["tad"] }),
+    )
+    .await
+    .ok();
+    let eg = t.everyone(team).await;
+    let cpu01 = t.machine_token(team, "cpu01").await;
+    let gpu01 = t.machine_token(team, "gpu01").await;
+    t.post("/sync/v1/node", &cpu01, json!({ "hostname": "cpu01", "gpus": [] }))
+        .await
+        .is(204);
+    let gpu = |i: u32| json!({ "uuid": format!("GPU-{i}"), "index": i, "model": "A100", "memory_mb": 40960 });
+    t.post(
+        "/sync/v1/node",
+        &gpu01,
+        json!({ "hostname": "gpu01", "gpus": [gpu(0), gpu(1)] }),
+    )
+    .await
+    .is(204);
+    let nodes = t.get(&format!("/api/v1/teams/{team}/nodes"), &tad).await.ok().body;
+    let node = |name: &str| {
+        nodes["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["hostname"] == name)
+            .unwrap()
+            .clone()
+    };
+    let (cpu, gn) = (node("cpu01")["id"].as_i64().unwrap(), node("gpu01"));
+    let (g, g1) = (gn["id"].as_i64().unwrap(), gn["gpus"][1]["id"].as_i64().unwrap());
+    // nobody's at first: whoever approves ends what team-everyone holds
+    let everyone = t.get(&format!("/api/v1/groups/{eg}/plans"), &tad).await.ok().body;
+    for p in everyone.as_array().unwrap() {
+        t.post(&format!("/api/v1/plans/{}/end", p["id"]), &tad, json!({}))
+            .await
+            .is(204);
+    }
+    let only = |token: &str, host: &str| {
+        let (t, token, host) = (&t, token.to_string(), host.to_string());
+        async move { t.get("/sync/v1/snapshot", &token).await.ok().body["machines"][host]["only"].clone() }
+    };
+    assert_eq!(only(&cpu01, "cpu01").await, json!([]));
+
+    // logging in to cpu01, and GPU 1 of gpu01, which brings gpu01 along
+    let p = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &alice,
+            json!({ "name": "asr" }),
+        )
+        .await
+        .ok()
+        .id();
+    let asks = format!("/api/v1/groups/{p}/plans");
+    let now = unix_now();
+    let r = t
+        .post(
+            &asks,
+            &alice,
+            json!({ "servers": [cpu], "gpus": [g1], "start_at": now, "end_at": now + 3600, "purpose": "ASR" }),
+        )
+        .await
+        .is(201);
+    assert_eq!(r.body["status"], "pending");
+    let r = r.id();
+    let listed = t.get(&asks, &alice).await.ok().body;
+    let mut servers: Vec<String> = listed[0]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["hostname"].as_str().unwrap().to_string())
+        .collect();
+    servers.sort();
+    assert_eq!(servers, ["cpu01", "gpu01"]);
+    assert_eq!(
+        listed[0]["gpus"],
+        json!([{ "id": g1, "node": g, "hostname": "gpu01", "index": 1 }])
+    );
+    t.post(&format!("/api/v1/plans/{r}/approve"), &tad, json!({}))
+        .await
+        .is(204);
+    assert_eq!(only(&cpu01, "cpu01").await, json!(["alice"]));
+    assert_eq!(only(&gpu01, "gpu01").await, json!(["alice"]));
+    let at = serde_json::from_value::<AccessPlan>(t.get("/sync/v1/access", &gpu01).await.ok().body)
+        .unwrap()
+        .gpus_at(now + 60);
+    assert_eq!(
+        (at["alice"].clone(), at["bob"].is_empty()),
+        (vec!["GPU-1".to_string()], true)
+    );
+    assert!(
+        serde_json::from_value::<AccessPlan>(t.get("/sync/v1/access", &cpu01).await.ok().body)
+            .unwrap()
+            .grants
+            .is_empty()
+    );
+
+    // taking cpu01 away is done at once
+    let plan = format!("/api/v1/plans/{r}");
+    let done = t
+        .patch(&plan, &alice, json!({ "servers": [g], "gpus": [g1] }))
+        .await
+        .ok()
+        .body;
+    assert_eq!((&done["status"], &done["change"]), (&json!("approved"), &Value::Null));
+    assert_eq!(only(&cpu01, "cpu01").await, json!([]));
+    assert_eq!(only(&gpu01, "gpu01").await, json!(["alice"]));
+    // adding it back waits, and the plan goes on as it is meanwhile
+    let more = t.patch(&plan, &alice, json!({ "servers": [cpu, g] })).await.ok().body;
+    assert_eq!(more["change"]["status"], "pending");
+    assert_eq!(only(&cpu01, "cpu01").await, json!([]));
+    t.post(
+        &format!("/api/v1/plans/{}/approve", more["change"]["id"]),
+        &tad,
+        json!({}),
+    )
+    .await
+    .is(204);
+    assert_eq!(only(&cpu01, "cpu01").await, json!(["alice"]));
+    assert_eq!(t.get(&asks, &alice).await.ok().body[0]["gpus"][0]["id"], g1);
 }
 
 /// team-everyone is a special group like a user group (§2.4): it comes with the team, it cannot
@@ -6707,7 +6904,7 @@ async fn special_groups() {
     );
     // and it holds a new node: everybody logs in, so the snapshot needs no list
     assert!(snap.get("machines").is_none());
-    let asks = format!("{group}/gpu-requests");
+    let asks = format!("{group}/plans");
     assert_eq!(t.get(&asks, &alice).await.ok().body[0]["holder"]["everyone"], true);
 
     // a volume of it is managed by the team's admins, as a project's is by its managers

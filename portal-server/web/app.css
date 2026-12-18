@@ -399,8 +399,16 @@ td.actions > * + * { margin-left: 6px; }
 .gpu-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .gpu-card { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--line); border-left: 4px solid var(--line-strong);
   border-radius: var(--radius); background: var(--panel); min-width: 0; }
-.gpu-card[role=link] { cursor: pointer; }
-.gpu-card[role=link]:hover, .gpu-card[role=link]:focus-visible { border-color: var(--accent); outline: none; box-shadow: var(--shadow); }
+.gpu-card[role=button] { cursor: pointer; }
+.gpu-card[role=button]:hover, .gpu-card[role=button]:focus-visible { border-color: var(--accent); outline: none; box-shadow: var(--shadow); }
+/* Plans (DESIGN §11.2): what a group has now, a change that waits, servers with their GPUs. */
+.plan-total { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.plan-change { display: grid; gap: 4px; margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: var(--sunken); }
+.plan-server { padding: 8px 0; border-top: 1px solid var(--line); }
+.plan-server:first-of-type { border-top: 0; }
+.plan-gpus { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; margin: 6px 0 0 24px; }
+ul.plain { margin: 0 0 8px; padding-left: 18px; }
+@media (max-width: 640px) { .plan-gpus { grid-template-columns: 1fr; } }
 .gpu-card.held { border-left-color: var(--accent); }
 .gpu-card.shared { border-left-color: var(--ok); background: var(--sunken); }
 .gpu-card.free { border-left-style: dashed; }

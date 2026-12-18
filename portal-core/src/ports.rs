@@ -520,7 +520,8 @@ pub trait Store {
     fn gpu_request_update(&mut self, r: &GpuRequest) -> Result<()>;
     fn gpu_request_delete(&mut self, id: GpuRequestId) -> Result<()>;
     fn gpu_requests_of_group(&self, group: GroupId) -> Result<Vec<GpuRequest>>;
-    /// Requests on the node that end after `from`, whatever their state.
+    /// Plans (and changes of them) with the node among their servers that end after `from`,
+    /// whatever their state.
     fn gpu_requests_of_node(&self, node: NodeId, from: i64) -> Result<Vec<GpuRequest>>;
     fn gpu_requests_pending(&self, team: TeamId) -> Result<Vec<GpuRequest>>;
     /// Approved requests with reminders still to send: ending before `to`, `told` below 3.

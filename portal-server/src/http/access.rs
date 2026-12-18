@@ -5,8 +5,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use portal_core::entity::*;
 use portal_core::service::{
-    GpuService, HolderView, IdentityPatch, IdentityService, MountService, NewGpuRequest, NewIdentity, NodeService,
-    NodeView, RequestView,
+    Edited, GpuService, HolderView, IdentityPatch, IdentityService, MountService, NewIdentity, NodeService, NodeView,
+    PlanPatch, PlanSpec, RequestView,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -437,20 +437,34 @@ fn holder(h: &HolderView) -> Value {
     }
 }
 
+/// A plan, or a change of one (`change_of`), as the viewer sees it (DESIGN §11.2): its servers,
+/// its GPUs with their server, and a plan's change that waits (`change`) or a change's plan as
+/// it is now (`plan`).
 fn gpu_request(v: &RequestView, now: i64) -> Value {
     let r = &v.request;
+    let host = |n: NodeId| {
+        v.servers
+            .iter()
+            .find(|(id, _)| *id == n)
+            .map(|(_, h)| h.clone())
+            .unwrap_or_default()
+    };
     json!({
-        "id": r.id.0, "team_id": r.team_id.0, "node": { "id": r.node.0, "hostname": v.hostname },
+        "id": r.id.0, "team_id": r.team_id.0,
         "holder": holder(&v.holder),
+        "servers": v.servers.iter().map(|(id, h)| json!({ "id": id.0, "hostname": h })).collect::<Vec<_>>(),
+        "gpus": v.gpus.iter().map(|(id, n, index)| json!({ "id": id.0, "node": n.0, "hostname": host(*n), "index": index }))
+            .collect::<Vec<_>>(),
         "overlaps": v.overlaps.iter().map(|o| json!({
-            "id": o.request.id.0, "holder": holder(&o.holder), "gpus": o.gpus, "people": o.people,
+            "id": o.request.id.0, "holder": holder(&o.holder), "people": o.people,
+            "gpus": o.gpus.iter().map(|(h, i)| json!({ "hostname": h, "index": i })).collect::<Vec<_>>(),
             "start_at": o.request.start_at, "end_at": end(&o.request), "state": state(&o.request, now),
         })).collect::<Vec<_>>(),
-        "gpus": v.gpus.iter().map(|(id, index)| json!({ "id": id.0, "index": index })).collect::<Vec<_>>(),
         "start_at": r.start_at, "end_at": end(r), "purpose": r.purpose, "status": r.status.as_str(),
         "state": state(r, now), "requested_by": v.requested_by, "reason": r.reason,
-        "created_at": r.created_at, "decided_at": r.decided_at, "extends": r.extends.map(|e| e.0),
-        "extension": v.extension.as_ref().map(|x| json!({ "id": x.id.0, "end_at": x.end_at })),
+        "created_at": r.created_at, "decided_at": r.decided_at, "change_of": r.change_of.map(|e| e.0),
+        "change": v.change.as_ref().map(|c| gpu_request(c, now)),
+        "plan": v.plan.as_ref().map(|p| gpu_request(p, now)),
     })
 }
 
@@ -537,7 +551,7 @@ pub async fn schedule(
         });
         Ok(Json(json!({
             "from": from, "to": to,
-            "requests": list.iter().map(|v| gpu_request(v, cx.now)).collect::<Vec<_>>(),
+            "plans": list.iter().map(|v| gpu_request(v, cx.now)).collect::<Vec<_>>(),
             "now": now,
             "you": you,
         })))
@@ -558,38 +572,38 @@ pub async fn group_requests(State(app): State<AppRef>, headers: HeaderMap, Path(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AskGpuReq {
-    node: i64,
+pub struct PlanReq {
+    /// The servers; a GPU's server comes with it.
+    #[serde(default)]
+    servers: Vec<i64>,
+    #[serde(default)]
     gpus: Vec<i64>,
     start_at: i64,
-    /// Null or left out: no end, for an allocation.
+    /// Null or left out: no end, which waits for whoever approves.
     #[serde(default)]
     end_at: Option<i64>,
     #[serde(default)]
     purpose: String,
-    /// Given by whoever approves, approved on the spot (§11.2).
-    #[serde(default)]
-    allocate: bool,
 }
 
+/// A new plan of the group: asked for, or given at once by whoever approves (§11.2).
 pub async fn group_request(
     State(app): State<AppRef>,
     headers: HeaderMap,
     Path(group): Path<i64>,
-    Body(req): Body<AskGpuReq>,
+    Body(req): Body<PlanReq>,
 ) -> Api<(StatusCode, Json<Value>)> {
     app.write_as(&headers, move |cx, who| {
         let r = GpuService::request(
             cx,
             &who.actor,
             GroupId(group),
-            NewGpuRequest {
-                node: NodeId(req.node),
+            PlanSpec {
+                nodes: req.servers.into_iter().map(NodeId).collect(),
                 gpus: req.gpus.into_iter().map(GpuId).collect(),
                 start_at: req.start_at,
                 end_at: req.end_at,
                 purpose: req.purpose,
-                allocate: req.allocate,
             },
         )?;
         Ok((
@@ -602,22 +616,47 @@ pub async fn group_request(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ExtendReq {
-    end_at: i64,
+pub struct PlanPatchReq {
+    servers: Option<Vec<i64>>,
+    gpus: Option<Vec<i64>>,
+    start_at: Option<i64>,
+    /// `null`: no end.
+    #[serde(default, deserialize_with = "nullable")]
+    end_at: Option<Option<i64>>,
+    purpose: Option<String>,
 }
 
-pub async fn extend(
+/// Changes a plan: `{id, status, change}`, where `change` is the change that waits for approval
+/// when it asked for more than it had (§11.2), and `status` the plan's.
+pub async fn plan_update(
     State(app): State<AppRef>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-    Body(req): Body<ExtendReq>,
-) -> Api<(StatusCode, Json<Value>)> {
+    Body(req): Body<PlanPatchReq>,
+) -> Api {
     app.write_as(&headers, move |cx, who| {
-        let r = GpuService::extend(cx, &who.actor, GpuRequestId(id), req.end_at)?;
-        Ok((
-            StatusCode::CREATED,
-            Json(json!({ "id": r.id.0, "status": r.status.as_str(), "end_at": r.end_at })),
-        ))
+        let done = GpuService::edit(
+            cx,
+            &who.actor,
+            GpuRequestId(id),
+            PlanPatch {
+                nodes: req.servers.map(|v| v.into_iter().map(NodeId).collect()),
+                gpus: req.gpus.map(|v| v.into_iter().map(GpuId).collect()),
+                start_at: req.start_at,
+                end_at: req.end_at,
+                purpose: req.purpose,
+            },
+        )?;
+        Ok(Json(match done {
+            Edited::Applied(r) => json!({ "id": r.id.0, "status": r.status.as_str(), "change": null }),
+            // Approved on its own, the change is the plan now.
+            Edited::Asked(c) if c.change_of.is_none() => {
+                json!({ "id": c.id.0, "status": c.status.as_str(), "change": null })
+            }
+            Edited::Asked(c) => {
+                json!({ "id": id, "status": "approved", "change": { "id": c.id.0, "status": c.status.as_str() } })
+            }
+        }))
     })
     .await
 }
@@ -658,33 +697,11 @@ pub async fn gpu_withdraw(State(app): State<AppRef>, headers: HeaderMap, Path(id
     .await
 }
 
+/// Ends a plan now, or calls off one that has not started.
 pub async fn gpu_release(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i64>) -> Api<StatusCode> {
     app.write_as(&headers, move |cx, who| {
         GpuService::release(cx, &who.actor, GpuRequestId(id))?;
         Ok(StatusCode::NO_CONTENT)
-    })
-    .await
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TakeBackReq {
-    gpus: Vec<i64>,
-}
-
-/// Takes GPUs out of an approved claim; answers the claim that goes on with the rest.
-pub async fn gpu_take_back(
-    State(app): State<AppRef>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-    Body(req): Body<TakeBackReq>,
-) -> Api {
-    app.write_as(&headers, move |cx, who| {
-        let gpus: Vec<GpuId> = req.gpus.into_iter().map(GpuId).collect();
-        let r = GpuService::take_back(cx, &who.actor, GpuRequestId(id), &gpus)?;
-        Ok(Json(
-            json!({ "id": r.id.0, "gpus": r.gpus.iter().map(|g| g.0).collect::<Vec<_>>() }),
-        ))
     })
     .await
 }
