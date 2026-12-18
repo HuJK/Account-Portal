@@ -645,7 +645,9 @@ impl GpuService {
             Self::tell(cx, Some(actor), &r, "gpu.allocated", json!({ "by": by }))?;
             return Ok(r);
         }
-        Self::maybe_auto(cx, &t, r)
+        let r = Self::maybe_auto(cx, &t, r)?;
+        Self::tell_deciders(cx, actor, &r)?;
+        Ok(r)
     }
 
     fn audit_detail(r: &GpuRequest) -> serde_json::Value {
@@ -748,7 +750,9 @@ impl GpuService {
                 Self::tell(cx, Some(actor), &x, "gpu.allocated", json!({ "by": by }))?;
                 return Ok(Edited::Applied(x));
             }
-            return Ok(Edited::Applied(Self::maybe_auto(cx, &team, x)?));
+            let x = Self::maybe_auto(cx, &team, x)?;
+            Self::tell_deciders(cx, actor, &x)?;
+            return Ok(Edited::Applied(x));
         }
         if approver || new.within(&r) {
             let mut x = new;
@@ -789,7 +793,9 @@ impl GpuService {
             Self::target(cx, c.group)?,
             Self::audit_detail(&c),
         )?;
-        Ok(Edited::Asked(Self::maybe_auto(cx, &team, c)?))
+        let c = Self::maybe_auto(cx, &team, c)?;
+        Self::tell_deciders(cx, actor, &c)?;
+        Ok(Edited::Asked(c))
     }
 
     /// Approves on the spot what the team lets through without anybody looking, as long as it
@@ -1244,14 +1250,9 @@ impl GpuService {
 
     /// Tells whoever asked and the holder's owner (once each): a project's owner, or the user
     /// of their own group.
-    fn tell(
-        cx: &mut Cx<'_>,
-        actor: Option<&Actor>,
-        r: &GpuRequest,
-        kind: &'static str,
-        extra: serde_json::Value,
-    ) -> Result<()> {
-        // Per server its GPUs; `host` and `gpus` flat for notices from before plans.
+    /// What a notice about `r` says: the group, each server with its GPUs (`host` and `gpus`
+    /// flat for notices from before plans), the time and what for, and `extra`.
+    fn notice_data(cx: &Cx<'_>, r: &GpuRequest, extra: serde_json::Value) -> Result<serde_json::Value> {
         let (mut hosts, mut parts, mut idx) = (Vec::new(), Vec::new(), Vec::new());
         for n in &r.nodes {
             let host = cx.store.node_get(*n)?.hostname;
@@ -1266,6 +1267,45 @@ impl GpuService {
             parts.push(json!({ "host": host, "gpus": on }));
             hosts.push(host);
         }
+        let group = cx.store.group_get(r.group)?;
+        let mut data = json!({ "group": label(&group), "host": hosts.join(", "), "parts": parts, "gpus": idx,
+                               "purpose": r.purpose, "start_at": r.start_at, "end_at": (!r.forever()).then_some(r.end_at) });
+        if let (Some(d), Some(e)) = (data.as_object_mut(), extra.as_object()) {
+            d.extend(e.clone());
+        }
+        Ok(data)
+    }
+
+    /// A plan or a change that waits for approval (it did not go through on its own): whoever
+    /// may approve it, and sees all of it, is told (§2.10).
+    fn tell_deciders(cx: &mut Cx<'_>, actor: &Actor, r: &GpuRequest) -> Result<()> {
+        if r.status != GpuRequestStatus::Pending {
+            return Ok(());
+        }
+        let scope = cx.scope(r.team_id)?;
+        let by = Self::login(cx, actor)?;
+        let data = Self::notice_data(cx, r, json!({ "by": by, "change": r.change_of.is_some() }))?;
+        NoticeService::tell_deciders(
+            cx,
+            actor.account_id,
+            &|cx, a| authorize(a, Action::ApproveGpus(scope)).is_ok() && Self::visible_request(cx, a, r).is_ok(),
+            Notice {
+                kind: "gpu.asked",
+                team: Some(r.team_id),
+                data,
+                link: "/todo".into(),
+            },
+        )
+    }
+
+    fn tell(
+        cx: &mut Cx<'_>,
+        actor: Option<&Actor>,
+        r: &GpuRequest,
+        kind: &'static str,
+        extra: serde_json::Value,
+    ) -> Result<()> {
+        let data = Self::notice_data(cx, r, extra)?;
         let mut to: Vec<AccountId> = r.requested_by.into_iter().collect();
         let group = cx.store.group_get(r.group)?;
         let owner = match group.kind {
@@ -1280,12 +1320,7 @@ impl GpuService {
                 }
             }
         }
-        let (name, link) = (label(&group), format!("/groups/{}", r.group.0));
-        let mut data = json!({ "group": name, "host": hosts.join(", "), "parts": parts, "gpus": idx,
-                               "purpose": r.purpose, "start_at": r.start_at, "end_at": (!r.forever()).then_some(r.end_at) });
-        if let (Some(d), Some(e)) = (data.as_object_mut(), extra.as_object()) {
-            d.extend(e.clone());
-        }
+        let link = format!("/groups/{}", r.group.0);
         for a in to {
             NoticeService::send(
                 cx,

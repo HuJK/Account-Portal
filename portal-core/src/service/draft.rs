@@ -439,6 +439,23 @@ impl DraftService {
             Self::target(&team, &d),
             json!({}),
         )?;
+        let by = cx.store.user_get(d.owner)?.username.as_str().to_string();
+        let label = if d.display_name.is_empty() {
+            d.name.clone()
+        } else {
+            d.display_name.clone()
+        };
+        NoticeService::tell_deciders(
+            cx,
+            actor.account_id,
+            &|_, a| authorize(a, Action::ApproveGroups(scope)).is_ok(),
+            Notice {
+                kind: "group.asked",
+                team: Some(team.id),
+                data: json!({ "team": team.name, "group": label, "by": by }),
+                link: format!("/drafts/{}", d.id.0),
+            },
+        )?;
         Ok(d)
     }
 

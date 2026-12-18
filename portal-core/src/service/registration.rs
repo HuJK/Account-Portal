@@ -265,6 +265,20 @@ impl RegistrationService {
             }
         }
 
+        if team.registration_mode != RegistrationMode::Open {
+            let username = cx.store.registration_get(id)?.username;
+            NoticeService::tell_deciders(
+                cx,
+                actor.and_then(|a| a.account_id),
+                &|_, a| authorize(a, Action::DecideRegistration(scope)).is_ok(),
+                Notice {
+                    kind: "registration.asked",
+                    team: Some(team.id),
+                    data: json!({ "team": team.name, "username": username }),
+                    link: format!("/teams/{}/registrations", team.id.0),
+                },
+            )?;
+        }
         let user = if team.registration_mode == RegistrationMode::Open {
             // Approved on the spot, through the same path an admin's approval takes. Nobody
             // decided, so the audit rows carry no account.

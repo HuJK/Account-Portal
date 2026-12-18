@@ -5453,6 +5453,15 @@ async fn todo_and_notifications() {
     assert_eq!(t.get("/api/v1/me/badges", &rev).await.ok().body["todo"], 2);
     // nothing for those who may not decide
     assert_eq!(t.get("/api/v1/me/todo", &bob_s).await.ok().body["items"], json!([]));
+    // those who may decide are told, not whoever asked
+    let told = t.get("/api/v1/me/notifications", &rev).await.ok().body;
+    assert_eq!(kinds(&told), ["registration.asked", "group.asked"]);
+    assert_eq!(
+        (told["items"][1]["data"]["by"].clone(), told["items"][1]["link"].clone()),
+        (json!("alice"), json!(format!("/drafts/{asked}")))
+    );
+    assert_eq!(told["items"][0]["data"]["username"], "carol");
+    assert!(kinds(&t.get("/api/v1/me/notifications", &bob_s).await.ok().body).is_empty());
 
     // one reviewer decides: gone for everybody; whoever asked is told
     t.post(
@@ -5487,8 +5496,8 @@ async fn todo_and_notifications() {
     assert_eq!(kinds(&theirs), ["registration.approved"]);
     // the reviewer is not told what they did
     assert_eq!(
-        t.get("/api/v1/me/notifications", &rev).await.ok().body["items"],
-        json!([])
+        kinds(&t.get("/api/v1/me/notifications", &rev).await.ok().body),
+        ["registration.asked", "group.asked"]
     );
 
     // members: those added or taken out hear of it, not who did it
@@ -5990,6 +5999,11 @@ async fn identities_and_who_manages_them() {
     let todo = t.get("/api/v1/me/todo", &t.root).await.ok().body;
     assert_eq!(todo["items"][0]["kind"], "identity");
     assert_eq!(todo["items"][0]["detail"]["note"], "M1");
+    let told = t.get("/api/v1/me/notifications", &t.root).await.ok().body;
+    assert_eq!(
+        (&told["items"][0]["kind"], &told["items"][0]["data"]["login"]),
+        (&json!("identity.asked"), &json!("dave"))
+    );
     assert_eq!(t.get("/api/v1/me/todo", &alice).await.ok().body["items"], json!([]));
     t.post(&format!("/api/v1/identity-requests/{asked}/approve"), &alice, json!({}))
         .await
@@ -6289,6 +6303,21 @@ async fn gpus_plans_and_the_node_plan() {
         .is(201);
     assert_eq!(r.body["status"], "pending");
     let r = r.id();
+    // whoever may approve is told; whoever asked is not
+    let told = t.get("/api/v1/me/notifications", &tad).await.ok().body;
+    assert_eq!(
+        (&told["items"][0]["kind"], &told["items"][0]["data"]["by"]),
+        (&json!("gpu.asked"), &json!("alice"))
+    );
+    assert_eq!(
+        told["items"][0]["data"]["parts"],
+        json!([{ "host": "node01", "gpus": [0, 1] }])
+    );
+    assert!(t.get("/api/v1/me/notifications", &alice).await.ok().body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|n| n["kind"] != "gpu.asked"));
     let todo = t.get("/api/v1/me/todo", &t.root).await.ok().body;
     assert_eq!(todo["items"][0]["kind"], "gpu");
     assert_eq!(todo["items"][0]["detail"]["gpus"][1]["index"], 1);

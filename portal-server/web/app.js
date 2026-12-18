@@ -660,6 +660,15 @@ function noticeText(n) {
   const g = d.label || d.group;
   const vol = d.target ? d.target.split('/').pop() : d.volume;
   switch (n.kind) {
+    // Something now waits for the reader's decision (DESIGN §2.10).
+    case 'registration.asked': return tr(`${d.username} 申請加入 ${d.team}，等你審核`, `${d.username} asks to join ${d.team}; waiting for your decision`);
+    case 'group.asked': return tr(`${d.by} 送出了專案「${d.group}」（${d.team}），等你審核`, `${d.by} submitted the project "${d.group}" (${d.team}) for your review`);
+    case 'identity.asked': return tr(`${d.login} 申請身分「${d.name_zh}」，等你審核`, `${d.login} asks for the identity "${d.name_en}"; waiting for your decision`);
+    case 'gpu.asked': {
+      const parts = (d.parts || []).map((p) => `${p.host}${p.gpus.length ? ` GPU ${p.gpus.join(',')}` : tr('（只登入）', ' (log in only)')}`).join(tr('；', '; '));
+      return d.change ? tr(`${d.by || '有人'}申請變更「${d.group}」的計畫（${parts}，${gpuWhen(d)}），等你審核`, `${d.by || 'Somebody'} asks to change the plan of "${d.group}" (${parts}, ${gpuWhen(d)}); waiting for your decision`)
+        : tr(`${d.by || '有人'}替「${d.group}」申請了計畫（${parts}，${gpuWhen(d)}），等你審核`, `${d.by || 'Somebody'} asked for a plan for "${d.group}" (${parts}, ${gpuWhen(d)}); waiting for your decision`);
+    }
     case 'registration.approved': return tr(`你在 ${d.team} 的註冊申請通過了：帳號 ${d.username}`, `Your registration with ${d.team} was approved: user ${d.username}`);
     case 'registration.rejected': return tr(`你在 ${d.team} 的註冊申請沒有通過${d.reason ? `：${d.reason}` : ''}`, `Your registration with ${d.team} was not approved${d.reason ? `: ${d.reason}` : ''}`);
     case 'group.approved': return tr(`專案群組「${g}」通過了${d.quota !== d.asked ? `，容量上限 ${d.quota ? gib(d.quota) : '不限'}（申請 ${d.asked ? gib(d.asked) : '不限'}）` : ''}`,

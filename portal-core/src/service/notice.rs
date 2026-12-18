@@ -50,6 +50,33 @@ pub struct TodoItem {
 pub struct NoticeService;
 
 impl NoticeService {
+    /// Tells everybody who may decide something that now waits: every account `may` lets
+    /// through, by the same checks as the to-do list, but not `asker`.
+    pub fn tell_deciders(
+        cx: &mut Cx<'_>,
+        asker: Option<AccountId>,
+        may: &dyn Fn(&Cx<'_>, &Actor) -> bool,
+        notice: Notice,
+    ) -> Result<()> {
+        let mut to = Vec::new();
+        for account in cx.store.account_list()? {
+            if Some(account.id) == asker {
+                continue;
+            }
+            let actor = super::auth::AuthService::actor_of(&*cx.store, &account)?;
+            if may(cx, &actor) {
+                to.push(account.id);
+            }
+        }
+        for id in to {
+            cx.store
+                .notification_insert(id, notice.team, notice.kind, &notice.data, &notice.link, cx.now, KEEP)?;
+        }
+        Ok(())
+    }
+}
+
+impl NoticeService {
     /// Tells `to` about something `actor` did, unless it is the same person.
     pub fn send(cx: &mut Cx<'_>, actor: Option<&Actor>, to: Option<AccountId>, notice: Notice) -> Result<()> {
         let Some(to) = to else { return Ok(()) };

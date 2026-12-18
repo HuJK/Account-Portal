@@ -525,6 +525,19 @@ impl IdentityService {
             Self::target(i),
             json!({ "request": id.0, "registration": registration.map(|r| r.0) }),
         )?;
+        let login = cx.store.account_get(account)?.login;
+        let (org, identity) = (i.org_id, i.id);
+        NoticeService::tell_deciders(
+            cx,
+            Some(account),
+            &|_, a| authorize(a, Action::ManageIdentityMembers { org, identity }).is_ok(),
+            Notice {
+                kind: "identity.asked",
+                team: None,
+                data: json!({ "name_zh": i.name_zh, "name_en": i.name_en, "login": login }),
+                link: format!("/identities/{}", i.id.0),
+            },
+        )?;
         Ok(id)
     }
 
