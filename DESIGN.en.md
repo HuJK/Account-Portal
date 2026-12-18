@@ -2496,6 +2496,15 @@ Whether u may log in to node n (machines[n].only in the account snapshot, worked
 - `restart_policy` (since v0.33): **any change of GPUs** (more or fewer), and mounts taken away, restart the container after five minutes of grace (to save a checkpoint; the hub tells the user). A container only sees the GPUs it started with, so GPUs given while it runs stayed unseen until its next start (additions used to restart nothing, and people thought they had not got them). A user's very first allocation restarts nothing. A new rule only applies to changes after it: the hub decides at the moment the allocation changes.
 - **Installing**: the node install command (`install/node.sh`) puts it in place when the node has `/etc/code-server-hub` and no `conf_gpu.py` yet; it never overwrites one. The hub only accepts settings files and directories owned by root and not writable by group or others.
 
+**GPUs on the host** (v0.33, `hostgpu` in `portal-agent`): outside containers too, by the plans, as inside them.
+
+- **How**: systemd device rules (cgroup v2). Each portal user's `user-<uid>.slice` (where ssh and other logins run) gets a drop-in (`/etc/systemd/system/user-<uid>.slice.d/50-portal-gpu.conf`) that allows every device but the NVIDIA ones (listed one by one from `/proc/devices`), and of those only the GPUs the user has now (`/dev/nvidia<minor>`, the minor matched by UUID in `/proc/driver/nvidia/gpus/*/information`), with `/dev/nvidiactl` and `nvidia-uvm` once there is one. A change is followed by `systemctl daemon-reload`, which applies it to sessions already logged in too.
+- **The host's JupyterHub**: all of its sessions run in the one cgroup of `jupyterhub.service`, which cannot be told apart by user, so they get no GPU (a drop-in as well).
+- **Left alone**: root, local accounts the portal does not list, containers (they have rules of their own), cron jobs (not in a user's slice). The docker and sudo groups are root anyway.
+- **Rules are checked when a device is opened**: more GPUs can be used at once; fewer stop new opens at once, and **five minutes later** (the user's terminals are told first, to save a checkpoint) the user's processes on the host (in their slice or the JupyterHub) that still hold a GPU taken away are stopped: SIGTERM, then SIGKILL after 10 seconds. Getting it back within the grace period cancels that. Their logins and other programs are not touched. Processes that held a GPU before the agent first set rules are not stopped.
+- **CUDA's numbers**: CUDA numbers the GPUs a process may open from 0, as in a container; `CUDA_VISIBLE_DEVICES` picks among those (by that number or by UUID) and cannot reach the others. `nvidia-smi` on the host lists only those too.
+- **Off**: `host_gpus = false` in the node's settings; the agent removes the drop-ins it wrote.
+
 **Mount points**: the agent writes `/var/lib/account-agent/mounts.json` the same way (where each mount point is mounted here, and which of them each person may use), see §2.11; the hub does not read it yet.
 
 ### 11.4 Web, notifications and limits
@@ -2513,7 +2522,7 @@ Whether u may log in to node n (machines[n].only in the account snapshot, worked
   - **The plan dialog** (the same for adding and editing): what it is for, the start (now by default; fixed once started), the end (two days on by default; empty for no end), then every server, ticked for logging in; a ticked server unfolds its GPUs (and folds again), of which none (logging in only) or some may be ticked, each marked with who has it now, and the server's line says what is picked. Unticking a server unticks its GPUs. The plans it would overlap show as it is filled in, and the top says whether saving is in force at once or waits for approval.
 - **To do** (§2.10): people with `gpus.approve` see pending plans and changes with their overlaps (only those they see whole), a change with the plan as it is now; identity admins see identity requests.
 - **Notifications** (to whoever asked and the holder's owner, for a person's own group the person; never to whoever did it): a plan or a change approved or rejected; an allocation; a plan edited (`gpu.changed`) or ended early by somebody else; a day and an hour before the end (the server looks every minute); ended; the outcome of an identity request; an identity about to end (to the person and the identity's admins). They list each server with its GPUs.
-- **Limits**: GPUs are controlled only inside containers. On the host `/dev/nvidia*` is 0666, so anybody who logs into the host can use any of them, and the docker group (§2.8) is root anyway. Logging in itself is limited by plans (accounts are locked on nodes they may not log into); for GPU plans to really bind, using GPUs on the host directly has to be limited too (§12).
+- **Limits**: GPUs go by the plans inside containers, and on the host too, where the agent sets them (v0.33, §11.3); the docker group (§2.8) is root anyway and is not bound. Logging in itself is limited by plans (accounts are locked on nodes they may not log into).
 
 ```
 GET    /teams/{team}/nodes                       # the nodes one may see: {nodes: [{id, hostname, seen_at, identity, may_edit,
@@ -2592,7 +2601,7 @@ ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON 
 5. **GPU cards on the web** (v0.29, §11.4): done.
 6. **team-everyone a group** (v0.31, §2.4 invariant 10): done. The claims that had `group_id` NULL are pointed at a new team-everyone group by hand when deploying; there is no migration for it. v0.32 makes it a special group (as a user group: members, admins and owner locked, never deleted), made with the team; migration 0029 only adds triggers, and an existing team keeps the one named by hand in v0.31. Nobody is added to a user group any more either: prod has one such row (somebody added themselves to their own user group), deleted by hand when deploying.
 7. **Plans instead of claims** (v0.33, §11.2, §11.4): done. A plan may have several servers and is edited; taking away is at once, more waits for approval; anybody may ask for no end, which always waits. Migration 0030 makes each claim a plan.
-8. **Limiting direct GPU use on hosts** (§12).
+8. **Limiting direct GPU use on hosts** (v0.33, §11.3): done; the host goes by the plans too, and five minutes after a GPU is taken away what still uses it there is stopped.
 
 ---
 
@@ -2605,6 +2614,5 @@ ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON 
 - libSQL embedded replicas for multi-site reads.
 - A per-team `posix_hash_scheme` fallback switch (generate `$6$` instead) for
   legacy machines without yescrypt (CentOS 7 / musl).
-- Limiting direct GPU use on hosts: `/dev/nvidia*` reachable only from containers. Logging in is limited by plans already (v0.28, §11.1); without this GPU plans bind containers only (§11.4).
 - Different access for several groups on one directory: needs ACLs, or node-side enforcement with an eBPF LSM (single identity on the NAS).
 - Turning `portal_nfs` (§10.7) into a filesystem-agnostic stacking filesystem, so the same rules can apply to storage other than NFS.

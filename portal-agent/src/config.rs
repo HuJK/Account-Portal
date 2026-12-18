@@ -37,6 +37,10 @@ pub struct Config {
     pub quota: Option<QuotaConfig>,
     #[serde(default)]
     pub paths: Paths,
+    /// Outside containers each portal user may open only the GPUs the plans give them now
+    /// (DESIGN §11.3); `false` leaves the host's GPUs open to everybody.
+    #[serde(default = "yes")]
+    pub host_gpus: bool,
 }
 
 /// Quotas are set on the NAS over ssh, as an account delegated only that.
@@ -183,6 +187,12 @@ pub struct Paths {
     pub mountinfo: PathBuf,
     #[serde(default = "kmod_nodes")]
     pub kmod_nodes: PathBuf,
+    #[serde(default = "proc_dir")]
+    pub proc: PathBuf,
+    #[serde(default = "systemd_dir")]
+    pub systemd: PathBuf,
+    #[serde(default = "dev_dir")]
+    pub dev: PathBuf,
 }
 
 impl Default for Paths {
@@ -193,6 +203,9 @@ impl Default for Paths {
             authorized_keys: keys_dir(),
             mountinfo: mountinfo(),
             kmod_nodes: kmod_nodes(),
+            proc: proc_dir(),
+            systemd: systemd_dir(),
+            dev: dev_dir(),
         }
     }
 }
@@ -214,6 +227,15 @@ fn mountinfo() -> PathBuf {
 }
 fn kmod_nodes() -> PathBuf {
     "/proc/fs/portal_nfs/nodes".into()
+}
+fn proc_dir() -> PathBuf {
+    "/proc".into()
+}
+fn systemd_dir() -> PathBuf {
+    "/etc/systemd/system".into()
+}
+fn dev_dir() -> PathBuf {
+    "/dev".into()
 }
 
 fn default_min_users() -> usize {

@@ -11,6 +11,7 @@ mod files;
 mod fsx;
 mod homes;
 mod host_groups;
+mod hostgpu;
 mod jobs;
 mod keys;
 mod listing;

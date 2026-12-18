@@ -9,7 +9,8 @@
 //! * `mounts.json`: the portal's mount points with where they are mounted here, and which of
 //!   them each user may use.
 //!
-//! The agent never touches containers. The plan is kept on disk, so while the portal cannot
+//! The agent never touches containers. Outside them it sets the same GPUs as device rules of
+//! each user's systemd slice (`hostgpu`). The plan is kept on disk, so while the portal cannot
 //! be reached requests still start and end on time with the last plan the node got.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -363,6 +364,13 @@ pub fn tick(client: &Client, config: &Config) {
     }
     if let Err(e) = apply(&dir, now) {
         log(format!("write the GPU and mount files: {e:#}"));
+    }
+    // The same allocations outside containers (DESIGN §11.3).
+    let plan = state::load_cache(&dir, PLAN_FILE).and_then(|raw| serde_json::from_slice::<AccessPlan>(&raw).ok());
+    if let Some(plan) = plan {
+        if let Err(e) = crate::hostgpu::apply(config, &plan, now) {
+            log(format!("host GPUs: {e:#}"));
+        }
     }
 }
 

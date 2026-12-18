@@ -2200,6 +2200,15 @@ portal 給節點的不是「現在每個人有什麼」，而是**規則與資�
 - `restart_policy`（v0.33 起）：**GPU 有任何變動**（多了或少了）以及掛載被收回時，寬限 5 分鐘再重啟（存 checkpoint，hub 會通知使用者）。容器只看得到啟動時給的 GPU，多給的不重啟就一直看不到（以前「只是多了不重啟」，使用者會以為沒拿到）。使用者第一次拿到配置時不重啟。換規則只影響之後的變動：hub 只在配置變化的那一刻判斷。
 - **安裝**：節點安裝指令（`install/node.sh`）在節點上有 `/etc/code-server-hub`、而且還沒有 `conf_gpu.py` 時放一份，不覆蓋已經有的。hub 只接受 root 擁有、群組與其他人不可寫的設定檔與目錄。
 
+**主機上的 GPU**（v0.33，`portal-agent` 的 `hostgpu`）：容器外也照計畫給，和容器裡一致。
+
+- **做法**：systemd 的裝置規則（cgroup v2）。每個 portal 使用者的 `user-<uid>.slice`（ssh 等登入都在裡面）寫一份 drop-in（`/etc/systemd/system/user-<uid>.slice.d/50-portal-gpu.conf`）：准許 NVIDIA 以外的所有裝置（照 `/proc/devices` 逐一列出），NVIDIA 的只准許他現在有的 GPU（`/dev/nvidia<minor>`，minor 從 `/proc/driver/nvidia/gpus/*/information` 依 UUID 對照），有 GPU 時再加 `/dev/nvidiactl` 與 `nvidia-uvm`。改了就 `systemctl daemon-reload`，連正在登入中的 session 也立即套用。
+- **主機上的 JupyterHub**：所有 session 都在 `jupyterhub.service` 一個 cgroup 裡，沒辦法分人給，所以一律沒有 GPU（同樣用 drop-in）。
+- **不管的**：root、portal 沒列的本機帳號、容器（容器有自己的規則）、cron 的工作（不在使用者的 slice 裡）。docker 與 sudo 群組本來就等於 root。
+- **規則在打開裝置時檢查**：多給的立即可以用；收回時新開的立即被擋，**5 分鐘後**（先通知他的終端機，讓他存 checkpoint）停掉他在主機上（他的 slice 或 JupyterHub 裡）還開著被收回 GPU 的程序：先 SIGTERM，10 秒後還在就 SIGKILL。寬限期內又拿回來就取消。他的登入與其他程式不受影響。agent 第一次套用規則前就開著 GPU 的程序不會被停掉。
+- **CUDA 的編號**：CUDA 把能打開的 GPU 從 0 重新編號，和容器裡一樣；`CUDA_VISIBLE_DEVICES` 只能在這幾張裡面挑（用重新編過的號碼或 UUID），拿不到其他張。主機上的 `nvidia-smi` 也只列出能打開的。
+- **關掉**：節點設定 `host_gpus = false`，agent 會移除它寫的 drop-in。
+
 **掛載點**：agent 同樣寫 `/var/lib/account-agent/mounts.json`（每個掛載點在本機掛在哪裡，以及每個人能用哪些），見 §2.11；hub 那邊還沒有接上。
 
 ### 11.4 網頁、通知與限制
@@ -2217,7 +2226,7 @@ portal 給節點的不是「現在每個人有什麼」，而是**規則與資�
   - **計畫視窗**（新增與編輯同一個）：名稱／用途、開始（預設現在；已開始的不能改）、結束（預設兩天後；留空是不設結束），下面列出所有伺服器，勾選 = 能登入；勾了的伺服器展開它的 GPU（也可以收合回去），GPU 可以一張都不勾（只登入）或勾幾張，每張標出現在誰在用；伺服器那一列寫目前選了什麼。取消伺服器會一併取消它的 GPU。填的時候即時列出會重疊的計畫，視窗上方說明這次會直接生效還是要審核。
 - **待辦**（§2.10）：有 `gpus.approve` 的人看到待審的計畫與變更，各自列出重疊（只限自己看得到整個的）；變更另外列出計畫現在的內容。身分 admin 看到身分申請。
 - **通知**（給申請人與持有者的 owner，個人的就是本人；自己做的不通知自己）：計畫或變更被核准、退回；被分配；被別人編輯（`gpu.changed`）或提前結束；結束前一天與一小時（server 每分鐘檢查一次）；已結束；身分申請的結果；身分即將到期（給本人與身分 admin）。通知內容列出每台伺服器與它的 GPU。
-- **限制**：GPU 只在容器裡受控制。主機上 `/dev/nvidia*` 是 0666，能登入主機的人可以用任何一張；docker 群組（§2.8）等於 root。登入本身已由計畫限制（帳號在不能登入的節點上被鎖住），要讓 GPU 的計畫真的有約束力，還要限制主機上直接用 GPU（§12）。
+- **限制**：GPU 在容器裡照計畫給，主機上也由 agent 照計畫限制（v0.33，§11.3）；docker 群組（§2.8）等於 root，擋不住。登入本身由計畫限制（帳號在不能登入的節點上被鎖住）。
 
 ```
 GET    /teams/{team}/nodes                       # 看得到的節點：{nodes: [{id, hostname, seen_at, identity, may_edit,
@@ -2294,7 +2303,7 @@ ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON 
 5. **網頁改成 GPU 卡片**（v0.29，§11.4）：已完成。
 6. **team-everyone 改成群組**（v0.31，§2.4 不變量 10）：已完成。原本 `group_id` 是 NULL 的佔用，部署時手動改成指向新建的 team-everyone 群組，沒有寫成遷移。 v0.32 改成特殊 group（和 user group 一樣：成員、admin、owner 鎖住，不能刪），建 team 時自動建立；遷移 0029 只加 trigger，既有 team 用 v0.31 手動指定的那個。user group 也不能再加成員：prod 上有一筆（使用者把自己加進自己的 user group），部署時手動刪掉。
 7. **計畫取代佔用**（v0.33，§11.2、§11.4）：已完成。一個計畫可以有好幾台伺服器、可以編輯；縮小立即生效、放大要審核；不設結束任何人都能申請、一律審核。遷移 0030 一筆佔用轉成一個計畫。
-8. **限制主機上直接用 GPU**（§12）。
+8. **限制主機上直接用 GPU**（v0.33，§11.3）：已完成，主機上也照計畫給，收回時寬限 5 分鐘後停掉還在用的程序。
 
 ---
 
@@ -2305,6 +2314,5 @@ ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON 
 - libSQL embedded replica 做異地讀取。
 - team 級 `posix_hash_scheme` 降級開關（改生成 `$6$`），支援 CentOS 7 / musl 等
   無 yescrypt 的舊機器。
-- 限制主機上直接用 GPU：`/dev/nvidia*` 改成只有容器拿得到。登入已經由計畫限制（v0.28，§11.1）；沒有這個，GPU 的計畫只約束容器（§11.4）。
 - 同一目錄給多個 group 不同權限：需要 ACL，或在運算節點用 eBPF LSM 判定（NAS 端統一身分）。
 - `portal_nfs`（§10.7）改成與檔案系統無關的堆疊式檔案系統，讓同樣的規則也能套用在 NFS 以外的儲存。

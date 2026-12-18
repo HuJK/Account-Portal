@@ -14,6 +14,10 @@ authorized_keys_mode = "central"
 # Refuse a snapshot with fewer users than this, so a wiped server cannot wipe the node.
 min_users_guard = 1
 
+# Outside containers each portal user may open only the GPUs the plans give them now, by
+# systemd device rules of their slice (DESIGN §11.3). false leaves the host's GPUs open.
+# host_gpus = true
+
 # Portal attribute → local groups to try, first one that exists. [] refuses the attribute here.
 [host_groups]
 docker = ["docker"]
