@@ -8,6 +8,9 @@ Environment=PORTAL_DB=/var/lib/account-portal/portal.db
 Environment=PORTAL_LISTEN=127.0.0.1:8080
 # Behind the reverse proxy in deploy/Caddyfile: client addresses come from X-Forwarded-For.
 Environment=PORTAL_TRUST_PROXY=1
+# Only these networks (and this host) may sign in; elsewhere only the registration form (DESIGN §8).
+# The compute nodes have to be inside them as well.
+#Environment=PORTAL_TRUSTED_NETWORKS=10.0.0.0/8,192.168.0.0/16
 DynamicUser=yes
 StateDirectory=account-portal
 Restart=on-failure

@@ -85,7 +85,9 @@ pub fn request_view(r: &RegistrationRequest, team_name: Option<&str>) -> Value {
 }
 
 /// The form: public, so that people without an account can find out what to fill in.
-pub async fn form(State(app): State<AppRef>, Path(team): Path<i64>) -> Api {
+pub async fn form(State(app): State<AppRef>, peer: Peer, Path(team): Path<i64>) -> Api {
+    // From outside the trusted networks the applicant has to sign in elsewhere later (§8).
+    let inside = app.settings.inside(peer.0);
     app.read(move |cx| {
         let f = RegistrationService::form(cx, TeamId(team))?;
         // The student / employee id has to fall inside these (DESIGN §2.6).
@@ -97,7 +99,7 @@ pub async fn form(State(app): State<AppRef>, Path(team): Path<i64>) -> Api {
             .map(|r| [r.lo(), r.hi()])
             .collect();
         Ok(Json(json!({
-            "uid_ranges": uid_ranges,
+            "uid_ranges": uid_ranges, "trusted_network": inside,
             "team_id": f.team.id.0, "team": f.team.name, "org": f.org_name,
             "mode": mode(f.team.registration_mode), "code_required": f.code_required,
             "required": ["username", "password", "full_name", "student_id", "email"],
@@ -133,7 +135,9 @@ pub struct ApplyReq {
 }
 
 /// Applies. With a session the request is filed for that account; without one the account
-/// is created (login = username) and the applicant is logged in to it.
+/// is created (login = username) and the applicant is logged in to it. From outside the
+/// trusted networks (§8) a session is neither used nor made: that applicant signs in later
+/// from inside.
 pub async fn apply(
     State(app): State<AppRef>,
     headers: HeaderMap,
@@ -144,7 +148,8 @@ pub async fn apply(
     let key = format!("register:{}", peer.key());
     app.limiter.check(&key, REGISTER_PER_ADDRESS)?;
     app.limiter.fail(&key);
-    let token = bearer_or_cookie(&headers);
+    let inside = app.settings.inside(peer.0);
+    let token = bearer_or_cookie(&headers).filter(|_| inside);
     let password = req.password.clone();
     let submitted = app
         .write(move |cx| {
@@ -172,7 +177,7 @@ pub async fn apply(
         "user_id": submitted.user.as_ref().map(|u| u.id.0),
         "new_account": submitted.new_account,
     });
-    if !submitted.new_account {
+    if !submitted.new_account || !inside {
         return Ok((StatusCode::CREATED, Json(body)).into_response());
     }
     // Log the new account in, so the applicant can follow the request.

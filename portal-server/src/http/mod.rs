@@ -9,6 +9,7 @@ mod access;
 mod admin;
 mod drafts;
 mod files;
+mod gate;
 mod install;
 mod notices;
 mod onboarding;
@@ -47,11 +48,23 @@ use crate::store::SqliteStore;
 
 pub const SESSION_COOKIE: &str = "portal_session";
 
+pub use gate::Networks;
+
 pub struct Settings {
     /// `Secure` on the session cookie. Off only for plain-HTTP testing.
     pub secure_cookies: bool,
     /// Take the client address from `X-Forwarded-For` (the server sits behind a proxy).
     pub trust_proxy: bool,
+    /// Where signing in is allowed; elsewhere only the registration form is open (§8).
+    /// `None`: everywhere.
+    pub trusted: Option<Networks>,
+}
+
+impl Settings {
+    /// Whether a request from `ip` may do more than register.
+    pub fn inside(&self, ip: Option<IpAddr>) -> bool {
+        self.trusted.as_ref().is_none_or(|n| n.admit(ip))
+    }
 }
 
 pub struct App {
@@ -298,7 +311,8 @@ pub fn router(app: AppRef) -> Router {
         .merge(install::routes())
         .nest("/api/v1", management())
         .nest("/sync/v1", machines())
-        .with_state(app)
+        .with_state(app.clone())
+        .layer(axum::middleware::from_fn_with_state(app, gate::gate))
 }
 
 /// Management API: session cookie or bearer session token, RBAC enforced by the services.

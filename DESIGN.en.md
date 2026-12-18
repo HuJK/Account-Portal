@@ -199,6 +199,8 @@ Implementation details (v0.11):
   separately; if an Account of that name exists, the applicant is told to log
   in first. After submitting, the applicant is logged in to the new account and
   sees the request's status (and a rejection reason) on the overview.
+  Submitted from outside the trusted networks (v0.30, §8) there is no login, and a session
+  brought along is not used: the page asks the applicant to sign in later from inside.
 - With a session no password is asked; approval copies that Account's hash.
 - Contacts go to `extra`; the note to `admin_extra.note`, the time of the
   request to `admin_extra.submitted_at`.
@@ -530,8 +532,8 @@ GET/POST/DELETE /me/ssh-keys
 GET/POST/PATCH/DELETE /accounts                  # Accounts (portal logins); system admin. PUT /accounts/{a}/password resets
 
 # self-registration (when team registration_mode is enabled, §2.7)
-GET    /register/{team}                   # signup page metadata (mode, required fields)
-POST   /register/{team}                   # apply; creates an Account for visitors
+GET    /register/{team}                   # signup page metadata (mode, required fields; v0.30 adds trusted_network)
+POST   /register/{team}                   # apply; creates an Account for visitors; outside the trusted networks only these two are open (§8)
 GET    /teams/{team}/registrations        # pending queue
 POST   /teams/{team}/registrations/{id}   # {action: approve|reject, uid?, username?}
 
@@ -1299,6 +1301,25 @@ normal group that is someone's primary gid") lives in the app layer.
 - The `docker` / `sudo` attributes are root on a node: only team admins and above can set them, changes are audited, import and self-registration cannot, and a node can refuse them in its agent config (§2.8, §6.3). The cost should be stated plainly: if the portal is compromised, every node that accepts these attributes hands over root.
 - The client runs as root: strict JSON parsing, never touches uid/gid < 1000 (except the member field of §6.3),
   min_users_guard against accidental wipes.
+- **Trusted networks** (v0.30): the environment variable `PORTAL_TRUSTED_NETWORKS` (CIDRs separated by
+  commas, e.g. `10.0.0.0/8,192.168.0.0/16`). Once set, only those networks and the host itself (loopback)
+  may sign in, use the API and the Sync API; any other address gets the page itself (`/`,
+  `/assets/app.js`, `/assets/app.css`) and the registration form (`GET`/`POST /api/v1/register/{team}`),
+  everything else is 403 `{"outside": true}`, on which the page says "sign in from the internal network".
+  A registration sent from outside logs nobody in and does not use a session brought along (§2.7).
+  Unset, every address is trusted (the old behaviour).
+  - An environment variable rather than a setting on the web page: a wrong value cannot lock the
+    administrators out of the page. Changing it takes a restart; the server logs the networks in force.
+  - The client address is the one rate limiting uses: with `PORTAL_TRUST_PROXY=1` the **right-most**
+    `X-Forwarded-For` entry, the address our own proxy saw; whatever the client wrote in front does not
+    count. So only the proxy may reach `PORTAL_LISTEN` (`127.0.0.1`); otherwise the server warns at
+    start: whoever connects directly could pose as an inside address.
+  - With another proxy in front (e.g. a public reverse proxy forwarding to Caddy), Caddy sees that
+    proxy's inside address and everyone outside would count as inside. Then Caddy has to trust it
+    (`trusted_proxies` with `trusted_proxies_strict`) and pass the real client address on
+    (`header_up X-Forwarded-For {client_ip}`). Port forwarding that rewrites the source to the
+    gateway's address (SNAT) has the same problem.
+  - Machines (the Sync API) have to be inside the trusted networks too.
 
 ---
 

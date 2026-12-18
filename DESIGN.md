@@ -154,6 +154,7 @@ username/group name 符合 `^[a-z_][a-z0-9_-]{0,31}$`；GECOS（由 full_name �
   必填的是 username、密碼、姓名、學號／員工編號（v0.12，規則見 §2.6）、Email。
 - 未登入者申請時，新 Account 的 **login 就是 username**，不另外填；同名的 Account 已存在就請他先登入再申請。
   送出後直接以新帳號登入，總覽頁看得到申請的狀態與拒絕理由。
+  從信任的網路以外送出（v0.30，§8）不會登入，也不用帶來的 session：頁面請他之後從內網登入查看。
 - 已登入者申請不用再設密碼，核准時複製的是這個 Account 現有的 hash。
 - 聯絡方式存進 `extra`；備註存進 `admin_extra.note`，申請時間存進 `admin_extra.submitted_at`。
 - `open` 模式的自動核准以「系統」身分記稽核（沒有 account）。
@@ -475,8 +476,8 @@ GET/POST/DELETE /me/ssh-keys
 GET/POST/PATCH/DELETE /accounts                  # Account（portal 登入身分）；system admin。PUT /accounts/{a}/password 重設
 
 # 自助註冊（team registration_mode 開啟時，§2.7）
-GET    /register/{team}                   # 註冊頁 metadata（mode、需填欄位）
-POST   /register/{team}                   # 申請：未登入者同時建 Account
+GET    /register/{team}                   # 註冊頁 metadata（mode、需填欄位；v0.30 加 trusted_network）
+POST   /register/{team}                   # 申請：未登入者同時建 Account；信任的網路以外只有這兩個端點開著（§8）
 GET    /teams/{team}/registrations        # pending 佇列
 POST   /teams/{team}/registrations/{id}   # {action: approve|reject, uid?, username?}
 
@@ -1178,6 +1179,18 @@ trigger 是保底防線——任何 bug 或手滑的 SQL 都撞不破不變量�
 - 匯入貼上的 shadow 文字只存在於該次 request：不暫存、不寫 log、audit 不記 hash，preview 回應也不回傳 hash；textbox 關閉 spellcheck／autocomplete（§5.1、§5.3）。
 - `docker` / `sudo` 屬性等同節點的 root：只有 team admin 以上能設、變更記 audit、匯入與自助註冊設不了，節點可在 agent 設定拒收（§2.8、§6.3）。代價要講清楚：portal 一旦被攻破，接受這些屬性的節點等於交出 root。
 - 客戶端以 root 執行：JSON 嚴格解析、絕不觸碰 uid/gid < 1000（§6.3 的成員欄除外）、min_users_guard 防誤清空。
+- **信任的網路**（v0.30）：環境變數 `PORTAL_TRUSTED_NETWORKS`（逗號分隔的 CIDR，例：`10.0.0.0/8,192.168.0.0/16`）。
+  設了以後，只有這些網路與本機（loopback）能登入、用 API、跑 Sync API；其他位址只拿得到網頁本身
+  （`/`、`/assets/app.js`、`/assets/app.css`）與註冊表單（`GET`/`POST /api/v1/register/{team}`），
+  其餘一律 403 `{"outside": true}`，網頁據此顯示「請從內網登入」。從外面送出的註冊不登入、不用帶來的 session（§2.7）。
+  沒設就是每個位址都信任（原本的行為）。
+  - 用環境變數而不是網頁上的設定：設錯也不會把管理者鎖在網頁外面；改了要重啟 server，啟動時會把生效的網路寫進 log。
+  - 判斷用的來源位址就是 rate limit 用的那個：`PORTAL_TRUST_PROXY=1` 時取 `X-Forwarded-For` **最右邊**一筆，也就是我們自己的 proxy 看到的位址；
+    client 自己在前面填的不算。所以 `PORTAL_LISTEN` 只能讓 proxy 連得到（`127.0.0.1`），否則啟動時警告：直接連進來的人可以冒充內網位址。
+  - proxy 前面若還有一層（例：對外的反向代理轉給 Caddy），Caddy 看到的是那一層的內網位址，外面的人全都會被當成內網。
+    這時要讓 Caddy 信任那一層（`trusted_proxies` 加 `trusted_proxies_strict`）並把真正的來源位址往下傳（`header_up X-Forwarded-For {client_ip}`）。
+    NAT 轉進來的連線若被改成閘道的位址（SNAT），也是同一個問題。
+  - 機器（Sync API）也要在信任的網路裡。
 
 ---
 

@@ -139,10 +139,12 @@ const showRanges = (r) => (r || []).map(([lo, hi]) => `${lo}-${hi}`).join(', ');
 // ---- API -------------------------------------------------------------------------------
 
 class ApiError extends Error {
-  constructor(status, message, retryAfter) {
+  constructor(status, message, retryAfter, outside) {
     super(message);
     this.status = status;
     this.retryAfter = retryAfter;
+    /** Asked from outside the trusted networks, where only registering is open (DESIGN §8). */
+    this.outside = !!outside;
   }
 }
 
@@ -164,8 +166,12 @@ async function api(method, path, body) {
     try { data = JSON.parse(text); } catch { data = null; }
   }
   if (!res.ok) {
-    const err = new ApiError(res.status, (data && data.error) || res.statusText, res.headers.get('Retry-After'));
-    if (res.status === 401 && path !== '/auth/login' && me) {
+    const err = new ApiError(res.status, (data && data.error) || res.statusText, res.headers.get('Retry-After'), res.status === 403 && data && data.outside);
+    if (err.outside && me) {
+      // Signed in inside, now asking from outside (a laptop that moved).
+      me = null;
+      render();
+    } else if (res.status === 401 && path !== '/auth/login' && me) {
       me = null;
       toast(tr('登入已過期，請重新登入', 'Your session has expired, please sign in again'), 'error');
       render();
@@ -539,6 +545,7 @@ async function render() {
     } catch (e) {
       if (mine !== seq) return;
       if (e.status === 401) return showLogin();
+      if (e.outside) return showOutside();
       app.replaceChildren(h('div', { class: 'login-wrap' }, h('div', { class: 'login' }, h('h2', null, tr('無法載入', 'Cannot load')), h('p', null, describe(e)))));
       return;
     }
@@ -603,6 +610,17 @@ function showLogin() {
       form,
       h('div', { class: 'lang-row' }, langSwitch()))));
   form.elements.login.focus();
+}
+
+// From outside the trusted networks only a team's registration form is open (DESIGN §8).
+function showOutside() {
+  app.replaceChildren(h('div', { class: 'login-wrap' },
+    h('div', { class: 'login' },
+      h('div', { class: 'brand' }, h('span', { class: 'brand-mark' }, 'P'), 'Account Portal'),
+      h('h2', null, tr('請從內網登入', 'Sign in from the internal network')),
+      h('p', { class: 'lead' }, tr('你現在從外部網路連線。portal 只能從實驗室的內部網路登入；外部網路只開放註冊表單，連結請向管理者索取。',
+        'You are connecting from outside. The portal can only be signed in to from the lab\'s internal network; from outside only the registration form is open. Ask an administrator for its link.')),
+      h('div', { class: 'lang-row' }, langSwitch()))));
 }
 
 // ---- shell -----------------------------------------------------------------------------
@@ -3959,10 +3977,12 @@ async function renderRegister(teamId, mine) {
       label: tr(`申請身分：${i.name_zh}`, `Ask for the identity: ${i.name_en}`), hint: i.description || null })),
     { name: 'note', label: tr('備註（給管理者）', 'Note (for the administrators)'), type: 'textarea', rows: 2, wide: true });
   if (form.code_required) fields.push({ name: 'code', label: tr('邀請碼 *', 'Invitation code *'), required: true, wide: true });
+  const outside = form.trusted_network === false;
   const intro = me
     ? tr(`你已登入為 ${me.account.login}，申請會掛在這個帳號下，不用再設密碼。`, `You are signed in as ${me.account.login}; the application goes under this account and needs no new password.`)
     : tr(`送出時會同時建立 portal 帳號（登入名稱就是 username）。${form.mode === 'open' ? '送出後立即開通。' : '送出後由管理者審核。'}`,
-      `Submitting also creates a portal account (its login is the username). ${form.mode === 'open' ? 'It is activated right away.' : 'An administrator reviews it.'}`);
+      `Submitting also creates a portal account (its login is the username). ${form.mode === 'open' ? 'It is activated right away.' : 'An administrator reviews it.'}`)
+      + (outside ? tr('你現在從外部網路連線：之後要從內網登入 portal。', ' You are connecting from outside: sign in to the portal later from the internal network.') : '');
   const f = makeForm({
     fields, submitText: tr('送出申請', 'Submit application'),
     onSubmit: async (v) => {
@@ -3981,9 +4001,9 @@ async function renderRegister(teamId, mine) {
         h('p', { class: 'lead' }, approved
           ? tr(`${form.team} 的 user ${r.request.username} 已建立，節點同步後就能用剛才的密碼登入。`,
             `User ${r.request.username} of ${form.team} has been created; once the nodes sync you can sign in with the password you just set.`)
-          : tr(`${form.team} 的管理者審核後，user ${r.request.username} 才會建立。可以登入 portal 查看進度。`,
-            `User ${r.request.username} is created once an administrator of ${form.team} approves. You can sign in to the portal to follow the progress.`)),
-        h('a', { class: 'button primary', href: '#/' }, tr('進入 portal', 'Go to the portal')));
+          : tr(`${form.team} 的管理者審核後，user ${r.request.username} 才會建立。${outside ? '請從內網登入 portal 查看進度。' : '可以登入 portal 查看進度。'}`,
+            `User ${r.request.username} is created once an administrator of ${form.team} approves. ${outside ? 'Sign in to the portal from the internal network to follow the progress.' : 'You can sign in to the portal to follow the progress.'}`)),
+        outside ? null : h('a', { class: 'button primary', href: '#/' }, tr('進入 portal', 'Go to the portal')));
     },
   });
   const switchAccount = me ? h('button', { class: 'small', type: 'button', onclick: async () => {

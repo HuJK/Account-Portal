@@ -1,7 +1,10 @@
 //! The API from the outside: every test drives the router the way a client would, against
 //! the real services, the real SQLite schema with its triggers, and libxcrypt.
 
+use std::net::SocketAddr;
+
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, ETAG, IF_NONE_MATCH, RETRY_AFTER, SET_COOKIE};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::Router;
@@ -13,7 +16,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::db::Db;
-use crate::http::{router, App, AppRef, Settings};
+use crate::http::{router, App, AppRef, Networks, Settings};
 
 const ROOT_PW: &str = "root-password-1";
 
@@ -56,13 +59,16 @@ impl T {
     }
 
     async fn with(db: Db) -> Self {
-        let app = App::new(
-            db,
-            Settings {
-                secure_cookies: true,
-                trust_proxy: false,
-            },
-        );
+        let settings = Settings {
+            secure_cookies: true,
+            trust_proxy: false,
+            trusted: None,
+        };
+        Self::with_settings(db, settings).await
+    }
+
+    async fn with_settings(db: Db, settings: Settings) -> Self {
+        let app = App::new(db, settings);
         app.db
             .write(|s| AuthService::bootstrap_admin(&mut app.cx(s), "root", ROOT_PW))
             .unwrap();
@@ -75,7 +81,12 @@ impl T {
         t
     }
 
-    async fn send(&self, req: Request<Body>) -> Reply {
+    async fn send(&self, mut req: Request<Body>) -> Reply {
+        // As served: every request comes from some address, here this host's.
+        if req.extensions().get::<ConnectInfo<SocketAddr>>().is_none() {
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+        }
         let res = self.router.clone().oneshot(req).await.unwrap();
         let (parts, body) = res.into_parts();
         let bytes = body.collect().await.unwrap().to_bytes();
@@ -2826,6 +2837,105 @@ async fn registration_open_and_with_a_session() {
     )
     .await
     .is(401);
+}
+
+/// A request through the proxy, which names the client in `X-Forwarded-For`.
+fn via_proxy(forwarded: &str, method: &str, path: &str, token: &str, body: Value) -> Request<Body> {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("x-forwarded-for", forwarded);
+    if !token.is_empty() {
+        req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = if body.is_null() {
+        Body::empty()
+    } else {
+        req = req.header(CONTENT_TYPE, "application/json");
+        Body::from(body.to_string())
+    };
+    req.body(body).unwrap()
+}
+
+/// §8 (v0.30): from outside the trusted networks, the page and the registration form only.
+#[tokio::test]
+async fn outside_the_trusted_networks_only_registration() {
+    let settings = Settings {
+        secure_cookies: true,
+        trust_proxy: true,
+        trusted: Networks::parse("10.0.0.0/8").unwrap(),
+    };
+    let t = T::with_settings(Db::memory(), settings).await;
+    let (_, team) = t.team().await;
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "registration_mode": "approval" }),
+    )
+    .await
+    .ok();
+    let url = format!("/api/v1/register/{team}");
+    let (out, inside) = ("198.51.100.7", "10.0.0.7");
+    let none = Value::Null;
+
+    // The page and the form; the form says the applicant is outside.
+    let page = t.send(via_proxy(out, "GET", "/", "", none.clone())).await.ok();
+    assert!(page.text.contains("app.js"));
+    t.send(via_proxy(out, "GET", "/assets/app.js", "", none.clone()))
+        .await
+        .ok();
+    let form = t.send(via_proxy(out, "GET", &url, "", none.clone())).await.ok().body;
+    assert_eq!(form["trusted_network"], false);
+    let form = t.send(via_proxy(inside, "GET", &url, "", none.clone())).await.ok().body;
+    assert_eq!(form["trusted_network"], true);
+
+    // Applying makes the account and the request, but no session.
+    let r = t
+        .send(via_proxy(out, "POST", &url, "", application("alice")))
+        .await
+        .is(201);
+    assert!(r.headers.get(SET_COOKIE).is_none(), "no session outside");
+    assert_eq!(r.body["request"]["status"], "pending");
+
+    // Nothing else: not signing in, not the API with a session, not the machines.
+    let login = json!({ "login": "alice", "password": "alice-password" });
+    let r = t
+        .send(via_proxy(out, "POST", "/api/v1/auth/login", "", login.clone()))
+        .await
+        .is(403);
+    assert_eq!(r.body["outside"], true);
+    t.send(via_proxy(out, "GET", "/api/v1/me", &t.root, none.clone()))
+        .await
+        .is(403);
+    t.send(via_proxy(out, "GET", "/sync/v1/snapshot", "x", none.clone()))
+        .await
+        .is(403);
+    t.send(via_proxy(out, "GET", "/install", "", none.clone()))
+        .await
+        .is(403);
+    t.send(via_proxy(out, "GET", "/healthz", "", none.clone()))
+        .await
+        .is(403);
+    // What the client itself wrote in front of the proxy's entry does not count.
+    let claims = format!("{inside}, {out}");
+    t.send(via_proxy(&claims, "POST", "/api/v1/auth/login", "", login.clone()))
+        .await
+        .is(403);
+
+    // Inside, the applicant signs in and follows the request.
+    let r = t
+        .send(via_proxy(inside, "POST", "/api/v1/auth/login", "", login))
+        .await
+        .ok();
+    let alice = r.body["token"].as_str().unwrap().to_string();
+    let me = t.get("/api/v1/me", &alice).await.ok().body;
+    assert_eq!(me["registrations"][0]["status"], "pending");
+    // Outside, a session is not used to apply either: this is a new account of its own.
+    let r = t
+        .send(via_proxy(out, "POST", &url, &alice, application("alice2")))
+        .await
+        .is(201);
+    assert_eq!(r.body["new_account"], true);
 }
 
 /// §5.6: roster first then the old machine's files, or the other way round, ends in the

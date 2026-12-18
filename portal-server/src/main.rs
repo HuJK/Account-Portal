@@ -28,6 +28,9 @@ environment:
   PORTAL_DB                 database file (default portal.db)
   PORTAL_LISTEN             address to listen on (default 127.0.0.1:8080)
   PORTAL_TRUST_PROXY=1      behind a reverse proxy: take client addresses from X-Forwarded-For
+                            (the right-most entry; only the proxy may reach PORTAL_LISTEN)
+  PORTAL_TRUSTED_NETWORKS   networks that may sign in, e.g. 10.0.0.0/8,192.168.0.0/16; anywhere
+                            else gets only the registration form (default: every address)
   PORTAL_DOWNLOADS          directory with portal-agent, portal_nfs.tar.gz and ca.pem for node installs
                             (default /usr/local/share/account-portal)
   PORTAL_INSECURE_COOKIES=1 session cookie without Secure, for plain-HTTP testing only";
@@ -37,6 +40,8 @@ fn flag(name: &str) -> bool {
 }
 
 fn app(db_path: &str) -> Result<http::AppRef> {
+    let trusted = http::Networks::parse(&std::env::var("PORTAL_TRUSTED_NETWORKS").unwrap_or_default())
+        .map_err(|e| anyhow::anyhow!("PORTAL_TRUSTED_NETWORKS: {e}"))?;
     // Opens the file, applies pragmas and pending migrations.
     let db = db::Db::open(db_path)?;
     Ok(http::App::new(
@@ -44,6 +49,7 @@ fn app(db_path: &str) -> Result<http::AppRef> {
         http::Settings {
             secure_cookies: !flag("PORTAL_INSECURE_COOKIES"),
             trust_proxy: flag("PORTAL_TRUST_PROXY"),
+            trusted,
         },
     ))
 }
@@ -103,6 +109,14 @@ async fn serve(db_path: &str) -> Result<()> {
         .await
         .with_context(|| format!("listen on {listen}"))?;
     eprintln!("portal-server listening on http://{listen} (db: {db_path})");
+    if let Some(nets) = &app.settings.trusted {
+        eprintln!("portal-server: signing in from {nets} and this host only; elsewhere only the registration form");
+        // Anyone who reaches the port directly could name any address in X-Forwarded-For.
+        let local = listen.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback());
+        if app.settings.trust_proxy && !local {
+            eprintln!("portal-server: warning: PORTAL_TRUST_PROXY with {listen} reachable from other hosts: a client can pretend to be inside");
+        }
+    }
     tokio::spawn(reminders(app.clone()));
     let service = http::router(app).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, service).await?;
