@@ -37,7 +37,7 @@ PORTAL_LISTEN=127.0.0.1:8080 cargo run -p portal-server
 否則瀏覽器不會送登入 cookie。
 
 伺服器只講 HTTP，正式使用時前面要放一台做 TLS 的反向代理：快照裡有 shadow hash。
-`deploy/` 裡有 systemd unit（`portal-server.service`）與 nginx 設定（`nginx-account-portal.conf`）：用名稱連線時是公開 CA 的憑證，用位址連線時是 portal 自己的 CA 簽的憑證（`make-ip-cert.sh`），節點信任後者，不受公開憑證續期影響。
+`deploy/` 裡有 systemd unit（`portal-server.service`）與 nginx 設定（`nginx-account-portal.conf`）：用名稱連線時是公開 CA 的憑證，用位址連線時是 portal 自己的 CA 簽的憑證（`make-ip-cert.sh`），節點信任後者，不受公開憑證續期影響；其他名稱或位址一律 403。
 用 systemd 的 DynamicUser 時，第一個管理員這樣建：
 `printf '%s\n' "$PW" | sudo systemd-run --pipe --wait -p DynamicUser=yes -p StateDirectory=account-portal --setenv=PORTAL_DB=/var/lib/account-portal/portal.db /usr/local/bin/portal-server admin root`。
 用 API 的方式可以直接看 `test/e2e-local.sh`，它從登入、建 team、建 user 一路做到建存放區。
