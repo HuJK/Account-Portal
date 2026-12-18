@@ -968,6 +968,34 @@ async fn passwords_accounts_and_host_groups() {
         hash_of(&snap, "bob"),
         "bob is untouched"
     );
+    // the system admin's reset of the portal password is the machine password too
+    let accounts = t.get("/api/v1/accounts", &t.root).await.ok().body;
+    let alice_account = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["login"] == "alice")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    t.put(
+        &format!("/api/v1/accounts/{alice_account}/password"),
+        &team_admin,
+        json!({ "password": "root-gave-this" }),
+    )
+    .await
+    .is(403);
+    t.put(
+        &format!("/api/v1/accounts/{alice_account}/password"),
+        &t.root,
+        json!({ "password": "root-gave-this" }),
+    )
+    .await
+    .is(204);
+    t.login("alice", "root-gave-this").await;
+    let after = hash_of(&t.snapshot(&machine).await, "alice");
+    assert_eq!(verify(&after, "root-gave-this"), VerifyResult::Ok);
+    assert_eq!(verify(&after, "alice-new-pw"), VerifyResult::Wrong);
 
     // linking: one user per team for an account; unlinking leaves the account alone
     t.put(

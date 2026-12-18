@@ -484,7 +484,8 @@ POST   /auth/login  /auth/logout
 GET/PATCH /me                        # 基本資料
 PUT    /me/password                  # 改密碼（需舊密碼）
 GET/POST/DELETE /me/ssh-keys
-GET/POST/PATCH/DELETE /accounts                  # Account（portal 登入身分）；system admin。PUT /accounts/{a}/password 重設
+GET/POST/PATCH/DELETE /accounts                  # Account（portal 登入身分）；system admin。PUT /accounts/{a}/password 重設：
+                                                 #   portal 密碼與綁定的機器帳號密碼一起改，帳號的登入全部登出（v0.33）
 
 # 自助註冊（team registration_mode 開啟時，§2.7）
 GET    /register/{team}                   # 註冊頁 metadata（mode、需填欄位；v0.30 加 trusted_network）
@@ -497,7 +498,7 @@ GET/POST/PATCH/DELETE /orgs
 GET/POST/PATCH/DELETE /orgs/{org}/teams          # PATCH 含 ranges、home_pattern、default_shell
 PUT    /teams/{team}/admins
 GET/POST/PATCH/DELETE /teams/{team}/users        # POST 可帶 uid/gid，省略則自動配號（range 內最小可用）
-PUT    /teams/{team}/users/{u}/password          # admin 重設
+PUT    /teams/{team}/users/{u}/password          # admin 重設：只改機器密碼，不動綁定的 portal 帳號（不能藉此登入別人的 portal）
 POST   /teams/{team}/users/bulk                 # {action: lock|unlock|delete|link, users: [id…]}，同一交易，一人失敗整批不動；link = 綁定 login 同 username 的帳號（沒有就建、沒人在用的接回）
 PUT    /teams/{team}/users/{u}/host-groups       # {host_groups: ["docker","sudo"]}，team admin 以上（§2.8）
 PUT    /teams/{team}/users/{u}/account           # {login} 綁定 Account，null 解除

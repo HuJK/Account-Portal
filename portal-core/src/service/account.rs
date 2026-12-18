@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use crate::authz::{authorize, Action, Actor};
+use crate::authz::{authorize, Action, Actor, TeamScope};
 use crate::entity::{Account, AccountId};
 use crate::error::{conflict, DomainError, Result};
 use crate::vo::{check_password, check_text, normalize_login, CryptHash};
@@ -88,20 +88,38 @@ impl AccountService {
         cx.store.account_get(id)
     }
 
-    /// A reset by the system admin. Ends every session of the account.
+    /// A reset by the system admin: the portal password and the machine password of every user
+    /// linked to the account, as changing one's own password does, so the two stay the same.
+    /// Ends every session of the account. (A team admin's reset of a user changes the machine
+    /// password only: it must not be a way into somebody's portal login.)
     pub fn set_password(cx: &mut Cx<'_>, actor: &Actor, id: AccountId, password: &str) -> Result<()> {
         authorize(actor, Action::ManageAccounts)?;
         check_password(password)?;
         let account = cx.store.account_get(id)?;
         let hash = cx.hasher.hash(password)?;
         cx.store.account_set_password(id, &hash)?;
+        let users = cx.store.users_of_account(id)?;
+        for user in &users {
+            cx.store.user_set_password(user.id, &hash, cx.now)?;
+            let team = cx.store.team_get(user.team_id)?;
+            cx.audit(
+                actor,
+                AuditScope::Team(TeamScope {
+                    org: team.org_id,
+                    team: team.id,
+                }),
+                "user.reset_password",
+                format!("team:{}/user:{}", team.name, user.username.as_str()),
+                json!({ "with_account": account.login }),
+            )?;
+        }
         cx.store.session_delete_others(id, None, cx.now)?;
         cx.audit(
             actor,
             AuditScope::Global,
             "account.set_password",
             format!("account:{}", account.login),
-            json!({}),
+            json!({ "users": users.len() }),
         )
     }
 

@@ -546,6 +546,7 @@ GET/PATCH /me                        # profile
 PUT    /me/password                  # change password (old password required)
 GET/POST/DELETE /me/ssh-keys
 GET/POST/PATCH/DELETE /accounts                  # Accounts (portal logins); system admin. PUT /accounts/{a}/password resets
+                                                 #   the portal password and that of the linked machine accounts alike, ending the account's sessions (v0.33)
 
 # self-registration (when team registration_mode is enabled, §2.7)
 GET    /register/{team}                   # signup page metadata (mode, required fields; v0.30 adds trusted_network)
@@ -558,7 +559,7 @@ GET/POST/PATCH/DELETE /orgs
 GET/POST/PATCH/DELETE /orgs/{org}/teams          # PATCH includes ranges, home_pattern, default_shell
 PUT    /teams/{team}/admins
 GET/POST/PATCH/DELETE /teams/{team}/users        # POST may carry uid/gid; omitted → auto-assign (lowest free in range)
-PUT    /teams/{team}/users/{u}/password          # admin reset
+PUT    /teams/{team}/users/{u}/password          # admin reset: the machine password only, not the linked portal account (no way into somebody's portal login)
 POST   /teams/{team}/users/bulk                 # {action: lock|unlock|delete|link, users: [id…]}, one transaction, all or none; link = bind the account whose login is the username (created if missing, an unused one reclaimed)
 PUT    /teams/{team}/users/{u}/host-groups       # {host_groups: ["docker","sudo"]}, team admin and above (§2.8)
 PUT    /teams/{team}/users/{u}/account           # {login} links an Account, null unlinks

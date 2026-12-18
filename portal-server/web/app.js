@@ -2076,7 +2076,8 @@ async function pageUser(teamId, userId) {
     columns: 1,
     fields: [{ name: 'password', label: tr('新的機器密碼', 'New machine password'), type: 'password', autocomplete: 'new-password' }],
     submitText: tr('重設密碼', 'Reset password'),
-    extra: h('p', { class: 'muted small' }, tr('只改節點上的密碼，不動他的 portal 帳號。', 'Changes only the password on the nodes, not their portal account.')),
+    extra: h('p', { class: 'muted small' }, tr('只改節點上的密碼，不動他的 portal 帳號。要兩邊一起改，請 system admin 在「portal 帳號」頁重設，或請他自己在個人設定改。',
+      'Changes only the password on the nodes, not their portal account. For both at once, the system admin resets it on the "Portal accounts" page, or they change it themselves in their settings.')),
     onSubmit: async (v, form) => {
       await api('PUT', `${base}/password`, { password: v.password });
       form.reset();
@@ -3483,7 +3484,9 @@ async function pageAccounts() {
         },
       }) }, tr('編輯', 'Edit')), ' ',
       h('button', { class: 'small', type: 'button', onclick: () => formDialog({
-        title: tr(`重設 ${a.login} 的 portal 密碼`, `Reset the portal password of ${a.login}`), intro: tr('只改 portal 登入密碼，不動節點上的密碼。', 'Changes only the portal sign-in password, not the password on the nodes.'), columns: 1,
+        title: tr(`重設 ${a.login} 的密碼`, `Reset the password of ${a.login}`),
+        intro: tr('portal 登入密碼和他綁定的節點帳號密碼一起改成這個；節點下一次同步後生效，他現在的登入都會被登出。',
+          'Sets the portal sign-in password and the password of the node accounts linked to it alike; the nodes take it at their next sync, and every session of the account ends.'), columns: 1,
         fields: [{ name: 'password', label: tr('新密碼', 'New password'), type: 'password', autocomplete: 'new-password' }], submitText: tr('重設', 'Reset'),
         onSubmit: async (v) => {
           await api('PUT', `/accounts/${a.id}/password`, { password: v.password });
