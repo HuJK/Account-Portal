@@ -2533,7 +2533,9 @@ function levelPanel({ t, storage, parent, groups, templates, canCreate }) {
   mine.addEventListener('change', () => { state.mine = mine.checked; load(); });
   archived.addEventListener('change', () => { state.archived = archived.checked; load(); });
   const want = creatingFor;
-  const create = canCreate ? h('button', { class: 'primary', type: 'button', onclick: () => {
+  // A project yet to be made could never reach a volume below one that lets nobody else in.
+  const closed = !!(want && want.draft && parent && parent.other_mode === 'none');
+  const create = canCreate && !closed ? h('button', { class: 'primary', type: 'button', onclick: () => {
     const place = { storage, volume: parent };
     const done = (path) => { creatingFor = null; go(path); };
     if (want && want.draft) return draftVolumeDialog(want.draft, place, templates, () => done(`/drafts/${want.draft.id}`));
@@ -2545,7 +2547,9 @@ function levelPanel({ t, storage, parent, groups, templates, canCreate }) {
   } }, want && want.draft ? tr('規劃在這裡', 'Plan it here') : tr('在這裡建立', 'Create here')) : null;
   load();
   return panel(parent ? tr('下層', 'Below') : tr('第一層', 'Top level'), { flush: true, actions: create,
-    sub: canCreate ? null : tr('這一層沒有開放你建立；往下找有開放的分類', 'Creating is not open to you at this level; look further down for a category that is') },
+    sub: closed && canCreate ? tr('這個存放區不讓其他人進入（其他人：無），專案成員會進不去，不能把專案的存放區規劃在這裡；請換個位置，或先把它的「其他人」改成唯讀',
+      'This volume lets nobody else in (others: none), so the project\'s members could not reach a volume below it; plan it elsewhere, or let others read it first')
+      : canCreate ? null : tr('這一層沒有開放你建立；往下找有開放的分類', 'Creating is not open to you at this level; look further down for a category that is') },
     h('div', { class: 'toolbar' }, search,
       h('label', { class: 'check small' }, mine, h('span', null, tr('只看我的專案', 'My projects only'))),
       h('label', { class: 'check small' }, archived, h('span', null, tr('含已封存', 'With archived'))), count),
@@ -2985,6 +2989,8 @@ const PROBLEM = {
   parent_gone: tr('上層的存放區已經不在了', 'the volume above is gone'),
   parent_archived: tr('上層的存放區已經封存', 'the volume above is archived'),
   not_allowed: tr('這個位置不能再建立存放區', 'volumes may no longer be created there'),
+  closed_above: tr('上層存放區不讓其他人進入（其他人：無），專案成員會進不去；請換個位置，或請上層的管理者把「其他人」改成唯讀',
+    'the volume above lets nobody else in (others: none), so the project could not reach it; plan it elsewhere, or ask whoever manages the volume above to let others read it'),
   volume_name_invalid: tr('名稱不能用', 'the name cannot be used'),
   volume_taken: tr('這個位置已經有同名的存放區', 'a volume of that name is there already'),
   volume_twice: tr('同一個位置規劃了兩次', 'planned twice'),

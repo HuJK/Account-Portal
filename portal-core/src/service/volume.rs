@@ -732,9 +732,12 @@ impl VolumeService {
         Ok((volume, storage))
     }
 
-    /// Whether `actor` could create a volume called `name` at `place` of `team` right now,
-    /// short of the group it is to belong to: how a draft's volumes are checked (DESIGN
-    /// §2.9). The path it would get, or what is in the way as a code and a message.
+    /// Whether `actor` could create a volume called `name` at `place` of `team` right now
+    /// for a project that does not exist yet: how a draft's volumes are checked (DESIGN
+    /// §2.9). Such a project is neither the group of the volume above nor anybody's user
+    /// group, so below a volume others cannot enter it could never be reached
+    /// ([`Self::check_reachable`]). The path it would get, or what is in the way as a code
+    /// and a message.
     pub fn precheck(
         cx: &Cx<'_>,
         actor: &Actor,
@@ -768,6 +771,15 @@ impl VolumeService {
             return Err((
                 "not_allowed",
                 format!("volumes may not be created in {}:/{}", spot.storage.name, spot.path),
+            ));
+        }
+        if spot.group.is_some() && spot.other_mode == OtherMode::None {
+            return Err((
+                "closed_above",
+                format!(
+                    "{}:/{} lets nobody else in (other_mode none), so the project could not reach a volume below it: plan it somewhere else, or let others read it first",
+                    spot.storage.name, spot.path
+                ),
             ));
         }
         let path = volume_path(&spot.path, name).map_err(|e| ("volume_name_invalid", e.to_string()))?;

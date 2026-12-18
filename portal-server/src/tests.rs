@@ -4940,10 +4940,43 @@ async fn roles_and_group_approval() {
         .ok();
     assert_eq!(t.get(&tw, &bob_s).await.ok().body["problems"], json!([]));
     t.post(&format!("{tw}/submit"), &bob_s, json!({})).await.ok();
-    assert_eq!(
-        t.post(&format!("{tw}/approve"), &rev, json!({})).await.ok().body["name"],
-        "asked-too"
-    );
+    let too = t.post(&format!("{tw}/approve"), &rev, json!({})).await.ok();
+    assert_eq!(too.body["name"], "asked-too");
+
+    // a project yet to be made is neither the group of the volume above nor a user group:
+    // below a volume that lets nobody else in, it is refused when planned, and a place
+    // that closes later is a problem before anybody approves
+    let mine = t
+        .volume(&tree.code, &bob_s, json!({ "name": "mine", "group": too.id() }))
+        .await;
+    let next = t.post(&drafts, &bob_s, json!({ "name": "next" })).await.is(201).id();
+    let nd = format!("/api/v1/drafts/{next}");
+    t.post(
+        &format!("{nd}/volumes"),
+        &bob_s,
+        json!({ "parent": mine, "name": "early" }),
+    )
+    .await
+    .ok();
+    t.patch(
+        &format!("/api/v1/volumes/{mine}"),
+        &bob_s,
+        json!({ "other_mode": "none" }),
+    )
+    .await
+    .ok();
+    let r = t
+        .post(
+            &format!("{nd}/volumes"),
+            &bob_s,
+            json!({ "parent": mine, "name": "late" }),
+        )
+        .await
+        .is(409);
+    assert!(r.body["error"].as_str().unwrap().contains("lets nobody else in"));
+    let seen = t.get(&nd, &bob_s).await.ok().body;
+    assert_eq!(seen["problems"][0]["code"], "closed_above");
+    t.post(&format!("{nd}/submit"), &bob_s, json!({})).await.is(409);
 
     // a draft is its owner's to throw away
     let gone = t.post(&drafts, &bob_s, json!({ "name": "gone" })).await.is(201).id();

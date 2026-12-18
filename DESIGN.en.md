@@ -268,6 +268,7 @@ A project is made in two steps (since v0.25): first a **draft**, then it is **cr
 - **Planning a volume is checked once already**:
   - the place exists and is not archived;
   - the draft's owner may create there (by the place's "may create below");
+  - the volume above lets others in ("others" is not "none"). A new project is neither the group of the volume above nor anybody's user group, so below a volume that lets nobody else in its members could not get in (reachability, §10.2): this is refused when it is planned, not when it is approved;
   - no volume of that name is there yet, and the same draft does not plan it twice.
 - **Creating or submitting**:
   - where the team does not review new projects (`teams.group_approval`), or the owner has `groups.manage`: the owner presses "Create";
@@ -276,7 +277,7 @@ A project is made in two steps (since v0.25): first a **draft**, then it is **cr
 - **Everything is checked again when it is applied**. Anything in the way stops all of it (one transaction), and the problems are listed:
   - a group already has the name;
   - a volume of that name is at the place already, or the volume above is gone or archived;
-  - the place no longer lets one create there;
+  - the place no longer lets one create there, or the volume above no longer lets others in;
   - the owner owns or is in as many groups as allowed;
   - the account that drafted it is gone.
 - **Two drafts wanting the same name or place**: once the first is approved and made, approving the second is stopped. Whoever decides may mend the draft (another id, another volume name, drop a volume) or send it back for whoever asked to change.
@@ -289,7 +290,7 @@ A project is made in two steps (since v0.25): first a **draft**, then it is **cr
 - **Sent back**: with a reason, which whoever asked sees on the draft's page, on the overview and in a notification; they may change it and submit it again. Whoever decides may also approve a draft that was sent back.
 - **Deleting**: the owner may delete their draft at any time, and so may whoever has `groups.manage`.
 - **One page** (v0.27): a draft and a project have the same page, so it looks the same before and after it is made: the project's settings (a form of the fields one may change, the rest as facts), its members (the owner first), its volumes, and a row of actions at the top. A draft shows the volumes it plans and their state; what only a made project has (gid, usage and quotas, GPUs, project group admins) shows on a project only.
-- **Where volumes go** (v0.27): planning a draft's volume and creating a project's go the same way: to the volume browser, opening the category it belongs in level by level, and pressing "Plan it here" or "Create here" at that level; then back to the draft's or the project's page. One level is shown at a time, so nothing grows into a long list as projects are added; whether one may create at a level follows that level's "may create below".
+- **Where volumes go** (v0.27): planning a draft's volume and creating a project's go the same way: to the volume browser, opening the category it belongs in level by level, and pressing "Plan it here" or "Create here" at that level; then back to the draft's or the project's page. One level is shown at a time, so nothing grows into a long list as projects are added; whether one may create at a level follows that level's "may create below". Planning a draft, a volume that lets nobody else in shows no "Plan it here", only why.
 - **Who sees a draft**: its owner, whoever has `groups.manage`, and, once submitted, whoever has `groups.approve`. For anybody else it answers 404.
 - **How many**: at most 20 drafts per person in a team, 50 volumes per draft.
 - **Making a group directly**: in a team that reviews new projects, `POST /teams/{team}/groups` is for `groups.manage` only, and so is a project group made on the spot with a volume (`new_group`).

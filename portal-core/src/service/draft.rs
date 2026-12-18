@@ -51,8 +51,8 @@ pub struct Problem {
     /// The planned volume it is about; `None`: the project itself.
     pub volume: Option<i64>,
     /// `name_invalid`, `name_taken`, `owner_limit`, `drafter_gone`, `storage_gone`,
-    /// `parent_gone`, `parent_archived`, `not_allowed`, `volume_name_invalid`,
-    /// `volume_taken`, `volume_twice`.
+    /// `parent_gone`, `parent_archived`, `not_allowed`, `closed_above`,
+    /// `volume_name_invalid`, `volume_taken`, `volume_twice`.
     pub code: &'static str,
     pub detail: String,
 }
@@ -367,7 +367,7 @@ impl DraftService {
 
     /// What keeps the draft from becoming a project right now. Nothing is reserved while it
     /// is a draft, so this can change by itself: somebody takes the name, a volume above is
-    /// archived or removed, a place stops letting others create in it.
+    /// archived or removed, a place stops letting others create in it or enter it.
     pub fn problems(cx: &Cx<'_>, d: &Draft) -> Result<Vec<Problem>> {
         let mut out = Vec::new();
         let mut say =
