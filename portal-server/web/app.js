@@ -4524,7 +4524,8 @@ async function planDialog({ group, t, plan = null, pre = {} }) {
   const nodes = r.nodes;
   if (!nodes.length) return toast(tr('沒有你看得到的伺服器', 'There is no server you may see'), 'error');
   const approver = can(t, 'gpus.approve');
-  const now = Math.ceil(Date.now() / 1000 / 600) * 600;
+  // Now, to the minute the form shows; the server takes a start up to 10 minutes back as now.
+  const now = Math.floor(Date.now() / 1000 / 60) * 60;
   const started = !!plan && plan.state === 'active';
   const servers = new Set(plan ? plan.servers.map((s) => s.id) : pre.servers || []);
   const gpus = new Set(plan ? plan.gpus.map((x) => x.id) : pre.gpus || []);
@@ -4545,18 +4546,42 @@ async function planDialog({ group, t, plan = null, pre = {} }) {
     const v = form ? readForm(form, fields) : { start: fields[1].value, end: fields[2].value };
     return [v.start ? fromLocal(v.start) : now, v.end ? fromLocal(v.end) : FAR];
   };
+  // Every server one may see; ticked = logging in. A ticked server unfolds its GPUs, and may be
+  // folded again; none of them ticked is logging in only.
   const rows = nodes.map((n) => {
     const box = h('input', { type: 'checkbox', name: 'server', value: n.id, checked: servers.has(n.id) });
     const present = n.gpus.filter((x) => x.present);
     const boxes = present.map((x) => h('input', { type: 'checkbox', name: 'gpu', value: x.id, checked: gpus.has(x.id) }));
-    box.addEventListener('change', () => { if (!box.checked) for (const b of boxes) b.checked = false; showOverlaps(); });
-    for (const b of boxes) b.addEventListener('change', () => { if (b.checked) box.checked = true; showOverlaps(); });
     const holders = present.map(() => h('span', { class: 'muted' }));
+    const list = present.length ? h('div', { class: 'plan-gpus', hidden: !boxes.some((b) => b.checked) },
+      present.map((x, i) => h('label', { class: 'check' }, boxes[i],
+        h('span', null, `GPU ${x.index}`, h('small', null, [x.model, x.identity ? identName(x.identity) : null].filter(Boolean).join(' · '), h('br'), holders[i]))))) : null;
+    const summary = h('span', { class: 'muted small' });
+    const toggle = list ? h('button', { class: 'small', type: 'button', onclick: () => { list.hidden = !list.hidden; draw(); } }) : null;
+    const draw = () => {
+      const picked = present.filter((_, i) => boxes[i].checked);
+      summary.textContent = !box.checked ? '' : picked.length ? ` · ${gpuWhat(picked)}` : tr(' · 只登入', ' · log in only');
+      if (toggle) {
+        toggle.hidden = !box.checked;
+        toggle.textContent = list.hidden ? tr(`選 GPU（${present.length} 張）▸`, `Pick GPUs (${present.length}) ▸`) : tr('收合 ▾', 'Fold ▾');
+        toggle.setAttribute('aria-expanded', String(!list.hidden));
+      }
+    };
+    box.addEventListener('change', () => {
+      if (!box.checked) for (const b of boxes) b.checked = false;
+      if (list) list.hidden = !box.checked;
+      draw();
+      showOverlaps();
+    });
+    for (const b of boxes) b.addEventListener('change', () => { if (b.checked) box.checked = true; draw(); showOverlaps(); });
+    draw();
     return { n, present, holders, el: h('div', { class: 'plan-server' },
-      h('label', { class: 'check' }, box, h('span', null, h('strong', null, n.hostname), n.identity ? [' ', identBadge(n.identity)] : null,
-        h('small', null, present.length ? tr('只勾伺服器 = 只登入；勾 GPU 會一併勾伺服器', 'The server alone: logging in only; a GPU brings its server') : tr('沒有 GPU：只能登入', 'No GPUs: logging in only')))),
-      present.length ? h('div', { class: 'plan-gpus' }, present.map((x, i) => h('label', { class: 'check' }, boxes[i],
-        h('span', null, `GPU ${x.index}`, h('small', null, [x.model, x.identity ? identName(x.identity) : null].filter(Boolean).join(' · '), h('br'), holders[i]))))) : null) };
+      h('div', { class: 'plan-server-head' },
+        h('label', { class: 'check' }, box, h('span', null, h('strong', null, n.hostname), summary, n.identity ? [' ', identBadge(n.identity)] : null,
+          h('small', null, present.length ? tr(`${present.length} 張 GPU；勾選 = 能登入，展開後可以再勾 GPU`, `${present.length} GPUs; ticked = logging in, unfold to pick GPUs too`)
+            : tr('沒有 GPU：勾選 = 能登入', 'No GPUs: ticked = logging in')))),
+        toggle),
+      list) };
   });
   const showOverlaps = () => {
     const [from, until] = window_();
@@ -4598,7 +4623,7 @@ async function planDialog({ group, t, plan = null, pre = {} }) {
   let dlg;
   form = makeForm({
     fields, submitText: plan ? tr('儲存', 'Save') : approver ? tr('分配', 'Allocate') : tr('送出申請', 'Send'),
-    extra: h('div', { class: 'stack' }, h('div', { class: 'field wide' }, h('span', null, tr('伺服器與 GPU', 'Servers and GPUs')), ...rows.map((x) => x.el)), preview),
+    extra: h('div', { class: 'stack' }, h('div', { class: 'field wide' }, h('span', null, tr('伺服器（勾選 = 能登入）與 GPU', 'Servers (ticked = logging in) and GPUs')), ...rows.map((x) => x.el)), preview),
     cancel: h('button', { type: 'button', onclick: () => dlg.close() }, tr('取消', 'Cancel')),
     onSubmit: async (v, f) => {
       const servers_ = [...f.querySelectorAll('input[name=server]:checked')].map((x) => Number(x.value));
