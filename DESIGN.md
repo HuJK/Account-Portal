@@ -299,9 +299,16 @@ GET    /teams/{team}                             # 多了 project_notes
 
 - **待辦**（有權決定的人才看得到：team admin、審核員）：等待審核的註冊申請與專案草稿（v0.25 起是草稿，§2.9）。不另外存一份，每次從申請本身算出來，所以任何一位審核的人決定之後，所有人的待辦都一起消失。專案草稿可以直接在待辦頁同意（可改容量上限）或退回，也可以打開草稿頁看規劃的存放區與問題；註冊申請連到 team 的「註冊審核」分頁，在那裡可以改帳號名稱與 uid。
 - **通知**（每個 portal 帳號一份，存在 `notifications`）：我的註冊被同意或退回（附原因）；我提交的專案草稿被同意（審核時改了容量會註明，連到建好的群組）或退回（附原因，連到草稿）；我被加進或移出某個專案群組（註明是誰）；我要求的 NAS 工作（改名、刪除、封存、還原、永久刪除、匯入、修正權限）完成、失敗或取消。自動排的「計算大小」不通知。
+- **有東西等著審核時，通知能審的人**（v0.33）：註冊申請（`registration.asked`）、送審的專案草稿（`group.asked`）、身分申請（`identity.asked`）、沒有自動核准的 GPU 計畫或變更（`gpu.asked`，只給看得到整個計畫的人）。對象和待辦用同一套權限檢查（每個帳號照它的權限算一次），申請人自己不通知。
 - **不通知自己做的事**：例如審核的人不會收到自己退回的通知。
 - 每則有已讀／未讀；點了就標為已讀並前往相關頁面，也可以全部標為已讀。每個帳號只保留最近 200 則。
-- 通知只在網頁內，還沒有寄 email（帳號已經有 email 欄位，之後可以接上）。
+- **瀏覽器通知**（v0.33，Web Push）：通知頁的「開啟瀏覽器通知」讓這個瀏覽器跳出新的通知，沒開著 portal、在外網也收得到。每個瀏覽器分別開啟（每個帳號最多 10 個）。
+  - 訊息經過瀏覽器廠商的推播服務（Chrome 是 Google、Firefox 是 Mozilla、Safari 是 Apple、Edge 是 Microsoft）送到瀏覽器，所以瀏覽器不必連得到 portal：用內網的 `sso-in` 開啟的，在外網一樣收得到。內容用瀏覽器的金鑰加密（RFC 8291），推播服務讀不到；server 用自己的金鑰（VAPID，RFC 8292，第一次啟動時產生，存在 `push_key`）簽章。
+  - **點通知**開 `PORTAL_PUBLIC_URL`（公網名稱）的對應頁面；沒設的話開瀏覽器開啟通知時的網址。在外網只能看到「請從內網登入」，通知的內容本身已經說了是什麼事。
+  - server 每 3 秒把還沒送的通知送出（`notifications.pushed_at`），沒有瀏覽器的帳號直接略過；超過一小時的不再送。推播服務說瀏覽器已經不在（404、410）就刪掉，連續失敗 20 次也刪掉。
+  - server 只送到這幾家的推播服務（`fcm.googleapis.com`、`*.notify.windows.com`、`*.push.services.mozilla.com`、`*.push.apple.com`），別的網址不收，免得被拿來從 server 打內網。
+  - 瀏覽器端是 `/sw.js`（service worker）；通知文字和網頁共用 `/assets/notice.js`，照開啟時的語言寫。需要 HTTPS 的正式憑證：用 IP 位址連線時不能開；iPhone 要先把網站加到主畫面。
+- 還沒有寄 email（帳號已經有 email 欄位，之後可以接上）。
 - **身分與 GPU**（v0.27）：身分申請進那個身分的 admin 的待辦；伺服器與 GPU 的申請進有 `gpus.approve`、而且看得到整筆的人的待辦，並列出重疊（§11.4）。`/me/todo` 的 kind 多了 `identity` 與 `gpu`。
 
 ```
@@ -309,6 +316,10 @@ GET  /me/badges                                   # {unread, todo}：側邊欄�
 GET  /me/todo                                     # {items: [{kind: registration|group, team, id, name, by, at, detail, link}]}
 GET  /me/notifications?limit=50&before=<id>      # {unread, items: [{id, kind, data, link, created_at, read}]}，新的在前
 POST /me/notifications/read                       # {ids?}：不給 ids 就是全部；回 {unread}
+GET  /push/key                                    # {key}：server 的 VAPID 公鑰（base64url），給瀏覽器訂閱用
+PUT  /me/push                                     # {endpoint, keys: {p256dh, auth}, lang?: zh|en, origin?}：這個瀏覽器開啟通知
+DELETE /me/push                                   # {endpoint}：關閉
+GET  /sw.js、/assets/notice.js                    # service worker 與通知文字；和首頁一樣，外網也拿得到
 ```
 
 ### 2.11 身分（v0.27）

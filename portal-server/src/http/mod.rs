@@ -58,6 +58,9 @@ pub struct Settings {
     /// Where signing in is allowed; elsewhere only the registration form is open (§8).
     /// `None`: everywhere.
     pub trusted: Option<Networks>,
+    /// `https://portal.example.edu`: where a browser notification leads (§2.10). `None`:
+    /// where the page was when the browser was allowed.
+    pub public_url: Option<String>,
 }
 
 impl Settings {
@@ -328,6 +331,11 @@ fn management() -> Router<AppRef> {
         .route("/me/ssh-keys/{key}", axum::routing::delete(admin::me_key_delete))
         .route("/me/volumes", get(storage::my_volumes))
         .route("/me/notifications", get(notices::list))
+        .route("/push/key", get(notices::push_key))
+        .route(
+            "/me/push",
+            put(notices::push_subscribe).delete(notices::push_unsubscribe),
+        )
         .route("/me/notifications/read", post(notices::read))
         .route("/me/todo", get(notices::todo))
         .route("/me/badges", get(notices::badges))

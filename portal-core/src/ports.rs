@@ -308,6 +308,22 @@ pub trait Store {
     /// Newest first; `before`: only those with a smaller id.
     fn notifications(&self, account: AccountId, limit: usize, before: Option<i64>) -> Result<Vec<Notification>>;
     fn notifications_unread(&self, account: AccountId) -> Result<u64>;
+    // ---- browser notifications (Web Push, DESIGN §2.10) ---------------------------------
+    /// The server's VAPID key (PKCS#8), once made.
+    fn push_key(&self) -> Result<Option<Vec<u8>>>;
+    fn push_key_set(&mut self, pkcs8: &[u8]) -> Result<()>;
+    /// Adds the browser, or replaces what is known of it (by endpoint); an account keeps
+    /// its newest `keep`.
+    fn push_subscribe(&mut self, s: &PushSubscription, now: i64, keep: usize) -> Result<()>;
+    fn push_unsubscribe(&mut self, account: AccountId, endpoint: &str) -> Result<()>;
+    fn push_subscriptions(&self, account: AccountId) -> Result<Vec<PushSubscription>>;
+    /// A browser the push service no longer knows, or that failed `give_up` times in a row,
+    /// goes; one that worked starts counting again.
+    fn push_result(&mut self, endpoint: &str, ok: bool, gone: bool, give_up: u32) -> Result<()>;
+    /// Notifications not sent to browsers yet, oldest first, with their account. Those of
+    /// accounts without a browser, and those older than `stale`, are marked sent instead.
+    fn push_pending(&mut self, now: i64, stale: i64, limit: usize) -> Result<Vec<(AccountId, Notification)>>;
+    fn push_sent(&mut self, id: i64, now: i64) -> Result<()>;
     // ---- project drafts (DESIGN §2.9) ----------------------------------------------------
     fn draft_insert(&mut self, d: &Draft) -> Result<DraftId>;
     fn draft_get(&self, id: DraftId) -> Result<Draft>;

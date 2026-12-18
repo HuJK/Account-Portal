@@ -24,3 +24,5 @@ libc = "0.2"
 # which keeps the agent a static binary that runs on every node whatever its glibc.
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Web Push (the server): ECDH, HKDF, AES-GCM and ECDSA on P-256, from the ring rustls uses already.
+ring = "0.17"

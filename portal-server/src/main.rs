@@ -4,6 +4,7 @@ mod crypt;
 mod db;
 mod http;
 mod limiter;
+mod push;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -33,6 +34,8 @@ environment:
                             else gets only the registration form (default: every address)
   PORTAL_DOWNLOADS          directory with portal-agent, portal_nfs.tar.gz and ca.pem for node installs
                             (default /usr/local/share/account-portal)
+  PORTAL_PUBLIC_URL         where a browser notification leads, e.g. https://portal.example.edu
+                            (default: wherever the page was when the browser was allowed)
   PORTAL_INSECURE_COOKIES=1 session cookie without Secure, for plain-HTTP testing only";
 
 fn flag(name: &str) -> bool {
@@ -50,6 +53,10 @@ fn app(db_path: &str) -> Result<http::AppRef> {
             secure_cookies: !flag("PORTAL_INSECURE_COOKIES"),
             trust_proxy: flag("PORTAL_TRUST_PROXY"),
             trusted,
+            public_url: std::env::var("PORTAL_PUBLIC_URL")
+                .ok()
+                .map(|u| u.trim().trim_end_matches('/').to_string())
+                .filter(|u| !u.is_empty()),
         },
     ))
 }
@@ -118,6 +125,7 @@ async fn serve(db_path: &str) -> Result<()> {
         }
     }
     tokio::spawn(reminders(app.clone()));
+    tokio::spawn(push::run(app.clone()));
     let service = http::router(app).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, service).await?;
     Ok(())

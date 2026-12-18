@@ -82,6 +82,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0029_everyone_special.sql"),
     ),
     ("0030_plans", include_str!("../migrations/0030_plans.sql")),
+    ("0031_web_push", include_str!("../migrations/0031_web_push.sql")),
 ];
 
 /// Read connections kept around; more are opened on demand and dropped afterwards.

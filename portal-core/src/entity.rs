@@ -577,6 +577,22 @@ pub struct Notification {
     pub read_at: Option<i64>,
 }
 
+/// A browser a person allowed to show their notifications (Web Push, DESIGN §2.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushSubscription {
+    pub account: AccountId,
+    /// The push service's URL for this browser.
+    pub endpoint: String,
+    /// The browser's P-256 public key, uncompressed (65 octets).
+    pub p256dh: Vec<u8>,
+    /// Its authentication secret (16 octets).
+    pub auth: Vec<u8>,
+    /// `zh` or `en`: what the notification is written in.
+    pub lang: String,
+    /// Where the page was when it was allowed (`https://host`).
+    pub origin: String,
+}
+
 // ---- identities (DESIGN §2.11) -----------------------------------------------------------
 
 #[derive(Debug, Clone)]

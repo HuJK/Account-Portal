@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::authz::{authorize, Action, Actor};
 use crate::entity::*;
-use crate::error::Result;
+use crate::error::{invalid, DomainError, Result};
 
 use super::Cx;
 
@@ -49,7 +49,77 @@ pub struct TodoItem {
 
 pub struct NoticeService;
 
+/// Browsers an account keeps for its notifications; the oldest goes.
+pub const PUSH_KEEP: usize = 10;
+
+/// The push services of the browsers' makers (Chrome, Edge, Firefox, Safari): the server
+/// sends to these and nowhere else, so a made-up endpoint cannot point it inside the network.
+const PUSH_SERVICES: [&str; 4] = [
+    "fcm.googleapis.com",
+    "notify.windows.com",
+    "push.services.mozilla.com",
+    "push.apple.com",
+];
+
 impl NoticeService {
+    /// The asker's browser shows their notifications from now on (Web Push, DESIGN §2.10):
+    /// `p256dh` and `auth` are the browser's keys, `origin` where the page is.
+    pub fn subscribe(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        endpoint: &str,
+        p256dh: &[u8],
+        auth: &[u8],
+        lang: &str,
+        origin: &str,
+    ) -> Result<()> {
+        let account = actor.account_id.ok_or(DomainError::Unauthenticated)?;
+        let host = endpoint
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split(['/', '?', ':']).next())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let known = PUSH_SERVICES
+            .iter()
+            .any(|s| host == *s || host.ends_with(&format!(".{s}")));
+        if !known || endpoint.len() > 2048 || endpoint.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return invalid("the endpoint is not one of a browser's push service");
+        }
+        if p256dh.len() != 65 || p256dh[0] != 4 || auth.len() != 16 {
+            return invalid("these are not a browser's push keys");
+        }
+        if !["zh", "en"].contains(&lang) {
+            return invalid("the language is zh or en");
+        }
+        // scheme://host[:port] and nothing after it; plain http only for a local test.
+        let host = origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://localhost").map(|_| "localhost"));
+        let origin_ok = origin.is_empty()
+            || (origin.len() <= 200 && host.is_some_and(|h| !h.is_empty() && !h.contains(['/', '#', '?', ' ', '@'])));
+        if !origin_ok {
+            return invalid("the origin is not a page's");
+        }
+        cx.store.push_subscribe(
+            &PushSubscription {
+                account,
+                endpoint: endpoint.to_string(),
+                p256dh: p256dh.to_vec(),
+                auth: auth.to_vec(),
+                lang: lang.to_string(),
+                origin: origin.trim_end_matches('/').to_string(),
+            },
+            cx.now,
+            PUSH_KEEP,
+        )
+    }
+
+    /// The asker's browser stops showing their notifications.
+    pub fn unsubscribe(cx: &mut Cx<'_>, actor: &Actor, endpoint: &str) -> Result<()> {
+        let account = actor.account_id.ok_or(DomainError::Unauthenticated)?;
+        cx.store.push_unsubscribe(account, endpoint)
+    }
+
     /// Tells everybody who may decide something that now waits: every account `may` lets
     /// through, by the same checks as the to-do list, but not `asker`.
     pub fn tell_deciders(

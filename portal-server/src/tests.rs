@@ -63,6 +63,7 @@ impl T {
             secure_cookies: true,
             trust_proxy: false,
             trusted: None,
+            public_url: None,
         };
         Self::with_settings(db, settings).await
     }
@@ -179,6 +180,9 @@ impl T {
     }
     async fn delete(&self, path: &str, token: &str) -> Reply {
         self.call("DELETE", path, token, Value::Null).await
+    }
+    async fn delete_json(&self, path: &str, token: &str, body: Value) -> Reply {
+        self.call("DELETE", path, token, body).await
     }
 
     async fn login(&self, login: &str, password: &str) -> String {
@@ -2903,6 +2907,7 @@ async fn outside_the_trusted_networks_only_registration() {
         secure_cookies: true,
         trust_proxy: true,
         trusted: Networks::parse("10.0.0.0/8").unwrap(),
+        public_url: None,
     };
     let t = T::with_settings(Db::memory(), settings).await;
     let (_, team) = t.team().await;
@@ -6720,6 +6725,148 @@ async fn plans_for_logging_in() {
         .is(204);
     assert_eq!(only().await, json!(["alice"]));
     assert_eq!(you("alice").await["login"], true);
+}
+
+/// Browser notifications (DESIGN §2.10): a browser is allowed with the server's key; the
+/// notifications of its account, and only of accounts with a browser, wait to be sent to it.
+#[tokio::test]
+async fn browser_notifications() {
+    use ring::agreement;
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice) = t.member(team, "alice").await;
+    let (_, bob) = t.member(team, "bob").await;
+    let key = t.get("/api/v1/push/key", &alice).await.ok().body["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(crate::push::unb64url(&key).unwrap().len(), 65);
+    assert_eq!(
+        t.get("/api/v1/push/key", &bob).await.ok().body["key"],
+        key,
+        "one key for all"
+    );
+    t.get("/api/v1/push/key", "").await.is(401);
+
+    let rng = ring::rand::SystemRandom::new();
+    let browser = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).unwrap();
+    let p256dh = crate::push::b64url(browser.compute_public_key().unwrap().as_ref());
+    let auth = crate::push::b64url(&[9u8; 16]);
+    let sub = |endpoint: &str, p: &str, lang: &str| {
+        json!({ "endpoint": endpoint, "keys": { "p256dh": p, "auth": auth }, "lang": lang,
+                "origin": "https://portal.example.edu", "expirationTime": null })
+    };
+    let endpoint = "https://fcm.googleapis.com/fcm/send/abc:def";
+    // only a browser maker's push service: nothing inside the network
+    for bad in [
+        "https://10.0.0.10/push",
+        "http://fcm.googleapis.com/x",
+        "https://fcm.googleapis.com.example.edu/x",
+    ] {
+        t.put("/api/v1/me/push", &alice, sub(bad, &p256dh, "zh")).await.is(422);
+    }
+    t.put("/api/v1/me/push", &alice, sub(endpoint, &auth, "zh"))
+        .await
+        .is(422);
+    t.put("/api/v1/me/push", &alice, sub(endpoint, &p256dh, "fr"))
+        .await
+        .is(422);
+    t.put("/api/v1/me/push", &alice, sub(endpoint, &p256dh, "en"))
+        .await
+        .is(204);
+    t.put("/api/v1/me/push", &alice, sub(endpoint, &p256dh, "zh"))
+        .await
+        .is(204);
+    let account = |name: &'static str| {
+        let t = &t;
+        async move {
+            t.get("/api/v1/accounts", &t.root)
+                .await
+                .ok()
+                .body
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["login"] == name)
+                .unwrap()["id"]
+                .as_i64()
+                .unwrap()
+        }
+    };
+    let alice_id = portal_core::entity::AccountId(account("alice").await);
+    let subs = t
+        .app
+        .read(move |cx| cx.store.push_subscriptions(alice_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        (subs.len(), subs[0].lang.as_str(), subs[0].origin.as_str()),
+        (1, "zh", "https://portal.example.edu")
+    );
+
+    // something for both: alice's waits for her browser, bob's (no browser) does not
+    let proj = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &t.root,
+            json!({ "name": "proj" }),
+        )
+        .await
+        .ok()
+        .id();
+    t.put(
+        &format!("/api/v1/groups/{proj}/members"),
+        &t.root,
+        json!({ "users": ["alice", "bob"] }),
+    )
+    .await
+    .ok();
+    let pending = t.app.write(|cx| cx.store.push_pending(cx.now, 3600, 50)).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!((pending[0].0, pending[0].1.kind.as_str()), (alice_id, "member.added"));
+    let id = pending[0].1.id;
+    t.app.write(move |cx| cx.store.push_sent(id, cx.now)).await.unwrap();
+    assert!(t
+        .app
+        .write(|cx| cx.store.push_pending(cx.now, 3600, 50))
+        .await
+        .unwrap()
+        .is_empty());
+
+    // a push service that forgot the browser drops it; so does turning it off
+    t.app
+        .write(move |cx| cx.store.push_result(endpoint, false, false, 20))
+        .await
+        .unwrap();
+    assert_eq!(
+        t.app
+            .read(move |cx| cx.store.push_subscriptions(alice_id))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    t.delete_json("/api/v1/me/push", &bob, json!({ "endpoint": endpoint }))
+        .await
+        .is(204);
+    assert_eq!(
+        t.app
+            .read(move |cx| cx.store.push_subscriptions(alice_id))
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "only one's own"
+    );
+    t.delete_json("/api/v1/me/push", &alice, json!({ "endpoint": endpoint }))
+        .await
+        .is(204);
+    assert!(t
+        .app
+        .read(move |cx| cx.store.push_subscriptions(alice_id))
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 /// A plan may have several servers, and GPUs on any of them: a GPU's server comes with it, and

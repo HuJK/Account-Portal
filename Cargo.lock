@@ -468,12 +468,15 @@ dependencies = [
  "http-body-util",
  "portal-core",
  "portal-types",
+ "ring",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
  "tower",
+ "ureq",
 ]
 
 [[package]]

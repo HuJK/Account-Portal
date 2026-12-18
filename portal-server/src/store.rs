@@ -1362,6 +1362,110 @@ impl Store for SqliteStore<'_> {
             },
         )
     }
+    fn push_key(&self) -> Result<Option<Vec<u8>>> {
+        self.one("SELECT pkcs8 FROM push_key WHERE id = 1", [], |r| r.get(0))
+            .optional()
+            .map_err(db)
+    }
+    fn push_key_set(&mut self, pkcs8: &[u8]) -> Result<()> {
+        self.exec("INSERT OR REPLACE INTO push_key (id, pkcs8) VALUES (1, ?1)", [pkcs8])?;
+        Ok(())
+    }
+    fn push_subscribe(&mut self, s: &PushSubscription, now: i64, keep: usize) -> Result<()> {
+        self.exec(
+            "INSERT INTO push_subscriptions (account_id, endpoint, p256dh, auth, lang, origin, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (endpoint) DO UPDATE SET \
+             account_id = excluded.account_id, p256dh = excluded.p256dh, auth = excluded.auth, \
+             lang = excluded.lang, origin = excluded.origin, failures = 0",
+            params![s.account.0, s.endpoint, s.p256dh, s.auth, s.lang, s.origin, now],
+        )?;
+        self.exec(
+            "DELETE FROM push_subscriptions WHERE account_id = ?1 AND id NOT IN \
+             (SELECT id FROM push_subscriptions WHERE account_id = ?1 ORDER BY id DESC LIMIT ?2)",
+            params![s.account.0, keep as i64],
+        )?;
+        Ok(())
+    }
+    fn push_unsubscribe(&mut self, account: AccountId, endpoint: &str) -> Result<()> {
+        self.exec(
+            "DELETE FROM push_subscriptions WHERE account_id = ?1 AND endpoint = ?2",
+            params![account.0, endpoint],
+        )?;
+        Ok(())
+    }
+    fn push_subscriptions(&self, account: AccountId) -> Result<Vec<PushSubscription>> {
+        self.rows(
+            "SELECT account_id, endpoint, p256dh, auth, lang, origin FROM push_subscriptions \
+             WHERE account_id = ?1 ORDER BY id",
+            [account.0],
+            |r| {
+                Ok(PushSubscription {
+                    account: AccountId(r.get(0)?),
+                    endpoint: r.get(1)?,
+                    p256dh: r.get(2)?,
+                    auth: r.get(3)?,
+                    lang: r.get(4)?,
+                    origin: r.get(5)?,
+                })
+            },
+        )
+    }
+    fn push_result(&mut self, endpoint: &str, ok: bool, gone: bool, give_up: u32) -> Result<()> {
+        if gone {
+            self.exec("DELETE FROM push_subscriptions WHERE endpoint = ?1", [endpoint])?;
+            return Ok(());
+        }
+        if ok {
+            self.exec(
+                "UPDATE push_subscriptions SET failures = 0 WHERE endpoint = ?1",
+                [endpoint],
+            )?;
+            return Ok(());
+        }
+        self.exec(
+            "UPDATE push_subscriptions SET failures = failures + 1 WHERE endpoint = ?1",
+            [endpoint],
+        )?;
+        self.exec(
+            "DELETE FROM push_subscriptions WHERE endpoint = ?1 AND failures >= ?2",
+            params![endpoint, give_up],
+        )?;
+        Ok(())
+    }
+    fn push_pending(&mut self, now: i64, stale: i64, limit: usize) -> Result<Vec<(AccountId, Notification)>> {
+        self.exec(
+            "UPDATE notifications SET pushed_at = ?1 WHERE pushed_at IS NULL AND (created_at < ?2 \
+             OR account_id NOT IN (SELECT account_id FROM push_subscriptions))",
+            params![now, now - stale],
+        )?;
+        self.rows(
+            "SELECT account_id, id, team_id, kind, data, link, created_at, read_at FROM notifications \
+             WHERE pushed_at IS NULL ORDER BY id LIMIT ?1",
+            [limit as i64],
+            |r| {
+                let data: String = r.get(4)?;
+                Ok((
+                    AccountId(r.get(0)?),
+                    Notification {
+                        id: r.get(1)?,
+                        team_id: r.get::<_, Option<i64>>(2)?.map(TeamId),
+                        kind: r.get(3)?,
+                        data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+                        link: r.get(5)?,
+                        created_at: r.get(6)?,
+                        read_at: r.get(7)?,
+                    },
+                ))
+            },
+        )
+    }
+    fn push_sent(&mut self, id: i64, now: i64) -> Result<()> {
+        self.exec(
+            "UPDATE notifications SET pushed_at = ?2 WHERE id = ?1",
+            params![id, now],
+        )?;
+        Ok(())
+    }
     fn draft_insert(&mut self, d: &Draft) -> Result<DraftId> {
         let members = serde_json::to_string(&d.members.iter().map(|u| u.0).collect::<Vec<_>>())
             .map_err(|e| DomainError::Internal(e.to_string()))?;

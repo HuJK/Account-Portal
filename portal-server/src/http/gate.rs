@@ -102,7 +102,7 @@ impl fmt::Display for Networks {
 fn open_outside(method: &Method, path: &str) -> bool {
     let read = method == Method::GET || method == Method::HEAD;
     match path {
-        "/" | "/assets/app.js" | "/assets/app.css" => read,
+        "/" | "/assets/app.js" | "/assets/notice.js" | "/assets/app.css" | "/sw.js" => read,
         _ => {
             let team = path.strip_prefix("/api/v1/register/");
             team.is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))

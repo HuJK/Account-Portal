@@ -18,6 +18,10 @@ use super::AppRef;
 const INDEX: &str = include_str!("../../web/index.html");
 const SCRIPT: &str = include_str!("../../web/app.js");
 const STYLE: &str = include_str!("../../web/app.css");
+/// What a notification says, for the page and the service worker (DESIGN §2.10).
+const NOTICE: &str = include_str!("../../web/notice.js");
+/// Shows browser notifications; at the root, so that it may serve the whole site.
+const WORKER: &str = include_str!("../../web/sw.js");
 
 /// Scripts and styles from this server only, no inline code, no framing.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
@@ -56,6 +60,14 @@ pub fn routes() -> Router<AppRef> {
         .route(
             "/assets/app.js",
             get(|| async { asset(body(SCRIPT, "app.js"), "text/javascript; charset=utf-8", "no-cache") }),
+        )
+        .route(
+            "/assets/notice.js",
+            get(|| async { asset(body(NOTICE, "notice.js"), "text/javascript; charset=utf-8", "no-cache") }),
+        )
+        .route(
+            "/sw.js",
+            get(|| async { asset(body(WORKER, "sw.js"), "text/javascript; charset=utf-8", "no-cache") }),
         )
         .route(
             "/assets/app.css",

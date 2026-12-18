@@ -351,9 +351,16 @@ The sidebar has "To do" and "Notifications", each with a count, refreshed on eve
 
 - **To do** (only for those who may decide: team admins, reviewers): registrations and project drafts waiting for a decision (drafts since v0.25, §2.9). It is not stored but worked out from the requests each time, so once any reviewer decided it is gone for all of them. Project drafts can be approved (with another quota if wanted) or sent back right on the to-do page, or opened to see their planned volumes and problems; registrations link to the team's Registrations tab, where the username and uid can be changed.
 - **Notifications** (per portal account, kept in `notifications`): my registration approved or rejected (with the reason); a project draft I submitted approved (saying so if the quota was changed; it leads to the group made) or sent back (with the reason; it leads to the draft); I was added to or removed from a project group (saying by whom); NAS work I asked for (rename, remove, archive, restore, purge, import, repair) done, failed or cancelled. The automatic measuring is not reported.
+- **Whoever may decide is told when something starts waiting** (v0.33): a registration (`registration.asked`), a project draft submitted for review (`group.asked`), an identity request (`identity.asked`), a GPU plan or change that did not go through on its own (`gpu.asked`, only to those who see the whole plan). By the same checks as the to-do list (worked out for every account from its permissions); whoever asked is not told.
 - **Nobody is told what they did themselves**: a reviewer does not hear of their own rejection, for one.
 - Each is read or unread; opening one marks it read and goes to the page it is about; all can be marked read at once. The newest 200 of an account are kept.
-- Notifications are in the web interface only; no email yet (accounts have an email field, so it can be added later).
+- **Browser notifications** (v0.33, Web Push): "Turn on browser notifications" on the notifications page makes this browser pop up new notifications, also with the portal closed and outside the network. Each browser is turned on by itself (at most 10 per account).
+  - Messages go through the push service of the browser's maker (Google for Chrome, Mozilla for Firefox, Apple for Safari, Microsoft for Edge), so the browser need not reach the portal: one turned on through the internal `sso-in` gets them outside all the same. They are encrypted with the browser's keys (RFC 8291), so the push service cannot read them, and signed with the server's key (VAPID, RFC 8292, made on the first start and kept in `push_key`).
+  - **A click** opens the page at `PORTAL_PUBLIC_URL` (the public name); without it, at the address the browser was on when notifications were turned on. Outside the network that shows "sign in from inside"; the notification itself has already said what happened.
+  - Every 3 seconds the server sends the notifications not sent yet (`notifications.pushed_at`), skipping accounts without a browser; one older than an hour is not sent any more. A browser the push service no longer knows (404, 410) is dropped, and so is one that failed 20 times in a row.
+  - The server sends only to those push services (`fcm.googleapis.com`, `*.notify.windows.com`, `*.push.services.mozilla.com`, `*.push.apple.com`) and refuses any other address, so it cannot be made to call inside the network.
+  - In the browser: `/sw.js` (the service worker); the wording is shared with the page in `/assets/notice.js`, in the language set when it was turned on. It needs HTTPS with a proper certificate: not over an IP address; on an iPhone the site has to be added to the home screen first.
+- No email yet (accounts have an email field, so it can be added later).
 - **Identities and GPUs** (v0.27): identity requests go on the to-do list of that identity's admins; server and GPU requests on the list of those with `gpus.approve` who see the whole request, with their overlaps (§11.4). `/me/todo` gains the kinds `identity` and `gpu`.
 
 ```
@@ -361,6 +368,10 @@ GET  /me/badges                                   # {unread, todo}: the sidebar'
 GET  /me/todo                                     # {items: [{kind: registration|group, team, id, name, by, at, detail, link}]}
 GET  /me/notifications?limit=50&before=<id>      # {unread, items: [{id, kind, data, link, created_at, read}]}, newest first
 POST /me/notifications/read                       # {ids?}: without ids, all of them; answers {unread}
+GET  /push/key                                    # {key}: the server's VAPID public key (base64url), for a browser to subscribe
+PUT  /me/push                                     # {endpoint, keys: {p256dh, auth}, lang?: zh|en, origin?}: this browser shows notifications
+DELETE /me/push                                   # {endpoint}: it stops
+GET  /sw.js, /assets/notice.js                    # the service worker and the wording; open from outside, like the page
 ```
 
 ### 2.11 Identities (v0.27)

@@ -1,7 +1,7 @@
 //! What a person is told and what waits for them (DESIGN §2.10).
 
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use portal_core::service::NoticeService;
 use serde::Deserialize;
@@ -71,6 +71,78 @@ pub async fn badges(State(app): State<AppRef>, headers: HeaderMap) -> Api {
         let (_, unread) = NoticeService::list(cx, &who.actor, 1, None)?;
         let todo = NoticeService::todo(cx, &who.actor)?.len() + super::access::todo_items(cx, &who.actor)?.len();
         Ok(Json(json!({ "unread": unread, "todo": todo })))
+    })
+    .await
+}
+
+// ---- browser notifications (Web Push, DESIGN §2.10) ------------------------------------------
+
+/// The server's public key, which a browser needs to allow its notifications.
+pub async fn push_key(State(app): State<AppRef>, headers: HeaderMap) -> Api {
+    let key = crate::push::key(&app)
+        .map_err(|e| super::ApiError::from(portal_core::DomainError::Internal(format!("{e:#}"))))?;
+    app.read_as(&headers, move |_, _| Ok(Json(json!({ "key": key.public_key() }))))
+        .await
+}
+
+#[derive(Deserialize)]
+pub struct PushKeys {
+    p256dh: String,
+    auth: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscribeReq {
+    endpoint: String,
+    keys: PushKeys,
+    #[serde(default)]
+    lang: Option<String>,
+    #[serde(default)]
+    origin: Option<String>,
+    /// What `PushSubscription.toJSON()` also gives; not needed.
+    #[serde(default, rename = "expirationTime")]
+    _expiration: Option<serde_json::Value>,
+}
+
+/// This browser shows the asker's notifications from now on.
+pub async fn push_subscribe(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Body(req): Body<SubscribeReq>,
+) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        let bad = || portal_core::DomainError::Invalid("the keys are not base64url".into());
+        let p256dh = crate::push::unb64url(&req.keys.p256dh).ok_or_else(bad)?;
+        let auth = crate::push::unb64url(&req.keys.auth).ok_or_else(bad)?;
+        NoticeService::subscribe(
+            cx,
+            &who.actor,
+            &req.endpoint,
+            &p256dh,
+            &auth,
+            req.lang.as_deref().unwrap_or("zh"),
+            req.origin.as_deref().unwrap_or(""),
+        )?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnsubscribeReq {
+    endpoint: String,
+}
+
+pub async fn push_unsubscribe(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Body(req): Body<UnsubscribeReq>,
+) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        NoticeService::unsubscribe(cx, &who.actor, &req.endpoint)?;
+        Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
