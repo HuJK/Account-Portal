@@ -303,7 +303,6 @@ impl ImportService {
         for (id, action) in &chosen {
             let (name, members) = match (plan.ops.get(id), action) {
                 (Some(Op::Group(g)), ItemAction::Create | ItemAction::Update) => (g.name.clone(), g.members.clone()),
-                (Some(Op::User(u)), _) if !u.group_members.is_empty() => (u.username.clone(), u.group_members.clone()),
                 _ => continue,
             };
             let Some(group) = cx.store.group_find_by_name(team.id, &name)? else {

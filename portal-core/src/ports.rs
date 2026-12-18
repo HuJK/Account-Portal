@@ -159,7 +159,9 @@ pub trait Store {
     fn team_list(&self, org: Option<OrgId>) -> Result<Vec<Team>>;
     fn team_insert(&mut self, org: OrgId, name: &str) -> Result<TeamId>;
     /// Every column but `id`, `org_id` and `serial`.
+    /// Writes everything but team-everyone, which is named once ([`Self::team_set_everyone`]).
     fn team_update(&mut self, team: &Team) -> Result<()>;
+    fn team_set_everyone(&mut self, id: TeamId, group: GroupId) -> Result<()>;
     fn team_delete(&mut self, id: TeamId) -> Result<()>;
     fn team_ranges(&self, id: TeamId) -> Result<RangeSet>;
     fn team_set_ranges(&mut self, id: TeamId, ranges: &RangeSet) -> Result<()>;

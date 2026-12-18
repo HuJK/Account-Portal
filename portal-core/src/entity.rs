@@ -69,8 +69,9 @@ pub struct Team {
     /// Requests of at most this many GPUs for at most this many days are approved without
     /// anybody looking; `None`: every request needs somebody to approve it.
     pub gpu_auto: Option<(u32, u32)>,
-    /// team-everyone (DESIGN §2.4): a project group the database keeps every user of the team
-    /// in. It holds new nodes (§11.1); otherwise it is a group like any other.
+    /// team-everyone (DESIGN §2.4): the special group made with the team, which has everybody of
+    /// the team in it. It holds new nodes (§11.1); for volumes and GPUs it is a group like any
+    /// other. `None` only for a team from before that nobody has given one yet.
     pub everyone_group: Option<GroupId>,
 }
 
@@ -236,16 +237,28 @@ pub struct Role {
     pub builtin: bool,
 }
 
-/// A sum type, not inheritance: the difference between the two is rules, not behaviour.
+/// A sum type, not inheritance: the difference between them is rules, not behaviour. The two
+/// special ones (User, Everyone) differ only in who is in them and who owns them, which nobody
+/// manages; volumes, GPUs and quota take every kind the same way (DESIGN §2.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupKind {
-    /// gid == uid, cannot be deleted, owner is fixed.
+    /// gid == uid, cannot be deleted, owned by its user, nobody else in it.
     User {
         user_id: UserId,
     },
+    /// team-everyone: made with the team, cannot be deleted, owned by root (nobody of the
+    /// team), everybody of the team in it.
+    Everyone,
     Normal {
         owner: Option<UserId>,
     },
+}
+
+impl GroupKind {
+    /// Who is in it, and who owns it, are not anybody's to change.
+    pub fn special(self) -> bool {
+        !matches!(self, GroupKind::Normal { .. })
+    }
 }
 
 #[derive(Debug, Clone)]

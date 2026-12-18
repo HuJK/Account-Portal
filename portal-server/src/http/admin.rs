@@ -494,9 +494,6 @@ pub struct TeamPatchReq {
     home_nfs: Option<Option<String>>,
     home_skel: Option<String>,
     home_mode: Option<String>,
-    /// team-everyone (DESIGN §2.4): a project group's id; `null`: none.
-    #[serde(default, deserialize_with = "nullable")]
-    everyone_group: Option<Option<i64>>,
 }
 
 pub async fn team_update(
@@ -524,7 +521,6 @@ pub async fn team_update(
             home_nfs: req.home_nfs,
             home_skel: req.home_skel,
             home_mode: req.home_mode,
-            everyone_group: req.everyone_group.map(|g| g.map(GroupId)),
         };
         let team = TeamService::update(cx, &who.actor, TeamId(id), patch)?;
         let ranges = cx.store.team_ranges(team.id)?;

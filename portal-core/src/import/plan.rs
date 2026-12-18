@@ -85,8 +85,6 @@ pub struct UserOp {
     /// Posix: the name in GECOS.
     pub gecos_name: Option<String>,
     pub values: SheetValues,
-    /// Members of the user's own group from the group textbox.
-    pub group_members: Vec<String>,
     /// (login, display name) of an account to create and link.
     pub account: Option<(String, String)>,
 }
@@ -453,7 +451,7 @@ fn group_item(
         );
         if users.get(g.name.as_str()).is_some_and(|u| u.uid == g.gid) {
             item.problems
-                .push("這是既有 user 的 user group：成員請到群組頁設定".into());
+                .push("這是既有 user 的 user group：只有 user 自己，不能有其他成員".into());
         }
         return Some(item);
     }
@@ -611,8 +609,16 @@ fn passwd_item(
     let shell = keep("shell", &p.shell, &team.default_shell);
     let gid_ok = p.gid == p.uid || (team.ranges.contains_gid(crate::vo::Gid(p.gid)) && normal_gids.contains(&p.gid));
     let existing = users.get(p.username.as_str()).copied();
+    // A user group has nobody but its user (§2.4): others listed for it in the group textbox
+    // are shown, not brought over.
     let members = user_group_members.remove(&p.username).unwrap_or_default();
-    item.members = members.clone();
+    if !members.is_empty() {
+        item.problems.push(format!(
+            "user group 只有 user 自己，{} 不會加入；要一起用的請建專案群組",
+            members.join(", ")
+        ));
+    }
+    item.members = members;
 
     match existing {
         Some(u) => {
@@ -711,7 +717,6 @@ fn passwd_item(
             shell,
             gecos_name: (!gecos_name.is_empty()).then_some(gecos_name),
             values: SheetValues::default(),
-            group_members: members,
             account,
         })),
     );
@@ -1160,7 +1165,6 @@ fn sheet_plan(
                 shell: None,
                 gecos_name: None,
                 values,
-                group_members: Vec::new(),
                 account,
             })),
         );

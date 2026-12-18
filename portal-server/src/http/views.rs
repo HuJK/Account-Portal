@@ -85,6 +85,7 @@ pub fn user(u: &User, detail: Detail) -> Value {
 pub fn group(g: &Group) -> Value {
     let (kind, owner) = match g.kind {
         GroupKind::User { user_id } => ("user", Some(user_id.0)),
+        GroupKind::Everyone => ("everyone", None),
         GroupKind::Normal { owner } => ("normal", owner.map(|o| o.0)),
     };
     json!({ "id": g.id.0, "team_id": g.team_id.0, "name": g.name.as_str(), "display_name": g.display_name,

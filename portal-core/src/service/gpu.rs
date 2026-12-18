@@ -112,7 +112,7 @@ fn label(g: &Group) -> String {
 pub fn holder_users(store: &dyn Store, group: GroupId) -> Result<Vec<UserId>> {
     match store.group_get(group)?.kind {
         GroupKind::User { user_id } => Ok(vec![user_id]),
-        GroupKind::Normal { .. } => store.group_members(group),
+        GroupKind::Everyone | GroupKind::Normal { .. } => store.group_members(group),
     }
 }
 
@@ -491,7 +491,7 @@ impl GpuService {
         }
         let ready = match g.kind {
             GroupKind::User { .. } => true,
-            GroupKind::Normal { .. } => g.status == GroupStatus::Active,
+            GroupKind::Everyone | GroupKind::Normal { .. } => g.status == GroupStatus::Active,
         };
         if !ready {
             return invalid("a project group that is not approved holds nothing");
@@ -885,7 +885,7 @@ impl GpuService {
                 id,
                 label: label(&g),
                 personal: matches!(g.kind, GroupKind::User { .. }),
-                everyone: cx.store.team_get(g.team_id)?.everyone_group == Some(id),
+                everyone: g.kind == GroupKind::Everyone,
             }
         } else {
             HolderView::Hidden
@@ -1095,6 +1095,7 @@ impl GpuService {
         let group = cx.store.group_get(r.group)?;
         let owner = match group.kind {
             GroupKind::Normal { owner } => owner,
+            GroupKind::Everyone => None,
             GroupKind::User { user_id } => Some(user_id),
         };
         if let Some(o) = owner {

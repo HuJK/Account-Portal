@@ -199,7 +199,7 @@ impl UserService {
             return Ok(());
         }
         match cx.store.group_find_by_gid(team, gid)? {
-            Some(g) if matches!(g.kind, GroupKind::Normal { .. }) => Ok(()),
+            Some(g) if !matches!(g.kind, GroupKind::User { .. }) => Ok(()),
             _ => invalid(format!(
                 "primary gid {} must be the user's own uid or the gid of a normal group",
                 gid.0

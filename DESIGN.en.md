@@ -64,7 +64,7 @@ Org ──< Team ──< User ──(1:1)── UserGroup (special group)
 Resource (org_id / team_id / group_id, all nullable; kind='storage' is a resource pool, §10)
 Storage ──< Volume ──< Volume ──< …       a tree; every Volume belongs to one Group of the same team
 Org ──< Identity (§2.11) ──< members / admins (all Accounts)
-Team ──(settings)── team-everyone: a normal group the team names, with every user of the team in it (v0.31)
+Team ──(1:1)── team-everyone (special group): made with the team, with every user of the team in it (v0.32)
 Team ──< Node ──< GPU (§11); a claim (§11.2) belongs to a group: a project group, a person's own user group or team-everyone
 ```
 
@@ -99,8 +99,9 @@ line, the DB is the backstop:
    (`name=username, gid=uid, kind='user', owner=the user`); renames of
    username/uid propagate to the group name/gid (and to user.gid when it
    equaled the old uid); cannot be deleted or have gid/owner changed while the
-   user exists; deleted automatically with the user. Members may be added
-   (share-your-home semantics, managed by the owner).
+   user exists; deleted automatically with the user. Its member is its user:
+   nobody is added as a member or an admin (since v0.32; members could be added before).
+   To share with others, make a project group.
 5. Group members / admins / owner must be users of the **same team**.
 6. A normal group's owner is nullable; when the owner user is deleted →
    `SET NULL`, and the team admin reassigns (same dangling semantics as
@@ -113,13 +114,21 @@ line, the DB is the backstop:
 9. Identities (v0.27, §2.11): the gid lies in the org's identity range; the org's identity range
    overlaps no range of a team in the org; names starting with `id-` are kept for identities and
    cannot be usernames or group names.
-10. **team-everyone** (v0.31): a team's settings may name an approved normal group of the same team
-    (`teams.everyone_group_id`). Once named, every user of the team is a member, and so is each user
-    made later; nobody is taken out while still in the team (deleting the user or the team cascades as
-    usual). As with user groups, the database keeps the members. The named group cannot be deleted;
-    name another in the team's settings first. Naming another, or none, leaves the old one an ordinary
-    group with its members. Otherwise it is an ordinary group: permission checks, volumes, claims,
-    visibility and who manages it all follow the same rules, with no branch of their own in the code.
+10. **team-everyone** (a group since v0.31, a special group since v0.32): a special group, as a user
+    group is. It is made with the team: named `team-everyone`, with the lowest free gid of the gid
+    ranges (a team without a gid range cannot be made), and recorded in `teams.everyone_group_id`,
+    which never changes or goes away after. Every user of the team is a member, each user made later
+    joins, and nobody is taken out while still in the team (deleting the user or the team cascades as
+    usual). Its owner is root (nobody of the team owns it) and it has no admins, so team admins manage
+    it. It cannot be deleted or renamed; its gid may move as any group's (to clear an import, say).
+    The database keeps it as `kind='normal'` marked by `teams.everyone_group_id`; the code has
+    `GroupKind::Everyone`, and the API's `kind` is `everyone`. Teams from before v0.32 name theirs by hand
+    in the database.
+
+    **Rules of the special groups** (user groups and team-everyone): whatever is about members, admins
+    and the owner is locked; whatever is about resources (volumes, claims, quota, visibility,
+    description) is as for any group, with one set of permission checks. As a meaning: what is for one
+    person belongs to their user group, what is for everybody in the team belongs to team-everyone.
 
 ### 2.5 Deletion semantics
 
@@ -128,7 +137,7 @@ line, the DB is the backstop:
 | Delete org | Rejected while it has teams (RESTRICT); resource.org_id → NULL |
 | Delete team | CASCADE deletes users/groups/ranges/machine tokens; resource.team_id → NULL (group_id nulled via group deletion). UI requires typing the team name to confirm |
 | Delete user | CASCADE deletes the user group, ssh keys, group memberships; group.owner → NULL; the Account is untouched. Refused while the user group owns volumes that are not archived (§10.6); **also refused while files on the NAS still have the uid or the user group's gid** (v0.26): a deleted uid is given to a new user later, who would take those files over, the home folder too. The uid is checked on the mount points that measure users, the gid on those that measure user groups, by the same rule as the next row; but the uid's files count wherever they are, archived volumes included, since a restore does not change owners. The data has to be moved away or given to somebody else first; to only keep the person from logging in, lock the user. In a bulk delete one refusal stops the whole batch, and the error names the user |
-| Delete group | See invariant 7; memberships CASCADE; resource.group_id → NULL. Refused while it owns volumes that are not archived (§10.6); **also refused while files on the NAS still have its gid** (v0.26): a deleted gid is given to a new project later (the lowest free one in the range), which would take those files over. It goes by the group usage each mount point last reported (§10.11, about every 5 minutes), on the mount points that measure projects; archived volumes are in the trash, out of everybody's reach, so their measured size (`trash_bytes`) is taken off, and a mount point whose archived volumes are not measured yet is not checked this time. The error lists the usage on each mount point and how long ago it was read. Also refused while it has approved claims (servers, GPUs) that have not ended (v0.27, §11.2), and while it is the team's team-everyone (v0.31, invariant 10) |
+| Delete group | See invariant 7; memberships CASCADE; resource.group_id → NULL. Refused while it owns volumes that are not archived (§10.6); **also refused while files on the NAS still have its gid** (v0.26): a deleted gid is given to a new project later (the lowest free one in the range), which would take those files over. It goes by the group usage each mount point last reported (§10.11, about every 5 minutes), on the mount points that measure projects; archived volumes are in the trash, out of everybody's reach, so their measured size (`trash_bytes`) is taken off, and a mount point whose archived volumes are not measured yet is not checked this time. The error lists the usage on each mount point and how long ago it was read. Also refused while it has approved claims (servers, GPUs) that have not ended (v0.27, §11.2). User groups and team-everyone cannot be deleted (invariants 4, 10); team-everyone goes with its team |
 | Delete identity | Refused while resources (nodes, GPUs, mount points) belong to it; members, identity admins and identity requests CASCADE (v0.27, §2.11) |
 | Delete account | posix users' account_id → SET NULL (the posix account survives, back to unclaimed) |
 
@@ -478,7 +487,6 @@ levels below within their scope.
 | Manage group members | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | Manage the group's volumes: create, change access, archive, restore (§10.6) | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | Hand a volume to another group | ✅ | ✅ | ✅ | ✅ (owner of both groups) | | |
-| Members of one's own user group | | | | | | ✅ (as owner) |
 | Change own password / ssh keys / profile | | | | | | ✅ |
 | Add or delete identities, appoint identity admins (§2.11) | ✅ | ✅ | | | | |
 | Give resources to an identity; change the settings of GPUs and nodes (§11.1) | ✅ | ✅ | ✅ (GPUs and nodes only, identities they hold) | | | |
@@ -555,9 +563,10 @@ POST   /teams/{team}/users/bulk                 # {action: lock|unlock|delete|li
 PUT    /teams/{team}/users/{u}/host-groups       # {host_groups: ["docker","sudo"]}, team admin and above (§2.8)
 PUT    /teams/{team}/users/{u}/account           # {login} links an Account, null unlinks
 GET/POST/DELETE /teams/{team}/users/{u}/ssh-keys # keys of a user nobody has claimed
-GET/POST/PATCH/DELETE /teams/{team}/groups       # user groups reject DELETE / gid change / owner change
+GET/POST/PATCH/DELETE /teams/{team}/groups       # user groups reject DELETE / gid change / owner change; team-everyone DELETE / rename (invariant 10)
+                                                 # kind: user | everyone | normal
                                                  # name = the id (group name on the machines, ^[a-z_][a-z0-9_-]{0,31}$); display_name = free text with capitals, spaces, dots, CJK; the owner may change it
-PUT    /groups/{g}/members  /groups/{g}/admins  /groups/{g}/owner
+PUT    /groups/{g}/members  /groups/{g}/admins  /groups/{g}/owner   # 422 for user groups and team-everyone (v0.32)
 GET/POST/PATCH/DELETE /resources                 # assignment checks the scope chain
 # endpoints for storages, volumes and templates: see §10.6
 GET/POST/DELETE /teams/{team}/tokens             # machine tokens; plaintext shown once
@@ -727,8 +736,9 @@ Processed in order (all three texts may be present; any may be empty):
 3. **group lines**:
    - gid ∈ gid ranges → normal-group candidate.
    - gid ∈ uid ranges and `name == some imported/existing user's username` and
-     `gid == that user's uid` → treated as that user's **user group**; members
-     are merged in (no extra group created).
+     `gid == that user's uid` → treated as that user's **user group** (no extra
+     group created). Other members on the line are not imported (a user group has its user only,
+     v0.32); the preview says so.
    - anything else inside the uid ranges → `skipped_out_of_range`.
 4. **A user's gid**: == own uid ✓; ∈ gid ranges and the group will exist after
    this import ✓; otherwise offer: `remap_to_uid` (ticked by default) or skip
@@ -1118,6 +1128,7 @@ CREATE TABLE groups (
   kind          TEXT NOT NULL CHECK (kind IN ('normal','user')),
   user_id       INTEGER REFERENCES users(id) ON DELETE CASCADE,   -- kind='user' only
   owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,  -- normal group owner
+  -- team-everyone is 'normal' too, marked by teams.everyone_group_id (invariant 10)
   UNIQUE (team_id, name),
   UNIQUE (team_id, gid),
   CHECK ((kind = 'user') = (user_id IS NOT NULL))
@@ -1275,13 +1286,19 @@ CREATE TRIGGER teams_everyone_members AFTER UPDATE OF everyone_group_id ON teams
 WHEN NEW.everyone_group_id IS NOT NULL BEGIN
   INSERT OR IGNORE INTO group_members (group_id, user_id)
   SELECT NEW.everyone_group_id, id FROM users WHERE team_id = NEW.id;
-END;   -- users_join_everyone (AFTER INSERT ON users) likewise; teams_everyone_group checks it is a normal group of the team
+END;   -- users_join_everyone (AFTER INSERT ON users) likewise; teams_everyone_group checks it is a normal group of the team without an owner or admins
 CREATE TRIGGER everyone_members_stay BEFORE DELETE ON group_members
 WHEN EXISTS (SELECT 1 FROM groups WHERE id = OLD.group_id)          -- the CASCADE from deleting the group passes
  AND EXISTS (SELECT 1 FROM teams t JOIN users u ON u.team_id = t.id  -- so do those from deleting the user or team
               WHERE t.everyone_group_id = OLD.group_id AND u.id = OLD.user_id) BEGIN
   SELECT RAISE(ABORT, 'everybody of the team is in team-everyone');
 END;
+-- (g3) special groups (v0.32, invariants 4, 10):
+--   teams_everyone_fixed       once named, never changed or taken away
+--   everyone_group_no_delete   not deleted while its team is there (the team's CASCADE passes)
+--   everyone_group_immutable   no rename, no other kind, no owner
+--   special_groups_no_admins   no admins for user groups and team-everyone
+--   user_group_no_members      nobody added to a user group
 
 -- (h) serial bump (one per I/U/D on users/groups/group_members/ssh_keys/user_host_groups/team_ranges)
 CREATE TRIGGER users_bump_serial
@@ -1570,7 +1587,7 @@ Example of use:
   the group bits for group members, so `other_mode ≤ group_mode` is enforced. The portal
   uses the same function to show "my access to every volume".
 - **Others are the other bits**: whoever is not in the group. To give everybody of the team the same
-  access, a volume belongs to team-everyone (invariant 10, v0.31): a group whose members are everybody,
+  access, a volume belongs to team-everyone (invariant 10): a group whose members are everybody,
   reached on the NAS by the team's gid rather than the other bits. The other bits are for two kinds of
   access on one directory, such as "the project writes, the others read". Sharing is always done
   through group membership.
@@ -2380,7 +2397,7 @@ A compute node has two kinds of resources: the **server** (logging in) and its *
 ### 11.1 Nodes, GPUs and who gets them
 
 - **A node is a machine token** (§6.1): every node already has its own token, named after the host. The node (`nodes`) is made the first time its token reports, and belongs to the token's team. Which identity it belongs to is an org-level setting (§2.11).
-- **A new node is team-everyone's first** (v0.28): when it first reports, the team's team-everyone (invariant 10) holds its server and every GPU it reported, with no end, which is what the default `shared` used to be. To give it to some people only, take GPUs back from team-everyone or release its server (§11.2). A GPU that shows up later (a card swap, say) is nobody's until it is allocated. In a team that names no team-everyone a new node is nobody's, and nobody logs in until it is allocated (v0.31).
+- **A new node is team-everyone's first** (v0.28): when it first reports, the team's team-everyone (invariant 10) holds its server and every GPU it reported, with no end, which is what the default `shared` used to be. To give it to some people only, take GPUs back from team-everyone or release its server (§11.2). A GPU that shows up later (a card swap, say) is nobody's until it is allocated. Since v0.32 every team has its team-everyone from the start; in one without (an older team nobody named one for) a new node is nobody's, and nobody logs in until it is allocated.
 - **A machine installed again**: a new token that reports the hostname of a node of the team takes that node over, with its identities and claims.
 - **Report first, sync later**: `portal-agent report` tells the portal the hostname and GPUs and syncs nothing. Once the node is in the portal its identity and claims can be set before accounts are synced, so nobody logs in before that.
 - **The list of machines**: the team's Servers tab lists every node with its docker / sudo (§2.8).
@@ -2407,7 +2424,7 @@ A compute node has two kinds of resources: the **server** (logging in) and its *
 - **A holder** is a group, all by the same rules: its managers (owner, admins, team admins) ask, extend, withdraw and release; whoever approves allocates and takes back. Three kinds are usual:
   - **A project group**.
   - **A person's own user group**: a GPU or a node for one person alone. The person may ask; whoever approves allocates on the user's page or their group's page.
-  - **team-everyone** (invariant 10): the group the team's settings name, with everybody of the team in it. What it holds is what everybody shares; to give a GPU to some project alone, take it back from team-everyone first. It usually has no owner or admins, so team admins and whoever approves look after it. Before v0.31 it was no group (its claims had `group_id` NULL) and had rules of its own ("allocated only, released only by whoever approves"); those are gone.
+  - **team-everyone** (invariant 10): the special group made with the team, with everybody of the team in it. What it holds is what everybody shares; to give a GPU to some project alone, take it back from team-everyone first. Its owner is root and it has no admins, so team admins and whoever approves look after it. Before v0.31 it was no group (its claims had `group_id` NULL) and had rules of its own ("allocated only, released only by whoever approves"); those are gone.
 - **Asking**: the person asking must fit the identity of those GPUs (for logging in only: the node's). It can start now or later; a start up to 10 minutes in the past counts as now. The longest is set per team (`gpu_max_days`, 14 days by default).
 - **Allocating**: whoever has `gpus.approve` gives to a project, a person or team-everyone directly: in force at once, with no approval and no limit on days; the end may be left out, for no end.
   - That is how a service gets its GPUs: a service running on the node (an ASR or a TTS in docker, say) belongs to a project (lab-admin, say); its GPUs are taken back from team-everyone and allocated to that project with no end.
@@ -2485,7 +2502,8 @@ Whether u may log in to node n (machines[n].only in the account snapshot, worked
   - **A fold, "the next 14 days and every claim"**: the timeline (a row per GPU, overlapping claims stacked, solid approved, dashed pending, light team-everyone) and every claim on the server; whoever approves takes GPUs back, releases, approves or rejects there.
   - The server's "Identity" dialog sets the identity of the server and of each GPU at once (the org admin and team admins whose identities fit).
   - Team admins set the request rules (longest request, threshold for approving on its own).
-- **team-everyone**: the group list and its group page mark it "team-everyone: everybody"; its members panel says everybody of the team, with nobody added or taken out by hand (the names show when unfolded). The team's settings pick which project group is team-everyone, or none.
+- **team-everyone**: the group list and its group page mark it "team-everyone: everybody", with owner root; its members panel says everybody of the team, with nobody added or taken out by hand (the names show when unfolded); there is nothing for admins or the owner, and no delete. Team admins may change its display name, gid, visibility, quota and description (v0.32; in v0.31 the team's settings named it).
+- **User groups**: the members panel says only that person, with nobody to add (v0.32).
 - **The project page**, and **a person's own**, get a "Servers and GPUs" panel: the holder's claims, their state and overlaps. The owner and admins ask, extend, withdraw and release early; whoever approves allocates, takes GPUs back and releases there. The user's page (for team admins) has one too, for the user's own group.
   - Asking starts with the server (already chosen when coming from a card), each GPU marked with who holds it now; ticking no GPU means logging in only; the claims it would overlap show as the time is filled in.
 - **To do** (§2.10): people with `gpus.approve` see pending requests and extensions with their overlaps (only those they see whole); identity admins see identity requests.
@@ -2510,8 +2528,8 @@ GET    /groups/{g}/gpu-requests                  # a project's or a person's cla
 POST   /groups/{g}/gpu-requests                  # {node, gpus: [id] ([] = log in only), start_at, end_at, purpose, allocate?}:
                                                  #   the project's owner, admins, or the person for their own; answers its status
                                                  #   allocate = allocating (gpus.approve): approved at once, no day limit, end_at may be null (no end)
-PATCH  /teams/{team}                             # {everyone_group: group id | null}: names team-everyone (org admin, §2.4 invariant 10);
-                                                 #   a team's JSON has everyone_group. v0.31 drops /teams/{team}/everyone/gpu-requests: use /groups/{g}/gpu-requests
+# a team's JSON has everyone_group (read only, §2.4 invariant 10); v0.31's PATCH /teams/{team} {everyone_group} is gone in v0.32.
+# v0.31 drops /teams/{team}/everyone/gpu-requests: use /groups/{g}/gpu-requests
 POST   /gpu-requests/{r}/take-back               # {gpus: [id]}: takes GPUs back (gpus.approve); answers the claim that goes on, {id, gpus}
 POST   /gpu-requests/{r}/extend                  # {end_at}: makes a request to extend
 POST   /gpu-requests/{r}/approve                 # gpus.approve
@@ -2565,6 +2583,7 @@ ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON 
 4. **Claims instead of node modes** (v0.28, §11.1, §11.2): done.
 5. **GPU cards on the web** (v0.29, §11.4): done.
 6. **team-everyone a group** (v0.31, §2.4 invariant 10): done. The claims that had `group_id` NULL are pointed at a new team-everyone group by hand when deploying; there is no migration for it.
+   v0.32 makes it a special group (as a user group: members, admins and owner locked, never deleted), made with the team; migration 0029 only adds triggers, and an existing team keeps the one named by hand in v0.31. Nobody is added to a user group any more either: prod has one such row (somebody added themselves to their own user group), deleted by hand when deploying.
 7. **Limiting direct GPU use on hosts** (§12).
 
 ---

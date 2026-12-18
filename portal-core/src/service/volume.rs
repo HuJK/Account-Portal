@@ -654,7 +654,7 @@ impl VolumeService {
     fn ceiling(g: &Group) -> OtherMode {
         match g.kind {
             GroupKind::User { .. } => OtherMode::Rw,
-            GroupKind::Normal { .. } => g.visibility.max_other(),
+            GroupKind::Everyone | GroupKind::Normal { .. } => g.visibility.max_other(),
         }
     }
 
@@ -677,7 +677,7 @@ impl VolumeService {
     /// visibility gives; for somebody's own user group, what the place above gives.
     fn default_other(g: &Group, group_mode: Rw, above: OtherMode) -> OtherMode {
         match g.kind {
-            GroupKind::Normal { .. } => g.visibility.other_mode(group_mode),
+            GroupKind::Everyone | GroupKind::Normal { .. } => g.visibility.other_mode(group_mode),
             GroupKind::User { .. } if group_mode == Rw::Ro => above.min(OtherMode::Ro),
             GroupKind::User { .. } => above,
         }

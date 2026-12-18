@@ -161,8 +161,10 @@ fn user(r: &Row<'_>) -> rusqlite::Result<User> {
     })
 }
 
+// The last one tells team-everyone, which the database keeps as a normal group its team names.
 const GROUP: &str = "id, team_id, name, gid, kind, user_id, owner_user_id, display_name, visibility, status, \
-                     status_reason, description, quota_bytes";
+                     status_reason, description, quota_bytes, \
+                     EXISTS (SELECT 1 FROM teams WHERE teams.everyone_group_id = groups.id)";
 
 fn group(r: &Row<'_>) -> rusqlite::Result<Group> {
     let kind: String = r.get(4)?;
@@ -173,9 +175,10 @@ fn group(r: &Row<'_>) -> rusqlite::Result<Group> {
         display_name: r.get(7)?,
         visibility: Visibility::parse(&r.get::<_, String>(8)?).ok_or_else(|| corrupt("group visibility"))?,
         gid: Gid(r.get(3)?),
-        kind: match (kind.as_str(), r.get::<_, Option<i64>>(5)?) {
-            ("user", Some(u)) => GroupKind::User { user_id: UserId(u) },
-            ("normal", None) => GroupKind::Normal {
+        kind: match (kind.as_str(), r.get::<_, Option<i64>>(5)?, r.get::<_, bool>(13)?) {
+            ("user", Some(u), false) => GroupKind::User { user_id: UserId(u) },
+            ("normal", None, true) => GroupKind::Everyone,
+            ("normal", None, false) => GroupKind::Normal {
                 owner: r.get::<_, Option<i64>>(6)?.map(UserId),
             },
             _ => return Err(corrupt("group kind")),
@@ -586,7 +589,7 @@ impl Store for SqliteStore<'_> {
             "UPDATE teams SET name = ?2, home_pattern = ?3, default_shell = ?4, registration_mode = ?5, \
              registration_code = ?6, max_owned_groups = ?7, max_groups_per_user = ?8, group_approval = ?9, \
              home_nfs = ?10, home_skel = ?11, home_mode = ?12, project_notes = ?13, gpu_max_days = ?14, \
-             gpu_auto_gpus = ?15, gpu_auto_days = ?16, everyone_group_id = ?17 WHERE id = ?1",
+             gpu_auto_gpus = ?15, gpu_auto_days = ?16 WHERE id = ?1",
             params![
                 t.id.0,
                 t.name,
@@ -603,11 +606,18 @@ impl Store for SqliteStore<'_> {
                 serde_json::to_string(&t.project_notes).unwrap_or_else(|_| "{}".into()),
                 t.gpu_max_days,
                 t.gpu_auto.map(|a| a.0),
-                t.gpu_auto.map(|a| a.1),
-                t.everyone_group.map(|g| g.0)
+                t.gpu_auto.map(|a| a.1)
             ],
             "team",
             t.id.0,
+        )
+    }
+    fn team_set_everyone(&mut self, id: TeamId, group: GroupId) -> Result<()> {
+        self.exec_one(
+            "UPDATE teams SET everyone_group_id = ?2 WHERE id = ?1",
+            [id.0, group.0],
+            "team",
+            id.0,
         )
     }
     fn team_delete(&mut self, id: TeamId) -> Result<()> {

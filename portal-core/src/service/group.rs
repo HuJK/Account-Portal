@@ -1,5 +1,6 @@
-//! Groups: normal groups (projects) and the user groups that follow their users. The rules
-//! that differ between the two are a `match` on [`GroupKind`] (DESIGN §2.4, §9.2).
+//! Groups: normal groups (projects), the user groups that follow their users, and the team's
+//! team-everyone. The rules that differ between them are a `match` on [`GroupKind`]; for the
+//! two special ones they are all about who is in it and who owns it (DESIGN §2.4, §9.2).
 
 use serde_json::json;
 
@@ -169,8 +170,10 @@ impl GroupService {
         authorize(actor, Action::ViewTeam(scope))?;
         Self::check_visible(actor, scope, &group)?;
         let name = |id: UserId| cx.store.user_get(id).map(|u| u.username.as_str().to_string());
+        // team-everyone's owner is root, nobody of the team: none here, `kind` says which.
         let owner = match group.kind {
             GroupKind::User { user_id } => Some(name(user_id)?),
+            GroupKind::Everyone => None,
             GroupKind::Normal { owner } => owner.map(name).transpose()?,
         };
         let names = |ids: Vec<UserId>| ids.into_iter().map(name).collect::<Result<Vec<_>>>();
@@ -323,6 +326,9 @@ impl GroupService {
         {
             return invalid("a user group takes its name and gid from its user; only an admin sets its quota");
         }
+        if group.kind == GroupKind::Everyone && patch.name.as_deref().is_some_and(|n| n != group.name.as_str()) {
+            return invalid("team-everyone keeps its name");
+        }
         if let Some(raw) = &patch.description {
             authorize(actor, Action::EditGroupAdmins { scope, group: id })?;
             let text = description(raw)?;
@@ -420,9 +426,7 @@ impl GroupService {
     pub fn set_owner(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, owner: Option<&str>) -> Result<GroupDetail> {
         let (group, team, scope) = Self::load(cx, id)?;
         authorize(actor, Action::ManageGroups(scope))?;
-        if matches!(group.kind, GroupKind::User { .. }) {
-            return invalid("a user group is owned by its user");
-        }
+        Self::check_not_special(&group)?;
         let owner_id = match owner {
             Some(name) => Some(Self::resolve(cx, team.id, &[name.to_string()])?.remove(0).id),
             None => None,
@@ -441,6 +445,7 @@ impl GroupService {
     pub fn set_admins(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, usernames: &[String]) -> Result<GroupDetail> {
         let (group, team, scope) = Self::load(cx, id)?;
         authorize(actor, Action::EditGroupAdmins { scope, group: id })?;
+        Self::check_not_special(&group)?;
         let users = Self::resolve(cx, team.id, usernames)?;
         cx.store
             .group_set_admins(id, &users.iter().map(|u| u.id).collect::<Vec<_>>())?;
@@ -459,9 +464,7 @@ impl GroupService {
     pub fn set_members(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, usernames: &[String]) -> Result<GroupDetail> {
         let (group, team, scope) = Self::load(cx, id)?;
         authorize(actor, Action::EditMembers { scope, group: id })?;
-        if team.everyone_group == Some(id) {
-            return invalid("team-everyone has everybody of the team in it; nobody is added or taken out by hand");
-        }
+        Self::check_not_special(&group)?;
         let users = Self::resolve(cx, team.id, usernames)?;
         let before = cx.store.group_members(id)?;
         if let Some(limit) = team.max_groups_per_user {
@@ -532,6 +535,20 @@ impl GroupService {
         Self::get(cx, actor, id)
     }
 
+    /// Who is in a special group, and who owns it, nobody changes (DESIGN §2.4): a user group
+    /// is its user's alone, team-everyone has everybody of the team and is owned by root.
+    fn check_not_special(group: &Group) -> Result<()> {
+        match group.kind {
+            GroupKind::User { .. } => {
+                invalid("a user group is its user's alone: no owner, admins or members to change")
+            }
+            GroupKind::Everyone => invalid(
+                "team-everyone has everybody of the team in it and is owned by root: no owner, admins or members to change",
+            ),
+            GroupKind::Normal { .. } => Ok(()),
+        }
+    }
+
     /// What people call it: its display name, or its name.
     fn label(g: &Group) -> String {
         if g.display_name.is_empty() {
@@ -547,11 +564,10 @@ impl GroupService {
     pub fn delete(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, force: bool) -> Result<()> {
         let (group, team, scope) = Self::load(cx, id)?;
         authorize(actor, Action::ManageGroups(scope))?;
-        if matches!(group.kind, GroupKind::User { .. }) {
-            return invalid("a user group goes away with its user");
-        }
-        if team.everyone_group == Some(id) {
-            return conflict("this is the team's team-everyone: name another group in the team's settings first");
+        match group.kind {
+            GroupKind::User { .. } => return invalid("a user group goes away with its user"),
+            GroupKind::Everyone => return invalid("team-everyone lives as long as its team"),
+            GroupKind::Normal { .. } => {}
         }
         // Archived ones do not block: their records stay and lose the group.
         let volumes = cx.store.volumes_of_group(id)?;

@@ -77,6 +77,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0028_team_everyone",
         include_str!("../migrations/0028_team_everyone.sql"),
     ),
+    (
+        "0029_everyone_special",
+        include_str!("../migrations/0029_everyone_special.sql"),
+    ),
 ];
 
 /// Read connections kept around; more are opened on demand and dropped afterwards.
@@ -327,10 +331,12 @@ mod tests {
             "INSERT INTO teams (id, org_id, name) VALUES (2, 1, 'quiet');
              INSERT INTO team_ranges (team_id, kind, lo, hi) VALUES (2, 'uid', 7000, 7999), (2, 'gid', 8500, 8599);
              INSERT INTO users (id, team_id, username, uid, gid) VALUES (2, 1, 'bob', 5002, 5002), (3, 2, 'carol', 7001, 7001);
-             INSERT INTO groups (id, team_id, name, gid, kind) VALUES (10, 1, 'everyone', 6500, 'normal'),
-                                                                      (11, 1, 'asr', 6501, 'normal'),
-                                                                      (12, 2, 'quiet-all', 8500, 'normal');
-             INSERT INTO group_members (group_id, user_id) VALUES (11, 1);",
+             INSERT INTO groups (id, team_id, name, gid, kind, owner_user_id) VALUES (10, 1, 'team-everyone', 6500, 'normal', NULL),
+                                                                                     (11, 1, 'asr', 6501, 'normal', 1),
+                                                                                     (12, 2, 'team-everyone', 8500, 'normal', NULL),
+                                                                                     (13, 1, 'admined', 6502, 'normal', NULL);
+             INSERT INTO group_members (group_id, user_id) VALUES (11, 1);
+             INSERT INTO group_admins (group_id, user_id) VALUES (13, 1);",
         )
         .unwrap();
         let members = |g: i64| {
@@ -340,9 +346,13 @@ mod tests {
             )
         };
 
-        // only a project group of the team
-        assert!(err(&conn, "UPDATE teams SET everyone_group_id = 1 WHERE id = 1").contains("project group"));
-        assert!(err(&conn, "UPDATE teams SET everyone_group_id = 12 WHERE id = 1").contains("project group"));
+        // a group of the team without an owner or admins
+        for g in [1, 11, 12, 13] {
+            assert!(
+                err(&conn, &format!("UPDATE teams SET everyone_group_id = {g} WHERE id = 1"))
+                    .contains("without an owner")
+            );
+        }
         // naming it puts everybody in; a user made later joins
         let serial = one::<i64>(&conn, "SELECT serial FROM teams WHERE id = 1");
         conn.execute_batch("UPDATE teams SET everyone_group_id = 10 WHERE id = 1;")
@@ -362,21 +372,35 @@ mod tests {
         conn.execute_batch("DELETE FROM users WHERE id = 4;").unwrap();
         assert_eq!(members(10), "1,2");
 
-        // naming another: the one before is an ordinary group again, with whoever was in it
-        conn.execute_batch("UPDATE teams SET everyone_group_id = 11 WHERE id = 1;")
+        // named for good: not another, not none, not deleted, not renamed, no owner, no admins
+        assert!(err(&conn, "UPDATE teams SET everyone_group_id = NULL WHERE id = 1").contains("fixed"));
+        conn.execute_batch("UPDATE teams SET everyone_group_id = 10 WHERE id = 1;")
             .unwrap();
-        assert_eq!(members(11), "1,2");
-        conn.execute_batch("DELETE FROM group_members WHERE group_id = 10 AND user_id = 1;")
+        assert!(err(&conn, "DELETE FROM groups WHERE id = 10").contains("as long as its team"));
+        assert!(err(&conn, "UPDATE groups SET name = 'all' WHERE id = 10").contains("immutable"));
+        assert!(err(&conn, "UPDATE groups SET owner_user_id = 1 WHERE id = 10").contains("immutable"));
+        assert!(err(&conn, "INSERT INTO group_admins (group_id, user_id) VALUES (10, 1)").contains("no admins"));
+        // its gid may move, as any group's
+        conn.execute_batch("UPDATE groups SET gid = 6599 WHERE id = 10;")
             .unwrap();
-        // deleting the group that is named lets go of it
-        conn.execute_batch("DELETE FROM groups WHERE id = 11;").unwrap();
-        assert_eq!(
-            one::<Option<i64>>(&conn, "SELECT everyone_group_id FROM teams WHERE id = 1"),
-            None
-        );
-        // and deleting a team that names one is fine
+
+        // a user group: nobody added, no admins
+        let own = one::<i64>(&conn, "SELECT id FROM groups WHERE user_id = 2");
+        assert!(err(
+            &conn,
+            &format!("INSERT INTO group_members (group_id, user_id) VALUES ({own}, 1)")
+        )
+        .contains("user group"));
+        assert!(err(
+            &conn,
+            &format!("INSERT INTO group_admins (group_id, user_id) VALUES ({own}, 1)")
+        )
+        .contains("no admins"));
+
+        // deleting a team takes its team-everyone with it
         conn.execute_batch("UPDATE teams SET everyone_group_id = 12 WHERE id = 2; DELETE FROM teams WHERE id = 2;")
             .unwrap();
+        assert_eq!(one::<i64>(&conn, "SELECT count(*) FROM groups WHERE id = 12"), 0);
 
         // every claim has a group
         conn.execute_batch(

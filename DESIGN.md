@@ -49,7 +49,7 @@ Org ──< Team ──< User ──(1:1)── UserGroup（特殊 group）
 Resource（org_id / team_id / group_id，皆 nullable；kind='storage' 為資源池，§10）
 Storage ──< Volume ──< Volume ──< …       一棵樹；每個 Volume 歸屬同 team 的一個 Group
 Org ──< Identity（身分，§2.11）──< members / admins（皆為 Account）
-Team ──(設定)── team-everyone：team 指定的一個 normal group，team 裡每個 user 都在裡面（v0.31）
+Team ──(1:1)── team-everyone（特殊 group）：建 team 時一起建立，team 裡每個 user 都在裡面（v0.32）
 Team ──< Node ──< GPU（§11）；佔用（§11.2）屬於一個 group：專案群組、個人的 user group 或 team-everyone
 ```
 
@@ -75,7 +75,7 @@ Team ──< Node ──< GPU（§11）；佔用（§11.2）屬於一個 group�
 4. **User group**：user 建立時自動建立（`name=username, gid=uid, kind='user', owner=該 user`）；
    username/uid 變更自動連動 group name/gid（user.gid 原本等於舊 uid 的也連動）；
    user 存在期間不可刪除、不可改 gid/owner；user 刪除時自動刪除。
-   允許加 members（等同開放自己 home 的分享語意，owner 自己管理）。
+   成員就是那個 user 自己：不能加 members 或 admins（v0.32 起；以前允許加 members）。要和別人共用就建專案群組。
 5. group members / admins / owner 必須是**同 team** 的 user。
 6. normal group 的 owner nullable；owner user 被刪 → `SET NULL`，由 team admin 重新指派
    （與 resource 的懸空語意一致）。
@@ -85,11 +85,17 @@ Team ──< Node ──< GPU（§11）；佔用（§11.2）屬於一個 group�
    `org_id` = 該 team 的 org。父層被刪 → 對應欄位 `SET NULL`（不能跨即由此保證）。
 9. 身分（v0.27，§2.11）：gid 在 org 的身分範圍內；org 的身分範圍與 org 內所有 team 的 range 不重疊；
    `id-` 開頭的名稱保留給身分，不能當 username 或 group name。
-10. **team-everyone**（v0.31）：team 設定可以指定一個同 team、已核准的 normal group（`teams.everyone_group_id`）。
-    指定時 team 裡所有 user 自動成為成員，之後建立的 user 也自動加入；user 還在 team 裡就不能被移出
-    （刪 user、刪 team 照常 CASCADE）。和 user group 一樣，成員由 DB 維護。
-    指定中的 group 不能刪，要先在 team 設定改掉；改指定或取消時，原本那個變回一般 group，成員留著。
-    除此之外它就是一般的 group：權限檢查、存放區、佔用、可見度、誰管理都照同一套規則，程式裡沒有另外的分支。
+10. **team-everyone**（v0.31 改成群組，v0.32 改成特殊 group）：和 user group 一樣是特殊 group。
+    建 team 時一起建立：名稱 `team-everyone`、gid 取 gid 範圍內最小的空號（沒有 gid 範圍不能建 team），
+    記在 `teams.everyone_group_id`，之後不能改指定、不能取消。team 裡所有 user 都是成員，之後建立的 user 自動加入，
+    user 還在 team 裡就不能移出（刪 user、刪 team 照常 CASCADE）。owner 固定是 root（team 裡沒有人是 owner）、
+    沒有 admin，所以由 team admin 管理。不能刪除、不能改名；gid 可以像一般 group 一樣改（例如匯入時撞號）。
+    DB 裡它是 `kind='normal'`、由 `teams.everyone_group_id` 標出；程式裡是 `GroupKind::Everyone`，API 的 `kind` 是 `everyone`。
+    v0.32 以前建立的 team 由 DB 手動指定。
+
+    **特殊 group 的規則**（user group 與 team-everyone）：成員、admin、owner 相關的功能都鎖住；
+    資源相關的（存放區、佔用、容量上限、可見度、說明）和一般 group 相同，權限檢查只有一套。
+    語意上，只給一個人的資源綁他的 user group，給 team 裡所有人的綁 team-everyone。
 
 ### 2.5 刪除語意
 
@@ -98,7 +104,7 @@ Team ──< Node ──< GPU（§11）；佔用（§11.2）屬於一個 group�
 | 刪 org | 有 team 時拒絕（RESTRICT）；resource.org_id → NULL |
 | 刪 team | CASCADE 刪 users/groups/ranges/machine tokens；resource.team_id → NULL（group_id 隨 group 刪除一併 NULL）。UI 要求輸入 team 名確認 |
 | 刪 user | CASCADE 刪 user group、ssh keys、group memberships；group.owner → NULL；Account 不動。user group 名下還有未封存的存放區時拒絕（§10.6）；**NAS 上還有這個 uid 或 user group gid 的檔案時也拒絕**（v0.26）：uid 刪掉後會再分配給新使用者，新使用者會接手那些檔案，家目錄也一樣。uid 看有統計使用者的掛載點，gid 看有統計 user group 的掛載點，規則同下一列；但 uid 的檔案不論在哪都算，封存的存放區裡的也算，因為還原時擁有者不會改。資料要先搬走或改給別人才能刪；只是不讓他登入的話用鎖定。整批刪除時一個人被拒絕整批就停下，錯誤訊息帶上他的名字 |
-| 刪 group | 見不變量 7；memberships CASCADE；resource.group_id → NULL。名下還有未封存的存放區時拒絕（§10.6）；**NAS 上還有這個 gid 的檔案時也拒絕**（v0.26）：gid 刪掉後會再分配給新專案（取範圍內最小的空號），新專案會接手那些檔案。依據是掛載點最近一次回報的群組用量（§10.11，約每 5 分鐘一次），只看有統計專案群組的掛載點；封存的存放區在垃圾桶裡、誰都進不去，量到的大小（`trash_bytes`）從用量中扣掉，還沒量好的那個掛載點這次不檢查。錯誤訊息列出每個掛載點的用量與多久前讀的。還有未結束的已核准佔用（伺服器、GPU）時也拒絕（v0.27，§11.2）；是 team 的 team-everyone 時也拒絕（v0.31，不變量 10） |
+| 刪 group | 見不變量 7；memberships CASCADE；resource.group_id → NULL。名下還有未封存的存放區時拒絕（§10.6）；**NAS 上還有這個 gid 的檔案時也拒絕**（v0.26）：gid 刪掉後會再分配給新專案（取範圍內最小的空號），新專案會接手那些檔案。依據是掛載點最近一次回報的群組用量（§10.11，約每 5 分鐘一次），只看有統計專案群組的掛載點；封存的存放區在垃圾桶裡、誰都進不去，量到的大小（`trash_bytes`）從用量中扣掉，還沒量好的那個掛載點這次不檢查。錯誤訊息列出每個掛載點的用量與多久前讀的。還有未結束的已核准佔用（伺服器、GPU）時也拒絕（v0.27，§11.2）。user group 與 team-everyone 不能刪（不變量 4、10），team-everyone 隨 team 刪除 |
 | 刪身分 | 還有資源（節點、GPU、掛載點）屬於它時拒絕；成員、身分 admin、身分申請 CASCADE（v0.27，§2.11） |
 | 刪 account | posix users 的 account_id → SET NULL（posix 帳號不消失，回到未認領狀態） |
 
@@ -428,7 +434,6 @@ CREATE UNIQUE INDEX identity_requests_pending ON identity_requests(identity_id, 
 | 管理 group members | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | 管理 group 的存放區：建立、改權限、封存、解除封存（§10.6） | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | 把存放區轉給別的 group | ✅ | ✅ | ✅ | ✅（兩邊都是 owner） | | |
-| 自己 user group 的 members | | | | | | ✅（身為 owner） |
 | 改自己密碼 / ssh keys / 基本資料 | | | | | | ✅ |
 | 新增或刪除身分、指派身分 admin（§2.11） | ✅ | ✅ | | | | |
 | 把資源歸給身分；改 GPU 與節點的設定（§11.1） | ✅ | ✅ | ✅（只限 GPU 與節點，自己有的身分） | | | |
@@ -497,9 +502,10 @@ POST   /teams/{team}/users/bulk                 # {action: lock|unlock|delete|li
 PUT    /teams/{team}/users/{u}/host-groups       # {host_groups: ["docker","sudo"]}，team admin 以上（§2.8）
 PUT    /teams/{team}/users/{u}/account           # {login} 綁定 Account，null 解除
 GET/POST/DELETE /teams/{team}/users/{u}/ssh-keys # 代管未認領 user 的 ssh key
-GET/POST/PATCH/DELETE /teams/{team}/groups       # user group 拒絕 DELETE/改 gid/改 owner
+GET/POST/PATCH/DELETE /teams/{team}/groups       # user group 拒絕 DELETE/改 gid/改 owner；team-everyone 拒絕 DELETE/改名（不變量 10）
+                                                 # kind：user | everyone | normal
                                                  # name = id（節點上的群組名稱，^[a-z_][a-z0-9_-]{0,31}$）；display_name = 名稱，可有大寫、空白、. 與中文，owner 也能改
-PUT    /groups/{g}/members  /groups/{g}/admins  /groups/{g}/owner
+PUT    /groups/{g}/members  /groups/{g}/admins  /groups/{g}/owner   # user group 與 team-everyone 一律 422（v0.32）
 GET/POST/PATCH/DELETE /resources                 # 指派時檢查範圍鏈
 # storage、存放區、模板的端點見 §10.6
 GET/POST/DELETE /teams/{team}/tokens             # 機器 token，明文只顯示一次
@@ -654,7 +660,7 @@ POST /api/v1/teams/{team}/import/preview
 3. **group 行**：
    - gid ∈ gid ranges → normal group 候選。
    - gid ∈ uid ranges 且 `name == 某匯入/現存 user 的 username` 且 `gid == 其 uid`
-     → 視為該 user 的 **user group**，members 併入（不另建 group）。
+     → 視為該 user 的 **user group**（不另建 group）。行上列的其他成員不匯入（user group 只有 user 自己，v0.32），preview 註明。
    - 其他落在 uid ranges 的 → `skipped_out_of_range`。
 4. **user 的 gid**：== 自己 uid ✅；∈ gid ranges 且該 group 本次會存在 ✅；
    否則提供選項：`remap_to_uid`（預設勾選）或 skip 該 user。
@@ -1010,6 +1016,7 @@ CREATE TABLE groups (
   kind          TEXT NOT NULL CHECK (kind IN ('normal','user')),
   user_id       INTEGER REFERENCES users(id) ON DELETE CASCADE,   -- kind='user' 專用
   owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,  -- normal group owner
+  -- team-everyone 也是 'normal'，由 teams.everyone_group_id 標出（不變量 10）
   UNIQUE (team_id, name),
   UNIQUE (team_id, gid),
   CHECK ((kind = 'user') = (user_id IS NOT NULL))
@@ -1160,13 +1167,19 @@ CREATE TRIGGER teams_everyone_members AFTER UPDATE OF everyone_group_id ON teams
 WHEN NEW.everyone_group_id IS NOT NULL BEGIN
   INSERT OR IGNORE INTO group_members (group_id, user_id)
   SELECT NEW.everyone_group_id, id FROM users WHERE team_id = NEW.id;
-END;   -- users_join_everyone（AFTER INSERT ON users）同構；teams_everyone_group 檢查是同 team 的 normal group
+END;   -- users_join_everyone（AFTER INSERT ON users）同構；teams_everyone_group 檢查是同 team、沒有 owner 與 admin 的 normal group
 CREATE TRIGGER everyone_members_stay BEFORE DELETE ON group_members
 WHEN EXISTS (SELECT 1 FROM groups WHERE id = OLD.group_id)          -- 刪 group 的 CASCADE 放行
  AND EXISTS (SELECT 1 FROM teams t JOIN users u ON u.team_id = t.id  -- 刪 user、刪 team 的 CASCADE 放行
               WHERE t.everyone_group_id = OLD.group_id AND u.id = OLD.user_id) BEGIN
   SELECT RAISE(ABORT, 'everybody of the team is in team-everyone');
 END;
+-- (g3) 特殊 group（v0.32，不變量 4、10）：
+--   teams_everyone_fixed       指定後不能改、不能取消
+--   everyone_group_no_delete   team 還在就不能刪（刪 team 的 CASCADE 放行）
+--   everyone_group_immutable   不能改名、改 kind、設 owner
+--   special_groups_no_admins   user group 與 team-everyone 不能加 admin
+--   user_group_no_members      user group 不能加成員
 
 -- (h) serial 遞增（users/groups/group_members/ssh_keys/user_host_groups/team_ranges 的 I/U/D 各一，形如）
 CREATE TRIGGER users_bump_serial
@@ -1419,7 +1432,7 @@ v0.13 起，storage 底下每一層都是同一種東西。之前是三種：系
 
 - **有效權限**：`user ∈ group → group_mode，否則 other_mode`。POSIX 對 group 成員只看 group 位元，
   所以強制 `other_mode ≤ group_mode`。portal 用同一個函式顯示「我對每個存放區的權限」。
-- **其他人就是 other 位元**：不在 group 裡的人。要讓 team 裡每個人用同一種權限，存放區歸 team-everyone（不變量 10，v0.31）：
+- **其他人就是 other 位元**：不在 group 裡的人。要讓 team 裡每個人用同一種權限，存放區歸 team-everyone（不變量 10）：
   它就是成員為所有人的 group，NAS 上靠 team 的 gid 進去，不靠 other 位元。「專案可寫、其他人唯讀」這種一個目錄兩種權限才用 other 位元。
   共享對象一律在 group 成員裡設定。
 - **不同群組要不同權限**：在底下另建一個存放區，或另建一個 group。一個目錄不能同時給兩個 group 不同權限。
@@ -2088,7 +2101,7 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 ### 11.1 節點、GPU 與誰拿得到
 
 - **節點就是一個 machine token**（§6.1）：每台節點本來就有自己的 token，以主機名稱命名。token 第一次回報時建立節點（`nodes`），節點屬於 token 的 team。它歸哪個身分是 org 層的設定（§2.11）。
-- **新節點先給 team-everyone**（v0.28）：第一次回報時，team 的 team-everyone（不變量 10）不設結束地佔用它的伺服器與當時回報的所有 GPU，等於以前的預設 `shared`。要只給特定的人，就從 team-everyone 收回 GPU 或釋出伺服器（§11.2）。之後才出現的 GPU（例如換卡）沒有人佔用，要另外分配。team 沒有指定 team-everyone 時新節點沒有人佔用，要有人分配才能登入（v0.31）。
+- **新節點先給 team-everyone**（v0.28）：第一次回報時，team 的 team-everyone（不變量 10）不設結束地佔用它的伺服器與當時回報的所有 GPU，等於以前的預設 `shared`。要只給特定的人，就從 team-everyone 收回 GPU 或釋出伺服器（§11.2）。之後才出現的 GPU（例如換卡）沒有人佔用，要另外分配。v0.32 起每個 team 建立時就有 team-everyone；沒有的（更早的 team 還沒指定）新節點沒有人佔用，要有人分配才能登入。
 - **同一台機器重新安裝**：新的 token 回報的主機名稱和 team 裡某個節點相同時，沿用那個節點（換上新 token），身分與佔用都保留。
 - **新機器先回報、再同步**：`portal-agent report` 只回報主機名稱與 GPU，不同步任何東西。節點出現在 portal 之後，可以先設定身分、調整佔用，再開始同步帳號，誰都不會在設好之前登入。
 - **主機列表**：team 的「主機」分頁列出所有節點與各自的 docker / sudo（§2.8）。
@@ -2115,7 +2128,7 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 - **持有者**是一個 group，規則都一樣：它的管理者（owner、admin、team admin）申請、延長、撤回、釋出，審核的人分配、收回。常見的有三種：
   - **專案群組**。
   - **個人的 user group**：給單一使用者自己用某張 GPU 或某台節點。本人可以申請；審核的人在使用者頁或他的 user group 頁分配。
-  - **team-everyone**（不變量 10）：team 設定指定的群組，team 裡每個人都在裡面。它佔用的就是大家共用的資源；要讓某張 GPU 只給特定專案，先從 team-everyone 收回。通常沒有 owner 與 admin，所以實際上是 team admin 與審核的人在管。v0.31 以前它不是群組（佔用的 `group_id` 是 NULL），另有「只能分配、只有審核的人能釋出」的規則，現在拿掉了。
+  - **team-everyone**（不變量 10）：建 team 時一起建立的特殊群組，team 裡每個人都在裡面。它佔用的就是大家共用的資源；要讓某張 GPU 只給特定專案，先從 team-everyone 收回。owner 是 root、沒有 admin，所以是 team admin 與審核的人在管。v0.31 以前它不是群組（佔用的 `group_id` 是 NULL），另有「只能分配、只有審核的人能釋出」的規則，現在拿掉了。
 - **申請**：申請人必須符合那些 GPU（只登入時：節點）的身分。可以從現在開始，也可以排在之後；開始時間早於現在 10 分鐘以內當作現在。長度上限由 team 設定（`gpu_max_days`，預設 14 天）。
 - **分配**：有 `gpus.approve` 的人直接給專案、個人或 team-everyone：當場生效，不用審核，不受天數上限限制；結束時間可以不填，表示不設結束。
   - 服務用的 GPU 就這樣給：在節點上跑的服務（例如用 docker 跑的 ASR、TTS）歸一個專案（例如 lab-admin），先從 team-everyone 收回那幾張，再分配給那個專案、不設結束。
@@ -2193,7 +2206,8 @@ portal 給節點的不是「現在每個人有什麼」，而是**規則與資�
   - **收合的「未來 14 天與所有佔用」**：時間軸（每張 GPU 一列，重疊的佔用疊成好幾條，實線已核准、虛線待審、淺色是 team-everyone）與這台的所有佔用；審核的人在這裡收回 GPU、釋出、核准或退回。
   - 伺服器的「身分」視窗一次改伺服器與各張 GPU 的身分（org admin 與符合身分的 team admin）。
   - team admin 設定申請規則（最長天數、自動核准門檻）。
-- **team-everyone**：群組列表與群組頁標「team-everyone：所有人」；成員一欄寫 team 裡每個人、不能加減（展開才列出名單）。在 team 設定裡選哪個專案群組是 team-everyone，或不指定。
+- **team-everyone**：群組列表與群組頁標「team-everyone：所有人」，owner 寫 root；成員一欄寫 team 裡每個人、不能加減（展開才列出名單）；沒有 admin 與 owner 的設定，也沒有刪除。team admin 可以改顯示名稱、gid、可見度、容量上限與說明（v0.32；v0.31 是在 team 設定裡指定）。
+- **user group**：成員一欄寫「只有本人」，不能加人（v0.32）。
 - **專案頁**與**個人**多一塊「伺服器與 GPU」：持有者的佔用、狀態與重疊。owner 與 admin 可以申請、延長、撤回、提前釋出；審核的人在這裡分配、收回 GPU、釋出。使用者頁（team admin 看）也有一塊，是他個人的 user group 的。
   - 申請時先選伺服器（從卡片來的已經選好），每張 GPU 標出現在誰佔用；不勾 GPU 就是只登入；填時段時即時列出會重疊的佔用。
 - **待辦**（§2.10）：有 `gpus.approve` 的人看到待審的申請與延長，各自列出重疊（只限自己看得到整筆的）；身分 admin 看到身分申請。
@@ -2217,8 +2231,8 @@ GET    /groups/{g}/gpu-requests                  # 專案或個人的佔用：[{
 POST   /groups/{g}/gpu-requests                  # {node, gpus: [id]（[] = 只登入）, start_at, end_at, purpose, allocate?}：
                                                  #   專案的 owner、admin，個人的本人；回傳 status
                                                  #   allocate = 分配（gpus.approve）：直接核准、不限天數，end_at 可以是 null（不設結束）
-PATCH  /teams/{team}                             # {everyone_group: group id | null}：指定 team-everyone（org admin，§2.4 不變量 10）；
-                                                 #   team 的 JSON 多了 everyone_group。v0.31 拿掉 /teams/{team}/everyone/gpu-requests，用 /groups/{g}/gpu-requests
+# team 的 JSON 有 everyone_group（唯讀，§2.4 不變量 10）；v0.31 的 PATCH /teams/{team} {everyone_group} 在 v0.32 拿掉。
+# v0.31 拿掉 /teams/{team}/everyone/gpu-requests，用 /groups/{g}/gpu-requests
 POST   /gpu-requests/{r}/take-back               # {gpus: [id]}：收回 GPU（gpus.approve）；回傳接下去的那筆 {id, gpus}
 POST   /gpu-requests/{r}/extend                  # {end_at}：建一筆延長申請
 POST   /gpu-requests/{r}/approve                 # gpus.approve
@@ -2272,6 +2286,7 @@ ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON 
 4. **佔用取代節點的模式**（v0.28，§11.1、§11.2）：已完成。
 5. **網頁改成 GPU 卡片**（v0.29，§11.4）：已完成。
 6. **team-everyone 改成群組**（v0.31，§2.4 不變量 10）：已完成。原本 `group_id` 是 NULL 的佔用，部署時手動改成指向新建的 team-everyone 群組，沒有寫成遷移。
+   v0.32 改成特殊 group（和 user group 一樣：成員、admin、owner 鎖住，不能刪），建 team 時自動建立；遷移 0029 只加 trigger，既有 team 用 v0.31 手動指定的那個。user group 也不能再加成員：prod 上有一筆（使用者把自己加進自己的 user group），部署時手動刪掉。
 7. **限制主機上直接用 GPU**（§12）。
 
 ---

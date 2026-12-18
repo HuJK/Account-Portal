@@ -140,7 +140,7 @@ impl SyncService {
                         gid: g.gid.0,
                         kind: match g.kind {
                             GroupKind::User { .. } => GroupKindWire::User,
-                            GroupKind::Normal { .. } => GroupKindWire::Normal,
+                            GroupKind::Everyone | GroupKind::Normal { .. } => GroupKindWire::Normal,
                         },
                         members: m,
                     }

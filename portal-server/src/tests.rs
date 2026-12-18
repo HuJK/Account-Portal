@@ -212,26 +212,12 @@ impl T {
         (org, team)
     }
 
-    /// A project group `team-everyone` named as the team's team-everyone (DESIGN §2.4): it
-    /// has everybody of the team in it and holds new nodes. Returns its id.
+    /// The team's team-everyone (DESIGN §2.4), made with the team: it has everybody of the
+    /// team in it and holds new nodes. Returns its id.
     async fn everyone(&self, team: i64) -> i64 {
-        let g = self
-            .post(
-                &format!("/api/v1/teams/{team}/groups"),
-                &self.root,
-                json!({ "name": "team-everyone" }),
-            )
-            .await
-            .ok()
-            .id();
-        self.patch(
-            &format!("/api/v1/teams/{team}"),
-            &self.root,
-            json!({ "everyone_group": g }),
-        )
-        .await
-        .ok();
-        g
+        self.get(&format!("/api/v1/teams/{team}"), &self.root).await.ok().body["everyone_group"]
+            .as_i64()
+            .unwrap()
     }
 
     /// A user with an account of the same name and password `<name>-password`; returns
@@ -800,8 +786,8 @@ async fn users_follow_the_invariants() {
 
     // invariant 4: every user has a user group with gid = uid, and it follows the user
     let groups = t.get(&format!("/api/v1/teams/{team}/groups"), &t.root).await.ok();
-    assert_eq!(names(&groups.body, "name"), ["alice", "bob", "carol"]);
-    assert!(groups.body.as_array().unwrap().iter().all(|g| g["kind"] == "user"));
+    assert_eq!(names(&groups.body, "name"), ["alice", "bob", "carol", "team-everyone"]);
+    assert!(groups.body.as_array().unwrap()[..3].iter().all(|g| g["kind"] == "user"));
     let alice = format!("{users}/{}", a.id());
     let r = t
         .patch(&alice, &t.root, json!({ "username": "alicia", "uid": 5010 }))
@@ -855,7 +841,7 @@ async fn users_follow_the_invariants() {
     // deleting takes the user group along
     t.delete(&format!("{users}/{}", b.id()), &t.root).await.is(204);
     let groups = t.get(&format!("/api/v1/teams/{team}/groups"), &t.root).await.ok();
-    assert_eq!(names(&groups.body, "name"), ["alicia", "carol", "gpu"]);
+    assert_eq!(names(&groups.body, "name"), ["alicia", "carol", "gpu", "team-everyone"]);
 }
 
 #[tokio::test]
@@ -1024,7 +1010,7 @@ async fn groups_and_their_roles() {
     let g = t.post(&groups, &alice_s, json!({ "name": "llm-proj" })).await.ok();
     assert_eq!(
         (g.body["gid"].as_i64(), g.body["owner_user_id"].as_i64()),
-        (Some(6500), Some(alice))
+        (Some(6501), Some(alice))
     );
     // whoever starts a project is in it; an owner named by an admin is not added
     let detail = t.get(&format!("/api/v1/groups/{}", g.id()), &alice_s).await.ok();
@@ -1126,7 +1112,7 @@ async fn groups_and_their_roles() {
     t.patch(&proj, &alice_s, json!({ "name": "renamed" })).await.is(403);
     t.delete(&proj, &alice_s).await.is(403);
 
-    // one's own user group: members yes, anything else no (invariant 4)
+    // one's own user group: nobody but its user, and nothing else to change (invariant 4)
     let all = t.get(&groups, &alice_s).await.ok();
     let own = all
         .body
@@ -1140,7 +1126,7 @@ async fn groups_and_their_roles() {
     let own = format!("/api/v1/groups/{own}");
     t.put(&format!("{own}/members"), &alice_s, json!({ "users": ["bob"] }))
         .await
-        .ok();
+        .is(422);
     t.put(&format!("{own}/members"), &bob_s, json!({ "users": [] }))
         .await
         .is(403);
@@ -1150,12 +1136,13 @@ async fn groups_and_their_roles() {
         .is(422);
     t.delete(&own, &t.root).await.is(422);
 
-    // max_groups_per_user: nobody is added past it (§10.5), not even into a group of their own
+    // max_groups_per_user: nobody is added past it (§10.5), not even into a group of their own;
+    // team-everyone counts, as it is a group on the nodes
     let (_, erin_s) = t.member(team, "erin").await;
     t.patch(
         &format!("/api/v1/teams/{team}"),
         &t.root,
-        json!({ "max_groups_per_user": 1 }),
+        json!({ "max_groups_per_user": 2 }),
     )
     .await
     .ok();
@@ -1366,7 +1353,8 @@ async fn machine_tokens_and_the_snapshot() {
         [
             ("alice", 5000, vec![]),
             ("bob", 5001, vec![]),
-            ("gpu", 6500, vec!["alice".to_string(), "bob".to_string()])
+            ("team-everyone", 6500, vec!["alice".to_string(), "bob".to_string()]),
+            ("gpu", 6501, vec!["alice".to_string(), "bob".to_string()])
         ]
     );
     assert!(t.get(&tokens, &t.root).await.ok().body[0]["last_used_at"].is_i64());
@@ -1757,28 +1745,28 @@ async fn storages_volumes_and_the_node_list() {
     assert_eq!(
         rows,
         [
-            ("Code", 6500, "3775"),
-            ("Code/Audio Tools", 6502, "2775"),
-            ("Dataset", 6500, "3775"),
-            ("Dataset/Audio", 6500, "3775"),
-            ("Dataset/Audio/imagenet", 6501, "3770"),
-            ("Dataset/Audio/imagenet/preprocessed", 6501, "3775"),
+            ("Code", 6501, "3775"),
+            ("Code/Audio Tools", 6503, "2775"),
+            ("Dataset", 6501, "3775"),
+            ("Dataset/Audio", 6501, "3775"),
+            ("Dataset/Audio/imagenet", 6502, "3770"),
+            ("Dataset/Audio/imagenet/preprocessed", 6502, "3775"),
             ("Dataset/Audio/imagenet/preprocessed/carol-224px", 5002, "2775"),
-            ("Dataset/Audio/imagenet/raw", 6501, "3775"),
-            ("Dataset/Audio/imagenet/raw/2012", 6501, "2770"),
+            ("Dataset/Audio/imagenet/raw", 6502, "3775"),
+            ("Dataset/Audio/imagenet/raw/2012", 6502, "2770"),
         ]
     );
     assert_eq!(
         nodes.kmod_list().unwrap(),
-        "6500 rw ro 10.0.0.7:/mnt/MainPool/Storage/Code\n\
-         6502 rw ro 10.0.0.7:/mnt/MainPool/Storage/Code/Audio Tools\n\
-         6500 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset\n\
-         6500 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio\n\
-         6501 rw none 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet\n\
-         6501 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet/preprocessed\n\
+        "6501 rw ro 10.0.0.7:/mnt/MainPool/Storage/Code\n\
+         6503 rw ro 10.0.0.7:/mnt/MainPool/Storage/Code/Audio Tools\n\
+         6501 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset\n\
+         6501 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio\n\
+         6502 rw none 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet\n\
+         6502 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet/preprocessed\n\
          5002 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet/preprocessed/carol-224px\n\
-         6501 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet/raw\n\
-         6501 rw none 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet/raw/2012\n\
+         6502 rw ro 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet/raw\n\
+         6502 rw none 10.0.0.7:/mnt/MainPool/Storage/Dataset/Audio/imagenet/raw/2012\n\
          commit\n"
     );
     let req = Request::get("/sync/v1/nodes")
@@ -1912,7 +1900,7 @@ async fn storages_volumes_and_the_node_list() {
         .get(&format!("/api/v1/teams/{team}/groups?mine=1"), &carol_s)
         .await
         .ok();
-    assert_eq!(names(&mine_groups.body, "name"), ["carol"]);
+    assert_eq!(names(&mine_groups.body, "name"), ["team-everyone", "carol"]);
 
     // invariant 2: a group or user with live volumes cannot be deleted
     let r = t.delete(&format!("/api/v1/groups/{llm}"), &t.root).await.is(409);
@@ -2664,7 +2652,8 @@ async fn import_posix_groups_swaps_and_stale_previews() {
     assert_eq!(cid.gid, 6501);
     let members = |n: &str| snap.groups.iter().find(|g| g.name == n).unwrap().members.clone();
     assert_eq!(members("speech"), ["ann", "cid"], "unknown members are dropped");
-    assert_eq!(members("cid"), ["ann"], "a user group's members come from its line");
+    assert!(members("cid").is_empty(), "a user group has nobody but its user");
+    assert!(item(&plan, "passwd:3")["problems"].to_string().contains("ann 不會加入"));
 
     // Only admins import.
     let (_, ann) = (0, t.account("someone").await);
@@ -3959,9 +3948,9 @@ async fn file_listings_go_through_the_machine() {
     let (seen, order) = tokio::join!(
         t.get(&dataset, &alice_s),
         answer(json!([
-            entry("Audio", "dir", 0, 6500),
+            entry("Audio", "dir", 0, 6501),
             entry("stray", "dir", 5000, 4321),
-            entry("README", "file", 5000, 6500)
+            entry("README", "file", 5000, 6501)
         ]))
     );
     assert_eq!(
@@ -4220,8 +4209,8 @@ async fn quotas() {
     assert_eq!(
         o[0]["groups"],
         // lab-admin: the 1 TiB a project gets; proj asked for 50 GiB, but what was set for
-        // it on this mount point goes first
-        json!([{ "id": 6500, "bytes": 1024 * GIB }, { "id": 6501, "bytes": 1024 * GIB }])
+        // it on this mount point goes first; team-everyone has no limit of its own
+        json!([{ "id": 6501, "bytes": 1024 * GIB }, { "id": 6502, "bytes": 1024 * GIB }, { "id": 6500, "bytes": 0 }])
     );
     t.patch(&q, &team_admin, json!({ "mode": "enforce" })).await.ok();
     assert_eq!(t.get(orders, &machine).await.ok().body[0]["enforce"], true);
@@ -4231,14 +4220,14 @@ async fn quotas() {
     let report = json!({ "changed": 2, "rows": [
         { "kind": "user", "id": 5000, "used": 150 * GIB, "quota": 200 * GIB },
         { "kind": "user", "id": 5001, "used": 900 * GIB, "quota": 0 },
-        { "kind": "group", "id": 6501, "used": 3 * GIB, "quota": 1024 * GIB } ] });
+        { "kind": "group", "id": 6502, "used": 3 * GIB, "quota": 1024 * GIB } ] });
     t.post(&format!("/sync/v1/quotas/{}", mount.id()), &machine, report)
         .await
         .is(204);
     let all = t.get(&q, &team_admin).await.ok().body;
     assert_eq!(
         (all["all"].clone(), all["rows"].as_array().unwrap().len()),
-        (json!(true), 4)
+        (json!(true), 5)
     );
     let row = |v: &Value, name: &str| {
         v["rows"]
@@ -4262,7 +4251,10 @@ async fn quotas() {
     // anybody else: of the users only themselves, and the groups the group list shows them
     let own = t.get(&q, &alice_s).await.ok().body;
     assert_eq!(own["all"], false);
-    assert_eq!(names(&own["rows"], "name"), ["alice", "lab-admin", "proj"]);
+    assert_eq!(
+        names(&own["rows"], "name"),
+        ["alice", "lab-admin", "proj", "team-everyone"]
+    );
     assert_eq!(
         (
             row(&own, "alice")["limit"].clone(),
@@ -4272,7 +4264,7 @@ async fn quotas() {
         (json!(200 * GIB), json!(false), json!(200 * GIB))
     );
     let mine = t.get("/api/v1/me/quotas", &bob_s).await.ok().body;
-    assert_eq!(names(&mine[0]["rows"], "name"), ["bob"]);
+    assert_eq!(names(&mine[0]["rows"], "name"), ["bob", "team-everyone"]);
     // a round that failed keeps the numbers and says why
     t.post(
         &format!("/sync/v1/quotas/{}", mount.id()),
@@ -4326,17 +4318,25 @@ async fn quotas() {
         [
             (5000, 100 * GIB),
             (5001, 100 * GIB),
-            (6500, 1024 * GIB),
-            (6501, 1024 * GIB)
+            (6501, 1024 * GIB),
+            (6502, 1024 * GIB),
+            (6500, 0)
         ]
     );
     // a person sees the groups the group list shows them, people's own groups among them
     // (those are not private); a limit for a user here is refused
     let own = t.get(&q, &alice_s).await.ok().body;
-    assert_eq!(names(&own["rows"], "name"), ["alice", "bob", "lab-admin", "proj"]);
+    assert_eq!(
+        names(&own["rows"], "name"),
+        ["alice", "bob", "lab-admin", "proj", "team-everyone"]
+    );
     assert_eq!(own["rows"][0]["personal"], true);
     let mine = t.get("/api/v1/me/quotas", &alice_s).await.ok().body;
-    assert_eq!(names(&mine[0]["rows"], "name"), ["alice", "proj"], "only their own");
+    assert_eq!(
+        names(&mine[0]["rows"], "name"),
+        ["alice", "proj", "team-everyone"],
+        "only their own"
+    );
     t.put(&q, &team_admin, json!({ "kind": "user", "id": bob, "limit": GIB }))
         .await
         .is(404);
@@ -4428,8 +4428,8 @@ async fn private_groups_and_usage() {
         u[0]["mount"]["space"],
         json!({ "used": 900 * GIB, "available": 100 * GIB, "snapshots": 20 * GIB })
     );
-    // bob: lab-admin, open and his own group; alice's own group only when asked for
-    assert_eq!(u[0]["groups"], json!({ "count": 3, "others": 1, "used": 3 * GIB }));
+    // bob: lab-admin, open, team-everyone and his own group; alice's own group only when asked for
+    assert_eq!(u[0]["groups"], json!({ "count": 4, "others": 1, "used": 3 * GIB }));
     assert_eq!(
         (u[1]["mount"]["space"].clone(), u[1]["groups"]["count"].clone()),
         (Value::Null, json!(0))
@@ -4441,11 +4441,11 @@ async fn private_groups_and_usage() {
     };
     assert_eq!(
         names(&page(&bob_s, "").await["rows"], "name"),
-        ["open", "bob", "lab-admin"]
+        ["open", "bob", "lab-admin", "team-everyone"]
     );
     assert_eq!(
         names(&page(&bob_s, "others=1").await["rows"], "name"),
-        ["open", "alice", "bob", "lab-admin"]
+        ["open", "alice", "bob", "lab-admin", "team-everyone"]
     );
     let p = page(&alice_s, "").await;
     assert_eq!(
@@ -4455,12 +4455,12 @@ async fn private_groups_and_usage() {
             p["rows"][0]["used"].clone(),
             p["rows"][0]["private"].clone()
         ),
-        (json!(4), json!("secret"), json!(7 * GIB), json!(true))
+        (json!(5), json!("secret"), json!(7 * GIB), json!(true))
     );
     let p = page(&alice_s, "limit=1&offset=1").await;
     assert_eq!(
         (p["total"].clone(), names(&p["rows"], "name")),
-        (json!(4), vec!["open".to_string()])
+        (json!(5), vec!["open".to_string()])
     );
     assert_eq!(names(&page(&alice_s, "q=SEC").await["rows"], "name"), ["secret"]);
     let open_gid = gid("open", &all);
@@ -6603,11 +6603,11 @@ async fn claims_for_logging_in() {
     assert_eq!(you("alice").await["login"], true);
 }
 
-/// team-everyone is a project group the team names in its settings (§2.4): the database keeps
-/// everybody of the team in it, and it holds new nodes. Otherwise it is a group like any other;
-/// a team without one gives new nodes to nobody until somebody allocates them.
+/// team-everyone is a special group like a user group (§2.4): it comes with the team, it cannot
+/// be deleted, its owner is root, and everybody of the team is in it, which nobody changes. A
+/// user group has nobody but its user. For volumes and GPUs both are groups like any other.
 #[tokio::test]
-async fn team_everyone_is_a_group() {
+async fn special_groups() {
     let t = T::new().await;
     let (org, team) = t.team().await;
     let (_, alice) = t.member(team, "alice").await;
@@ -6621,25 +6621,111 @@ async fn team_everyone_is_a_group() {
     .await
     .ok();
 
-    // no team-everyone: a new node is nobody's
+    // made with the team: the first gid, owner root (none of the team), everybody in it
+    let all = t.everyone(team).await;
+    let group = format!("/api/v1/groups/{all}");
+    let g = t.get(&group, &alice).await.ok().body;
+    assert_eq!(
+        (
+            &g["name"],
+            &g["kind"],
+            &g["gid"],
+            &g["owner"],
+            &g["members"],
+            &g["admins"]
+        ),
+        (
+            &json!("team-everyone"),
+            &json!("everyone"),
+            &json!(6500),
+            &json!(null),
+            &json!(["alice", "bob"]),
+            &json!([])
+        )
+    );
+    t.member(team, "carol").await;
+    assert_eq!(
+        t.get(&group, &t.root).await.ok().body["members"],
+        json!(["alice", "bob", "carol"])
+    );
+    // a team needs a gid for it
+    t.post(
+        &format!("/api/v1/orgs/{org}/teams"),
+        &t.root,
+        json!({ "name": "vision", "uid_ranges": [[7000, 7999]], "gid_ranges": [] }),
+    )
+    .await
+    .is(422);
+    // and nobody names another
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "everyone_group": null }),
+    )
+    .await
+    .is(422);
+
+    // who is in it and who owns it, nobody changes; nor its name, nor that it is there
+    for (path, body) in [
+        ("members", json!({ "users": ["alice"] })),
+        ("admins", json!({ "users": ["alice"] })),
+        ("owner", json!({ "user": "alice" })),
+    ] {
+        t.put(&format!("{group}/{path}"), &t.root, body).await.is(422);
+    }
+    t.patch(&group, &t.root, json!({ "name": "all" })).await.is(422);
+    t.delete(&group, &t.root).await.is(422);
+    // the rest is a group's: its gid, what it is called and for, its quota, by an admin
+    let g = t
+        .patch(
+            &group,
+            &tad,
+            json!({ "gid": 6599, "display_name": "Everybody", "description": "the lab", "quota": 0 }),
+        )
+        .await
+        .ok()
+        .body;
+    assert_eq!((&g["gid"], &g["display_name"]), (&json!(6599), &json!("Everybody")));
+    t.patch(&group, &alice, json!({ "description": "mine" })).await.is(403);
+
+    // the nodes see a group with everybody in it
     let n = t.machine_token(team, "cpu01").await;
     t.post("/sync/v1/node", &n, json!({ "hostname": "cpu01", "gpus": [] }))
         .await
         .is(204);
     let snap = t.get("/sync/v1/snapshot", &n).await.ok().body;
-    assert_eq!(snap["machines"]["cpu01"]["only"], json!([]));
+    let line = snap["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "team-everyone")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&line["gid"], &line["kind"], &line["members"]),
+        (&json!(6599), &json!("normal"), &json!(["alice", "bob", "carol"]))
+    );
+    // and it holds a new node: everybody logs in, so the snapshot needs no list
+    assert!(snap.get("machines").is_none());
+    let asks = format!("{group}/gpu-requests");
+    assert_eq!(t.get(&asks, &alice).await.ok().body[0]["holder"]["everyone"], true);
 
-    // the team's settings name it: an approved project group of the team
-    let team_url = format!("/api/v1/teams/{team}");
-    let all = t
-        .post(
-            &format!("/api/v1/teams/{team}/groups"),
+    // a volume of it is managed by the team's admins, as a project's is by its managers
+    let tree = t.tree(team).await;
+    let vol = t
+        .volume(
+            &format!("/api/v1/storages/{}/volumes", tree.storage),
             &t.root,
-            json!({ "name": "all" }),
+            json!({ "name": "Shared", "group": all }),
         )
+        .await;
+    let vol = format!("/api/v1/volumes/{vol}");
+    t.patch(&vol, &alice, json!({ "child_policy": "members" }))
         .await
-        .ok()
-        .id();
+        .is(403);
+    t.patch(&vol, &tad, json!({ "child_policy": "members" })).await.ok();
+
+    // a user group has nobody but its user: nobody added, no admins, whoever asks
     let groups = t.get(&format!("/api/v1/teams/{team}/groups"), &alice).await.ok().body;
     let own = groups
         .as_array()
@@ -6649,101 +6735,22 @@ async fn team_everyone_is_a_group() {
         .unwrap()["id"]
         .as_i64()
         .unwrap();
-    t.patch(&team_url, &tad, json!({ "everyone_group": all })).await.is(403);
-    t.patch(&team_url, &t.root, json!({ "everyone_group": own }))
-        .await
-        .is(422);
-    let other = t
-        .post(
-            &format!("/api/v1/orgs/{org}/teams"),
-            &t.root,
-            json!({ "name": "vision", "uid_ranges": [[7000, 7999]], "gid_ranges": [[8500, 8599]] }),
+    for who in [&alice, &t.root] {
+        t.put(
+            &format!("/api/v1/groups/{own}/members"),
+            who,
+            json!({ "users": ["alice"] }),
         )
         .await
-        .ok()
-        .id();
-    let theirs = t
-        .post(
-            &format!("/api/v1/teams/{other}/groups"),
-            &t.root,
-            json!({ "name": "theirs" }),
+        .is(422);
+        t.put(
+            &format!("/api/v1/groups/{own}/admins"),
+            who,
+            json!({ "users": ["bob"] }),
         )
         .await
-        .ok()
-        .id();
-    t.patch(&team_url, &t.root, json!({ "everyone_group": theirs }))
-        .await
         .is(422);
-    let named = t
-        .patch(&team_url, &t.root, json!({ "everyone_group": all }))
-        .await
-        .ok()
-        .body;
-    assert_eq!(named["everyone_group"], all);
-
-    // everybody is in it, whoever comes later too, and nobody is added or taken out by hand
-    let group = format!("/api/v1/groups/{all}");
-    assert_eq!(
-        t.get(&group, &t.root).await.ok().body["members"],
-        json!(["alice", "bob"])
-    );
-    t.member(team, "carol").await;
-    assert_eq!(
-        t.get(&group, &t.root).await.ok().body["members"],
-        json!(["alice", "bob", "carol"])
-    );
-    t.put(
-        &format!("/api/v1/groups/{all}/members"),
-        &t.root,
-        json!({ "users": ["alice"] }),
-    )
-    .await
-    .is(422);
-    let snap = t.get("/sync/v1/snapshot", &n).await.ok().body;
-    let line = snap["groups"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|g| g["name"] == "all")
-        .unwrap()
-        .clone();
-    assert_eq!(line["members"], json!(["alice", "bob", "carol"]));
-
-    // it stays while it is named
-    t.delete(&format!("/api/v1/groups/{all}"), &t.root).await.is(409);
-
-    // allocated the node like any group: everybody logs in, so the snapshot needs no list
-    let node = t.get(&format!("/api/v1/teams/{team}/nodes"), &tad).await.ok().body["nodes"][0]["id"]
-        .as_i64()
-        .unwrap();
-    let asks = format!("/api/v1/groups/{all}/gpu-requests");
-    let now = unix_now();
-    t.post(
-        &asks,
-        &tad,
-        json!({ "node": node, "gpus": [], "start_at": now, "end_at": null, "allocate": true }),
-    )
-    .await
-    .is(201);
-    let snap = t.get("/sync/v1/snapshot", &n).await.ok().body;
-    assert!(snap.get("machines").is_none());
-    let mine = t.get(&asks, &alice).await.ok().body;
-    assert_eq!(mine[0]["holder"]["everyone"], true);
-
-    // named no more, it is an ordinary group with whoever is in it
-    t.patch(&team_url, &t.root, json!({ "everyone_group": null }))
-        .await
-        .ok();
-    t.put(
-        &format!("/api/v1/groups/{all}/members"),
-        &t.root,
-        json!({ "users": ["alice"] }),
-    )
-    .await
-    .ok();
-    let snap = t.get("/sync/v1/snapshot", &n).await.ok().body;
-    assert_eq!(snap["machines"]["cpu01"]["only"], json!(["alice"]));
-    assert_eq!(t.get(&asks, &alice).await.ok().body[0]["holder"]["everyone"], false);
+    }
 }
 
 /// docker / sudo per machine (§2.8): the users' own attributes are the default machine; a

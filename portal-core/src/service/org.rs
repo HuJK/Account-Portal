@@ -10,6 +10,9 @@ use crate::vo::{check_home_pattern, check_label, check_passwd_path, check_text, 
 use super::account::AccountService;
 use super::{AuditScope, Cx};
 
+/// The name of the group every team gets with everybody in it.
+pub const EVERYONE: &str = "team-everyone";
+
 pub struct OrgService;
 
 impl OrgService {
@@ -122,9 +125,6 @@ pub struct TeamPatch {
     pub home_nfs: Option<Option<String>>,
     pub home_skel: Option<String>,
     pub home_mode: Option<String>,
-    /// team-everyone (DESIGN §2.4): an approved project group of the team, which then has
-    /// everybody of the team in it; `Some(None)`: none.
-    pub everyone_group: Option<Option<GroupId>>,
 }
 
 pub struct TeamService;
@@ -158,14 +158,20 @@ impl TeamService {
         cx.store.org_get(org)?;
         check_label("team name", &new.name)?;
         let ranges = range_set(&new.uid_ranges, &new.gid_ranges)?;
+        // team-everyone comes with the team (DESIGN §2.4): the first gid, no owner (root).
+        let gid = ranges.lowest_free_gid(|_| false).ok_or_else(|| {
+            DomainError::Invalid("a team needs at least one gid range: team-everyone takes its gid from it".into())
+        })?;
         let id = cx.store.team_insert(org, &new.name)?;
         cx.store.team_set_ranges(id, &ranges)?;
+        let everyone = cx.store.group_insert(id, EVERYONE, "", Default::default(), gid, None)?;
+        cx.store.team_set_everyone(id, everyone)?;
         cx.audit(
             actor,
             AuditScope::Team(TeamScope { org, team: id }),
             "team.create",
             format!("team:{}", new.name),
-            json!({ "uid_ranges": new.uid_ranges, "gid_ranges": new.gid_ranges }),
+            json!({ "uid_ranges": new.uid_ranges, "gid_ranges": new.gid_ranges, "everyone_gid": gid.0 }),
         )?;
         cx.store.team_get(id)
     }
@@ -236,7 +242,7 @@ impl TeamService {
                 .store
                 .group_list(id)?
                 .iter()
-                .filter(|g| matches!(g.kind, GroupKind::Normal { .. }) && !ranges.contains_gid(g.gid))
+                .filter(|g| !matches!(g.kind, GroupKind::User { .. }) && !ranges.contains_gid(g.gid))
                 .map(|g| g.name.as_str().to_string())
                 .collect();
             if !stray_users.is_empty() || !stray_groups.is_empty() {
@@ -318,23 +324,6 @@ impl TeamService {
         if let Some(n) = patch.max_groups_per_user {
             detail.insert("max_groups_per_user".into(), json!(n));
             team.max_groups_per_user = n;
-        }
-        if let Some(everyone) = patch.everyone_group {
-            let name = match everyone {
-                Some(g) => {
-                    let group = cx.store.group_get(g)?;
-                    let fits = group.team_id == id
-                        && matches!(group.kind, GroupKind::Normal { .. })
-                        && group.status == GroupStatus::Active;
-                    if !fits {
-                        return invalid("team-everyone is an approved project group of the team");
-                    }
-                    Some(group.name.as_str().to_string())
-                }
-                None => None,
-            };
-            detail.insert("everyone_group".into(), json!(name));
-            team.everyone_group = everyone;
         }
         cx.store.team_update(&team)?;
         cx.audit(
