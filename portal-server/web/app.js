@@ -1836,14 +1836,16 @@ async function teamTokens(t) {
 }
 
 // How to install a compute node (DESIGN §6.1): one command, built from what this portal has
-// in its download directory. With a CA of its own (Caddy `tls internal`), the command first
-// checks the CA's checksum shown here, then trusts only that CA.
+// in its download directory. By address the portal shows a certificate from its own CA
+// (deploy/make-ip-cert.sh): the command first checks the CA's checksum shown here, then trusts
+// only that CA. By name the certificate is from a public CA, which the system trusts already.
 async function installPanel() {
   const info = await api('GET', '/install').catch(() => ({ files: {} }));
   const f = info.files || {};
   const origin = location.origin;
+  const byAddress = /^[\d.]+$|^\[[\da-f:.]+\]$/i.test(location.hostname);
   const missing = ['portal-agent', 'portal_nfs.tar.gz'].filter((n) => !f[n]);
-  const cmd = f['ca.pem']
+  const cmd = f['ca.pem'] && byAddress
     ? `curl -fsSk ${origin}/install/files/ca.pem -o /tmp/portal-ca.pem && echo "${f['ca.pem'].sha256}  /tmp/portal-ca.pem" | sha256sum -c && curl -fsS --cacert /tmp/portal-ca.pem ${origin}/install/node.sh | sudo bash -s -- --server ${origin} --ca /tmp/portal-ca.pem`
     : `curl -fsS ${origin}/install/node.sh | sudo bash -s -- --server ${origin}`;
   const dl = (name, label) => f[name]
@@ -1854,17 +1856,19 @@ async function installPanel() {
       `The portal's download directory does not have ${missing.join(', ')} yet: an administrator builds them with deploy/build-downloads.sh and puts them in PORTAL_DOWNLOADS.`)) : null,
     h('p', null, tr('先在上面簽發這台機器的 token，然後在節點上執行：', 'First issue a token for this machine above, then run on the node:')),
     ...copyBlock(cmd),
+    f['ca.pem'] && !byAddress ? h('p', { class: 'muted small' }, tr(`節點會經由 ${location.hostname} 連線。要讓節點走內網、只信任 portal 自己的 CA，請用內網位址開這一頁再複製指令。`,
+      `The node will connect through ${location.hostname}. For the node to go over the internal network and trust only the portal's own CA, open this page by its internal address and copy the command there.`)) : null,
     h('ul', { class: 'small' },
       h('li', null, tr('會詢問 token（輸入時不顯示），安裝 portal-agent、設定 sshd 讀取 portal 管理的 ssh key、用 DKMS 編譯並載入核心模組 portal_nfs，試跑一次讓你確認後，之後 portal 一有變動約一秒內同步，另每 15 分鐘一次當保險。',
-        'It asks for the token (not echoed), installs portal-agent, sets sshd to read the ssh keys the portal manages, builds and loads the portal_nfs kernel module with DKMS, does a trial run for you to confirm, then syncs then syncs within about a second of any change in the portal, and every 15 minutes as a safety net.')),
+        'It asks for the token (not echoed), installs portal-agent, sets sshd to read the ssh keys the portal manages, builds and loads the portal_nfs kernel module with DKMS, does a trial run for you to confirm, then syncs within about a second of any change in the portal, and every 15 minutes as a safety net.')),
       h('li', null, tr('選項加在指令最後：', 'Options go at the end of the command: '), mono('--no-kmod'), tr(' 不裝核心模組；', ' skips the kernel module; '),
         mono('--provision'), tr(' 這台也負責建立存放區的目錄（NAS 要對它保留 root；一般不需要，--jobs 那台會做）；', ' this machine also creates the volumes\' directories (the NAS has to keep root for it; usually not needed, the --jobs machine does that); '),
         mono(tr('--token-file 檔案', '--token-file FILE')), tr(' 從檔案讀 token；', ' reads the token from a file; '), mono('--yes'), tr(' 不詢問直接啟用。', ' enables without asking.')),
       h('li', null, tr('再執行一次就是升級，設定檔與 token 會保留。', 'Running it again upgrades; the configuration and token are kept.')),
       h('li', null, mono('--jobs'), tr('：給 portal 自己這台（或任何一台掛著 NAS、保留 root 的機器）。不同步帳號、不裝核心模組，只負責 NAS 上的工作：存放區一建立就建目錄、匯入舊資料夾、修正權限。任何發行版都可以。',
         ': for the portal\'s own host (or any machine that mounts the NAS with root kept). No accounts are synced and no kernel module is installed; it only does the work on the NAS: creates a volume\'s directory as soon as the volume exists, imports old folders, repairs permissions. Any distribution will do.')),
-      f['ca.pem'] ? h('li', null, tr('瀏覽器一直跳憑證警告：把下方的 CA 憑證匯入電腦（Windows：「受信任的根憑證授權單位」；macOS：鑰匙圈設為永遠信任；Firefox：設定 → 憑證 → 匯入）。站台憑證每 8 小時自動更換，信任 CA 之後就不會再跳。',
-        'If the browser keeps warning about the certificate: import the CA certificate below into your computer (Windows: "Trusted Root Certification Authorities"; macOS: set it to Always Trust in Keychain; Firefox: Settings → Certificates → Import). The site certificate renews every 8 hours; once the CA is trusted the warning stops.')) : null),
+      f['ca.pem'] && byAddress ? h('li', null, tr('用位址開 portal 時瀏覽器會跳憑證警告：把下方的 CA 憑證匯入電腦（Windows：「受信任的根憑證授權單位」；macOS：鑰匙圈設為永遠信任；Firefox：設定 → 憑證 → 匯入），之後就不會再跳。',
+        'Opened by address, the browser warns about the certificate: import the CA certificate below into your computer (Windows: "Trusted Root Certification Authorities"; macOS: set it to Always Trust in Keychain; Firefox: Settings → Certificates → Import) and the warning stops.')) : null),
     h('ul', { class: 'small' },
       dl('ca.pem', tr('CA 憑證（ca.pem）', 'CA certificate (ca.pem)')), dl('portal-agent', tr('portal-agent（靜態執行檔）', 'portal-agent (static binary)')),
       dl('portal_nfs.tar.gz', tr('核心模組原始碼（portal_nfs.tar.gz）', 'Kernel module source (portal_nfs.tar.gz)')),

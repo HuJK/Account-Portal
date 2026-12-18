@@ -6,7 +6,7 @@
 #   curl -fsS https://portal/install/node.sh | sudo bash -s -- --server https://portal [options]
 #
 #   --server URL       the portal (required)
-#   --ca FILE          trust this CA for the portal (a portal with its own CA, e.g. Caddy `tls internal`)
+#   --ca FILE          trust this CA for the portal (reached by address, deploy/make-ip-cert.sh)
 #   --token-file FILE  the machine token; without it the token is asked for on the terminal
 #   --no-kmod          leave the kernel module out
 #   --provision        this node also creates, corrects and archives the volumes' directories

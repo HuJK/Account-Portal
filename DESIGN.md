@@ -808,7 +808,7 @@ kmod = "auto"              # auto | required | off：把存放區清單交給 po
 systemd service + timer（如每 2 分鐘，帶 jitter），也可 `account-agent sync --dry-run` 手動跑。
 
 **安裝**（v0.12）：portal 的「機器 token」頁給一行指令，在 Ubuntu 22.04 / 24.04（x86_64）節點上以 root 執行。
-portal 用自己的 CA 時（Caddy `tls internal`），指令先下載 CA、比對頁面上顯示的 sha256，之後只信任這個 CA：
+用位址開 portal 時，憑證來自 portal 自己的 CA（`deploy/make-ip-cert.sh`，nginx 設定見 `deploy/nginx-account-portal.conf`），指令先下載 CA、比對頁面上顯示的 sha256，之後只信任這個 CA；用名稱開時憑證來自公開的 CA，指令不帶 CA（v0.30）：
 
 ```
 curl -fsSk https://portal/install/files/ca.pem -o /tmp/portal-ca.pem \
@@ -1187,8 +1187,9 @@ trigger 是保底防線——任何 bug 或手滑的 SQL 都撞不破不變量�
   - 用環境變數而不是網頁上的設定：設錯也不會把管理者鎖在網頁外面；改了要重啟 server，啟動時會把生效的網路寫進 log。
   - 判斷用的來源位址就是 rate limit 用的那個：`PORTAL_TRUST_PROXY=1` 時取 `X-Forwarded-For` **最右邊**一筆，也就是我們自己的 proxy 看到的位址；
     client 自己在前面填的不算。所以 `PORTAL_LISTEN` 只能讓 proxy 連得到（`127.0.0.1`），否則啟動時警告：直接連進來的人可以冒充內網位址。
-  - proxy 前面若還有一層（例：對外的反向代理轉給 Caddy），Caddy 看到的是那一層的內網位址，外面的人全都會被當成內網。
-    這時要讓 Caddy 信任那一層（`trusted_proxies` 加 `trusted_proxies_strict`）並把真正的來源位址往下傳（`header_up X-Forwarded-For {client_ip}`）。
+  - nginx 把 `X-Forwarded-For` 設成它看到的位址（`$remote_addr`），不接 client 送來的。
+    nginx 前面若還有一層（例：對外的反向代理），nginx 看到的是那一層的位址，外面的人全都會被當成內網；
+    這時要用 realip 模組（`set_real_ip_from` 那一層、`real_ip_header X-Forwarded-For`）先把真正的來源放進 `$remote_addr`。
     NAT 轉進來的連線若被改成閘道的位址（SNAT），也是同一個問題。
   - 機器（Sync API）也要在信任的網路裡。
 

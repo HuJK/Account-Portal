@@ -3,7 +3,7 @@
 #   portal-agent        static x86_64 binary (musl), runs on any distribution
 #   portal_nfs.tar.gz   the kernel module's source, for DKMS on the node
 # Copy them into the server's PORTAL_DOWNLOADS directory, together with ca.pem when the
-# portal's certificate comes from its own CA (Caddy `tls internal`: its root.crt).
+# portal is reached by address with a certificate from its own CA (deploy/make-ip-cert.sh: its ca.crt).
 #
 #   deploy/build-downloads.sh [out-dir]     (default target/downloads)
 set -euo pipefail

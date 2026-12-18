@@ -4,8 +4,8 @@
 #
 #   test/e2e-install.sh <jammy|noble> [ga|hwe]
 #
-# The host runs portal-server behind a TLS front end with a CA of its own (as Caddy's
-# `tls internal` does), seeds a team with one user and a machine token, and serves the
+# The host runs portal-server behind a TLS front end with a CA of its own (as
+# deploy/make-ip-cert.sh makes), seeds a team with one user and a machine token, and serves the
 # downloads from deploy/build-downloads.sh. The guest
 #   1. (hwe) installs the HWE kernel and reboots into it,
 #   2. fetches the CA, checks its checksum, and pipes /install/node.sh into bash,

@@ -315,7 +315,7 @@ C 寫的核心模組，不在 Cargo workspace 內。建置與測試方式見 `km
 | 節點安裝 | portal 提供 `/install/node.sh` 與下載檔（agent、模組原始碼、CA），「機器 token」頁給一行指令；token 在節點終端機輸入，不放進指令；模組走 DKMS、用核心自己的編譯器版本 | 一台一台手動照文件做容易漏；token 放進指令會留在 shell 歷史 |
 | 學號／員工編號 | 必填、數字、在 uid 範圍內、不和別人的學號或 uid／gid 重複；核准與手動新增時 uid 預設等於它；自動配 uid 跳過別人的學號；匯入不檢查 | 實驗室一直拿學號當 uid；匯入的是舊資料，擋下來就搬不過來 |
 | 網頁語言 | 中英文對照寫在同一處（`tr('中文', 'English')`），依瀏覽器語言預設，可切換並記在瀏覽器 | 不另外維護字典檔，改字時兩種語言一起改 |
-| Caddy 的站台憑證 | 每 12 小時換一張（每 8 小時續期），根 CA 不變；要使用者把根 CA 匯入電腦，而不是延長站台憑證 | Caddy `tls internal` 的站台憑證壽命不能超過 7 天的中繼憑證 |
+| 站台憑證（v0.30 改用 nginx） | 用名稱連線：公開 CA 的憑證，由外部的腳本續期後 `nginx -s reload`；用位址連線：portal 自己的 CA 簽的憑證（`deploy/make-ip-cert.sh`，825 天，到期前重簽），節點只信任這個 CA | 節點不該因為公開憑證晚了續期就停止同步；825 天是 macOS 對匯入的 CA 接受的上限 |
 | `open` 模式自動核准 | 以「系統」身分走 `UserService::create`，稽核沒有 account | 申請人自己沒有建 user 的權限，又不想為它開第二條建立路徑 |
 | CSRF | 不另發 token | session cookie 是 `SameSite=Strict`，而且每個寫入都要 JSON body，別的網站的表單送不出來 |
 | 為網頁補的 API 欄位 | `GET /me` 多了 `owner_of` / `admin_of` / `member_of`；`GET /volumes/{v}` 多了 `children`；`GET /storages/{s}` 多了 `volumes`；`GET /orgs/{org}/teams` 帶範圍 | 網頁要知道該顯示哪些按鈕、要畫存放區樹；權限仍由 server 判斷 |

@@ -902,7 +902,7 @@ systemd service + timer (e.g. every 2 minutes with jitter); manual runs via
 `account-agent sync --dry-run`.
 
 **Installing** (v0.12): the portal's machine token page gives one command, run as root on an Ubuntu 22.04 / 24.04 (x86_64) node.
-When the portal uses a CA of its own (Caddy `tls internal`), the command fetches the CA, checks the sha256 shown on the page, and trusts only that CA from then on:
+Opened by address, the portal shows a certificate from its own CA (`deploy/make-ip-cert.sh`; the nginx configuration is `deploy/nginx-account-portal.conf`): the command fetches the CA, checks the sha256 shown on the page, and trusts only that CA from then on. Opened by name, the certificate is from a public CA and the command takes no CA (v0.30):
 
 ```
 curl -fsSk https://portal/install/files/ca.pem -o /tmp/portal-ca.pem \
@@ -1314,11 +1314,11 @@ normal group that is someone's primary gid") lives in the app layer.
     `X-Forwarded-For` entry, the address our own proxy saw; whatever the client wrote in front does not
     count. So only the proxy may reach `PORTAL_LISTEN` (`127.0.0.1`); otherwise the server warns at
     start: whoever connects directly could pose as an inside address.
-  - With another proxy in front (e.g. a public reverse proxy forwarding to Caddy), Caddy sees that
-    proxy's inside address and everyone outside would count as inside. Then Caddy has to trust it
-    (`trusted_proxies` with `trusted_proxies_strict`) and pass the real client address on
-    (`header_up X-Forwarded-For {client_ip}`). Port forwarding that rewrites the source to the
-    gateway's address (SNAT) has the same problem.
+  - nginx sets `X-Forwarded-For` to the address it saw (`$remote_addr`), not what the client sent.
+    With another proxy in front of nginx (e.g. a public reverse proxy), nginx sees that proxy's
+    address and everyone outside would count as inside; then the realip module
+    (`set_real_ip_from` that proxy, `real_ip_header X-Forwarded-For`) has to put the real client
+    into `$remote_addr` first.
   - Machines (the Sync API) have to be inside the trusted networks too.
 
 ---
