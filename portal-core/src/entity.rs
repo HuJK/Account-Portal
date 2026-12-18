@@ -792,3 +792,22 @@ impl GpuRequest {
             && self.end_at <= of.end_at
     }
 }
+
+/// A passkey of a portal account (DESIGN §8): signing in with it instead of the password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Passkey {
+    pub id: i64,
+    pub account: AccountId,
+    pub credential_id: Vec<u8>,
+    /// The COSE_Key as the authenticator sent it.
+    pub public_key: Vec<u8>,
+    pub alg: i64,
+    pub sign_count: u32,
+    pub name: String,
+    /// How the browser may reach it (`internal`, `hybrid`, `usb`, …), as it said.
+    pub transports: Vec<String>,
+    /// Synced to the maker's cloud.
+    pub backed_up: bool,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}

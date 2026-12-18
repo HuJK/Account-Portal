@@ -297,6 +297,9 @@ pub async fn account_update(
 #[serde(deny_unknown_fields)]
 pub struct PasswordReq {
     pub password: String,
+    /// Remove the account's passkeys too (DESIGN §8).
+    #[serde(default)]
+    pub revoke_passkeys: bool,
 }
 
 pub async fn account_password(
@@ -306,7 +309,7 @@ pub async fn account_password(
     Body(req): Body<PasswordReq>,
 ) -> Api<StatusCode> {
     app.write_as(&headers, move |cx, who| {
-        AccountService::set_password(cx, &who.actor, AccountId(id), &req.password)?;
+        AccountService::set_password(cx, &who.actor, AccountId(id), &req.password, req.revoke_passkeys)?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await

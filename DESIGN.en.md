@@ -566,7 +566,14 @@ GET/PATCH /me                        # profile
 PUT    /me/password                  # change password (old password required)
 GET/POST/DELETE /me/ssh-keys
 GET/POST/PATCH/DELETE /accounts                  # Accounts (portal logins); system admin. PUT /accounts/{a}/password resets
-                                                 #   the portal password and that of the linked machine accounts alike, ending the account's sessions (v0.33)
+                                                 #   the portal password and that of the linked machine accounts alike, ending the account's sessions (v0.33);
+                                                 #   {password, revoke_passkeys?} may remove their passkeys too (v0.35)
+POST   /auth/passkey/options          # a challenge to sign in with: {challenge, rp_id, origins, timeout} (v0.35, §8)
+POST   /auth/passkey/login            # {id, client_data_json, authenticator_data, signature, user_handle?} (base64url): as /auth/login
+GET    /me/passkeys                   # {enabled, rp_id, origins, passkeys: [{id, name, alg, transports, synced, created_at, last_used_at}]}
+POST   /me/passkeys/options           # {password}: the challenge, rp, user, algorithms and exclude to make one
+POST   /me/passkeys                   # {client_data_json, attestation_object, transports?, name?}
+PATCH/DELETE /me/passkeys/{id}        # {name}: rename; remove
 
 # self-registration (when team registration_mode is enabled, §2.7)
 GET    /register/{team}                   # signup page metadata (mode, required fields; v0.30 adds trusted_network)
@@ -1380,6 +1387,36 @@ normal group that is someone's primary gid") lives in the app layer.
     (`set_real_ip_from` that proxy, `real_ip_header X-Forwarded-For`) has to put the real client
     into `$remote_addr` first.
   - Machines (the Sync API) have to be inside the trusted networks too.
+- **Passkey sign-in** (v0.35, WebAuthn): signing in to the portal with a phone's or computer's
+  fingerprint, face, screen lock or a security key instead of the password. It signs in to the
+  portal only; ssh to the nodes still takes the password or a key, so the password stays.
+  - **Where**: `PORTAL_PASSKEY_ORIGINS` (comma-separated, every address of the portal, e.g.
+    `https://portal.example.edu,https://portal-in.example.edu`); unset, there are no passkeys.
+    Passkeys are bound to `PORTAL_PASSKEY_RP_ID` (by default the domain all those addresses are
+    under, e.g. `example.edu`), so one made at either address works at the other. Checking takes
+    only the listed addresses: other sites under the same domain cannot get a signature that
+    signs in to the portal. It takes https and a name (`http://localhost` aside); a page opened
+    by IP address cannot use them.
+  - **Making one**: signed in, on My settings, **giving the password once more** (a session alone
+    does not add a way in; wrong tries count as for changing the password); then the browser
+    verifies the user and makes a discoverable passkey (resident key, user verification
+    required). No attestation is asked for (`none`); the public key (COSE_Key), its algorithm
+    (ES256, EdDSA, RS256), the counter, a name and whether it is synced to a cloud are kept; at
+    most 20 per account. The account has a random user handle (`accounts.webauthn_id`) that
+    says nothing about the person.
+  - **Signing in**: the sign-in page has "Sign in with a passkey", and where the browser can, the
+    account field's suggestions list passkeys too. As with the password, only from the trusted
+    networks and rate-limited by address, and it gives the same kind of session. The server
+    checks: a challenge it gave, not used, within 5 minutes (`webauthn_challenges`, deleted when
+    used); a listed address; `rpIdHash`; the user present and verified; the signature; the
+    counter (when not 0 it has to move on; going back means the key was copied, refused); the
+    user handle. Anything wrong is the same 401.
+  - **Looking after them**: one's own passkeys can be renamed and removed. A system admin
+    resetting a password may "remove their passkeys too" (ticked by default): when somebody else
+    may have got in, a passkey they added does not stay. Deleting the account deletes them.
+  - The signature is checked with ring (`passkey` in `portal-server`, behind
+    `SignatureVerifier`, as password hashing is); CBOR, COSE, authenticator data and the checks
+    are in `webauthn` in `portal-core`.
 
 ---
 

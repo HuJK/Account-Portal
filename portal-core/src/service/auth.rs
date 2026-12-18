@@ -41,10 +41,14 @@ impl AuthService {
             }
             VerifyResult::Wrong | VerifyResult::Refused => return Err(DomainError::Unauthenticated),
         }
+        Self::session(cx, account.id)
+    }
+
+    /// A new session of the account, once it has shown who it is (a password, a passkey).
+    pub(crate) fn session(cx: &mut Cx<'_>, account: AccountId) -> Result<Login> {
         let (token, hash) = cx.new_secret("")?;
-        cx.store
-            .session_insert(&hash, account.id, cx.now, cx.now + SESSION_TTL)?;
-        let account = cx.store.account_get(account.id)?;
+        cx.store.session_insert(&hash, account, cx.now, cx.now + SESSION_TTL)?;
+        let account = cx.store.account_get(account)?;
         Ok(Login { token, account })
     }
 

@@ -18,6 +18,7 @@ mod job;
 mod node;
 mod notice;
 mod org;
+mod passkey;
 mod quota;
 mod registration;
 mod role;
@@ -38,6 +39,7 @@ pub use job::{JobService, NewJobRequest, STALE_AFTER};
 pub use node::{NodeService, ServerView, Servers};
 pub use notice::{Notice, NoticeService, TodoItem};
 pub use org::{NewTeam, OrgService, TeamPatch, TeamService};
+pub use passkey::{Assertion, CreationOptions, NewPasskey, PasskeyService, CHALLENGE_TTL};
 pub use quota::{Limit, QuotaRow, QuotaService, QuotaSettings, QuotaView, Tally, UsageAsk, UsagePage, UsageSummary};
 pub use registration::{Application, Approval, RegistrationForm, RegistrationService, Submitted, MAX_PENDING};
 pub use role::RoleService;
@@ -69,6 +71,8 @@ pub struct Cx<'a> {
     pub store: &'a mut dyn Store,
     pub hasher: &'a dyn PasswordHasher,
     pub verifier: &'a dyn PasswordVerifier,
+    /// Passkey signatures (DESIGN §8).
+    pub signatures: &'a dyn crate::webauthn::SignatureVerifier,
     pub random: &'a dyn RandomSource,
     /// Unix seconds.
     pub now: i64,

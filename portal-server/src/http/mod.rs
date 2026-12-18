@@ -13,6 +13,7 @@ mod gate;
 mod install;
 mod notices;
 mod onboarding;
+mod passkeys;
 mod people;
 mod quota;
 mod roles;
@@ -61,6 +62,8 @@ pub struct Settings {
     /// `https://portal.example.edu`: where a browser notification leads (§2.10). `None`:
     /// where the page was when the browser was allowed.
     pub public_url: Option<String>,
+    /// Where passkeys are used (DESIGN §8); `None`: not at all.
+    pub passkeys: Option<portal_core::webauthn::Site>,
 }
 
 impl Settings {
@@ -118,6 +121,7 @@ impl App {
             store,
             hasher: &self.crypt,
             verifier: &self.crypt,
+            signatures: &crate::passkey::RingSignatures,
             random: &self.random,
             now: now(),
         }
@@ -324,6 +328,14 @@ fn management() -> Router<AppRef> {
         // auth and self service
         .route("/auth/login", post(admin::login))
         .route("/auth/logout", post(admin::logout))
+        .route("/auth/passkey/options", post(passkeys::login_options))
+        .route("/auth/passkey/login", post(passkeys::login))
+        .route("/me/passkeys", get(passkeys::list).post(passkeys::create))
+        .route("/me/passkeys/options", post(passkeys::create_options))
+        .route(
+            "/me/passkeys/{passkey}",
+            axum::routing::patch(passkeys::rename).delete(passkeys::delete),
+        )
         .route("/me", get(admin::me).patch(admin::me_update))
         .route("/install", get(install::info))
         .route("/me/password", put(admin::me_password))

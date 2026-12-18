@@ -500,7 +500,14 @@ GET/PATCH /me                        # 基本資料
 PUT    /me/password                  # 改密碼（需舊密碼）
 GET/POST/DELETE /me/ssh-keys
 GET/POST/PATCH/DELETE /accounts                  # Account（portal 登入身分）；system admin。PUT /accounts/{a}/password 重設：
-                                                 #   portal 密碼與綁定的機器帳號密碼一起改，帳號的登入全部登出（v0.33）
+                                                 #   portal 密碼與綁定的機器帳號密碼一起改，帳號的登入全部登出（v0.33）；
+                                                 #   {password, revoke_passkeys?} 可一併移除他的 passkey（v0.35）
+POST   /auth/passkey/options          # 登入用的 challenge：{challenge, rp_id, origins, timeout}（v0.35，§8）
+POST   /auth/passkey/login            # {id, client_data_json, authenticator_data, signature, user_handle?}（base64url）：同 /auth/login
+GET    /me/passkeys                   # {enabled, rp_id, origins, passkeys: [{id, name, alg, transports, synced, created_at, last_used_at}]}
+POST   /me/passkeys/options           # {password}：建立用的 challenge、rp、user、algorithms、exclude
+POST   /me/passkeys                   # {client_data_json, attestation_object, transports?, name?}
+PATCH/DELETE /me/passkeys/{id}        # {name}：改名；移除
 
 # 自助註冊（team registration_mode 開啟時，§2.7）
 GET    /register/{team}                   # 註冊頁 metadata（mode、需填欄位；v0.30 加 trusted_network）
@@ -1240,6 +1247,12 @@ trigger 是保底防線——任何 bug 或手滑的 SQL 都撞不破不變量�
     這時要用 realip 模組（`set_real_ip_from` 那一層、`real_ip_header X-Forwarded-For`）先把真正的來源放進 `$remote_addr`。
     NAT 轉進來的連線若被改成閘道的位址（SNAT），也是同一個問題。
   - 機器（Sync API）也要在信任的網路裡。
+- **Passkey 登入**（v0.35，WebAuthn）：用手機或電腦的指紋、臉部辨識、螢幕鎖或安全金鑰登入 portal，不用輸入密碼。只是 portal 的登入；節點的 ssh 仍用密碼或公鑰，所以密碼照樣要有。
+  - **在哪裡用**：環境變數 `PORTAL_PASSKEY_ORIGINS`（逗號分隔，portal 的每個網址，例：`https://portal.example.edu,https://portal-in.example.edu`）；沒設就沒有 passkey。passkey 綁在 `PORTAL_PASSKEY_RP_ID`（預設是這些網址共同的網域，例：`example.edu`），所以在任一個網址建立的都能在另一個用。驗證時只認列出的網址：同一個網域底下的其他網站拿不到可以登入 portal 的簽章。要 https 與網域名稱（`http://localhost` 除外），用 IP 位址開的網頁不能用。
+  - **建立**：登入後在「個人設定」，**先再輸入一次密碼**（光有 session 不能多開一個門；錯的次數照改密碼的限制），瀏覽器再請使用者驗證、建立可探索的 passkey（resident key，必須驗證使用者）。不要求 attestation（`none`），只存公鑰（COSE_Key）、演算法（ES256、EdDSA、RS256）、計數器、名稱、是否同步到雲端；每個帳號最多 20 把。帳號有一個隨機的 user handle（`accounts.webauthn_id`），不含任何個人資料。
+  - **登入**：登入頁有「用 passkey 登入」，瀏覽器支援時帳號欄的自動填入也會列出 passkey。和密碼登入一樣只能從信任的網路、照位址 rate limit，成功後是同一種 session。server 檢查：challenge 是自己發的、沒用過、5 分鐘內（`webauthn_challenges`，用一次就刪）；網址在名單上；`rpIdHash`；使用者在場且已驗證；簽章；計數器（不是 0 時要往前，倒退表示金鑰被複製，拒絕）；user handle 對得上。任何一項不對都是同一個 401。
+  - **管理**：自己的 passkey 可以改名、移除。system admin 重設密碼時可以「也移除他的 passkey」（預設勾選）：帳號可能被別人用過時，別人加的 passkey 不會留下來。刪帳號一併刪除。
+  - 簽章用 ring 驗證（`portal-server` 的 `passkey`，在 `SignatureVerifier` 後面，和密碼雜湊一樣）；CBOR、COSE、authenticator data 與各項檢查在 `portal-core` 的 `webauthn`。
 
 ---
 

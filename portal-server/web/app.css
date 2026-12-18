@@ -452,3 +452,7 @@ details.more .timeline { border-top: 0; padding: 6px 0 12px; }
 .rule-item { display: flex; margin: 6px 0; }
 .rule-item small { display: block; }
 input.rule-n { width: 4.5em; margin: 0 4px; padding: 2px 4px; }
+
+/* Signing in with a passkey, under the password form. */
+.passkey-btn { width: 100%; margin-top: 10px; }
+.passkey-note { margin: 8px 0 0; }

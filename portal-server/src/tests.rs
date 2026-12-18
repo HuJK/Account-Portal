@@ -64,6 +64,7 @@ impl T {
             trust_proxy: false,
             trusted: None,
             public_url: None,
+            passkeys: None,
         };
         Self::with_settings(db, settings).await
     }
@@ -2908,6 +2909,7 @@ async fn outside_the_trusted_networks_only_registration() {
         trust_proxy: true,
         trusted: Networks::parse("10.0.0.0/8").unwrap(),
         public_url: None,
+        passkeys: None,
     };
     let t = T::with_settings(Db::memory(), settings).await;
     let (_, team) = t.team().await;
@@ -7737,4 +7739,287 @@ async fn default_identity_is_everybody() {
         .ok();
     let snap = t.get("/sync/v1/snapshot", &node01).await.ok().body;
     assert!(snap.get("machines").is_none());
+}
+
+/// A passkey as a phone or a laptop keeps one: an ES256 key and a counter, answering the way
+/// WebAuthn authenticators do (CBOR, authenticator data, a signature over it and the client
+/// data).
+struct Authenticator {
+    rng: ring::rand::SystemRandom,
+    pair: ring::signature::EcdsaKeyPair,
+    id: Vec<u8>,
+    count: u32,
+}
+
+impl Authenticator {
+    fn new(count: u32) -> Self {
+        use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let id = (0..16).map(|i| i as u8 * 7 + count as u8).collect();
+        Authenticator { rng, pair, id, count }
+    }
+
+    fn head(major: u8, n: usize) -> Vec<u8> {
+        match n {
+            0..=23 => vec![major << 5 | n as u8],
+            24..=255 => vec![major << 5 | 24, n as u8],
+            _ => vec![major << 5 | 25, (n >> 8) as u8, n as u8],
+        }
+    }
+
+    /// {1: 2, 3: -7, -1: 1, -2: x, -3: y}
+    fn cose(&self) -> Vec<u8> {
+        use ring::signature::KeyPair;
+        let p = self.pair.public_key().as_ref();
+        let mut k = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21];
+        k.extend(Self::head(2, 32));
+        k.extend(&p[1..33]);
+        k.push(0x22);
+        k.extend(Self::head(2, 32));
+        k.extend(&p[33..]);
+        k
+    }
+
+    fn auth_data(&self, rp_id: &str, flags: u8, credential: bool) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        let mut b = Sha256::digest(rp_id.as_bytes()).to_vec();
+        b.push(flags | if credential { 0x40 } else { 0 });
+        b.extend(self.count.to_be_bytes());
+        if credential {
+            b.extend([0u8; 16]);
+            b.extend((self.id.len() as u16).to_be_bytes());
+            b.extend(&self.id);
+            b.extend(self.cose());
+        }
+        b
+    }
+
+    fn client_data(kind: &str, challenge: &str, origin: &str) -> Vec<u8> {
+        json!({ "type": kind, "challenge": challenge, "origin": origin, "crossOrigin": false })
+            .to_string()
+            .into_bytes()
+    }
+
+    /// navigator.credentials.create: flags 0x05 = user present and verified.
+    fn make(&self, rp_id: &str, origin: &str, challenge: &str) -> Value {
+        use portal_core::webauthn::b64url;
+        let auth = self.auth_data(rp_id, 0x05, true);
+        // {"fmt": "none", "attStmt": {}, "authData": h'…'}
+        let mut att = vec![0xa3, 0x63];
+        att.extend(b"fmt");
+        att.push(0x64);
+        att.extend(b"none");
+        att.push(0x67);
+        att.extend(b"attStmt");
+        att.push(0xa0);
+        att.push(0x68);
+        att.extend(b"authData");
+        att.extend(Self::head(2, auth.len()));
+        att.extend(&auth);
+        json!({ "client_data_json": b64url(&Self::client_data("webauthn.create", challenge, origin)),
+                "attestation_object": b64url(&att), "transports": ["internal", "hybrid"], "name": "  my   laptop " })
+    }
+
+    /// navigator.credentials.get, the counter moving on.
+    fn sign(&mut self, rp_id: &str, origin: &str, challenge: &str, flags: u8, handle: &str) -> Value {
+        use portal_core::webauthn::b64url;
+        use sha2::{Digest, Sha256};
+        self.count += 1;
+        let auth = self.auth_data(rp_id, flags, false);
+        let cd = Self::client_data("webauthn.get", challenge, origin);
+        let mut msg = auth.clone();
+        msg.extend(Sha256::digest(&cd));
+        let sig = self.pair.sign(&self.rng, &msg).unwrap();
+        json!({ "id": b64url(&self.id), "client_data_json": b64url(&cd), "authenticator_data": b64url(&auth),
+                "signature": b64url(sig.as_ref()), "user_handle": handle })
+    }
+}
+
+/// Passkeys (DESIGN §8): made by a signed-in account that gives its password again, for the
+/// portal's own addresses only; signing in with one is a session like a password's, used once
+/// per challenge, verified user, the counter going forward. A reset by the system admin may
+/// take them away.
+#[tokio::test]
+async fn passkeys() {
+    use portal_core::webauthn::Site;
+    // without origins set there are none
+    let plain = T::new().await;
+    plain.post("/api/v1/auth/passkey/options", "", json!({})).await.is(404);
+
+    let origins = [
+        "https://portal.example.edu".to_string(),
+        "https://portal-in.example.edu".to_string(),
+    ];
+    let settings = Settings {
+        secure_cookies: true,
+        trust_proxy: false,
+        trusted: None,
+        public_url: None,
+        passkeys: Some(Site::new(&origins, None).unwrap()),
+    };
+    let t = T::with_settings(Db::memory(), settings).await;
+    let rp = "example.edu";
+    let (inside, outside, evil) = (
+        "https://portal-in.example.edu",
+        "https://portal.example.edu",
+        "https://evil.example.edu",
+    );
+    let alice = t.account("alice").await;
+    let bob = t.account("bob").await;
+    let list = t.get("/api/v1/me/passkeys", &alice).await.ok().body;
+    assert_eq!(
+        (&list["enabled"], &list["rp_id"], &list["passkeys"]),
+        (&json!(true), &json!(rp), &json!([]))
+    );
+
+    // making one takes the password again
+    let options = "/api/v1/me/passkeys/options";
+    t.post(options, &alice, json!({ "password": "wrong" })).await.is(422);
+    let o = t
+        .post(options, &alice, json!({ "password": "alice-password" }))
+        .await
+        .ok()
+        .body;
+    assert_eq!(
+        (&o["rp"]["id"], &o["user"]["name"], &o["algorithms"]),
+        (&json!(rp), &json!("alice"), &json!([-7, -8, -257]))
+    );
+    let mut key = Authenticator::new(0);
+    let made = key.make(rp, inside, o["challenge"].as_str().unwrap());
+    // not for somebody else, and not at another site under the same domain
+    t.post("/api/v1/me/passkeys", &bob, made.clone()).await.is(422);
+    let o = t
+        .post(options, &alice, json!({ "password": "alice-password" }))
+        .await
+        .ok()
+        .body;
+    let wrong = key.make(rp, evil, o["challenge"].as_str().unwrap());
+    t.post("/api/v1/me/passkeys", &alice, wrong).await.is(422);
+    let o = t
+        .post(options, &alice, json!({ "password": "alice-password" }))
+        .await
+        .ok()
+        .body;
+    let p = t
+        .post(
+            "/api/v1/me/passkeys",
+            &alice,
+            key.make(rp, inside, o["challenge"].as_str().unwrap()),
+        )
+        .await
+        .is(201)
+        .body;
+    assert_eq!(
+        (&p["name"], &p["alg"], &p["synced"]),
+        (&json!("my laptop"), &json!(-7), &json!(false))
+    );
+    // its challenge is used up, and the same passkey again is refused
+    t.post(
+        "/api/v1/me/passkeys",
+        &alice,
+        key.make(rp, inside, o["challenge"].as_str().unwrap()),
+    )
+    .await
+    .is(422);
+    let o = t
+        .post(options, &alice, json!({ "password": "alice-password" }))
+        .await
+        .ok()
+        .body;
+    assert_eq!(o["exclude"].as_array().unwrap().len(), 1);
+    t.post(
+        "/api/v1/me/passkeys",
+        &alice,
+        key.make(rp, inside, o["challenge"].as_str().unwrap()),
+    )
+    .await
+    .is(409);
+    let handle = o["user"]["id"].as_str().unwrap().to_string();
+
+    // signing in, at either address
+    let challenge = || async {
+        let c = t.post("/api/v1/auth/passkey/options", "", json!({})).await.ok().body;
+        assert_eq!(c["rp_id"], rp);
+        c["challenge"].as_str().unwrap().to_string()
+    };
+    let c = challenge().await;
+    let signed = key.sign(rp, outside, &c, 0x05, &handle);
+    let r = t.post("/api/v1/auth/passkey/login", "", signed.clone()).await.ok();
+    assert!(r.headers[SET_COOKIE].to_str().unwrap().starts_with("portal_session="));
+    let token = r.body["token"].as_str().unwrap().to_string();
+    assert_eq!(t.get("/api/v1/me", &token).await.ok().body["account"]["login"], "alice");
+    // a challenge signs in once
+    t.post("/api/v1/auth/passkey/login", "", signed).await.is(401);
+    // not from another site, not without the user verified, not with another signature,
+    // not with somebody else's handle, not with the counter gone back
+    let c = challenge().await;
+    t.post("/api/v1/auth/passkey/login", "", key.sign(rp, evil, &c, 0x05, &handle))
+        .await
+        .is(401);
+    let c = challenge().await;
+    t.post(
+        "/api/v1/auth/passkey/login",
+        "",
+        key.sign(rp, inside, &c, 0x01, &handle),
+    )
+    .await
+    .is(401);
+    let c = challenge().await;
+    let mut forged = key.sign(rp, inside, &c, 0x05, &handle);
+    let other = Authenticator::new(9).sign(rp, inside, &c, 0x05, &handle);
+    forged["signature"] = other["signature"].clone();
+    t.post("/api/v1/auth/passkey/login", "", forged).await.is(401);
+    let c = challenge().await;
+    t.post("/api/v1/auth/passkey/login", "", key.sign(rp, inside, &c, 0x05, "AAAA"))
+        .await
+        .is(401);
+    let c = challenge().await;
+    key.count = 0;
+    t.post(
+        "/api/v1/auth/passkey/login",
+        "",
+        key.sign(rp, inside, &c, 0x05, &handle),
+    )
+    .await
+    .is(401);
+    key.count = 10;
+    let c = challenge().await;
+    t.post("/api/v1/auth/passkey/login", "", key.sign(rp, inside, &c, 0x05, ""))
+        .await
+        .ok();
+    let listed = t.get("/api/v1/me/passkeys", &alice).await.ok().body;
+    assert!(listed["passkeys"][0]["last_used_at"].is_i64());
+
+    // the account's own to rename and remove
+    let id = p["id"].as_i64().unwrap();
+    let one = format!("/api/v1/me/passkeys/{id}");
+    t.patch(&one, &bob, json!({ "name": "mine" })).await.is(404);
+    t.delete(&one, &bob).await.is(404);
+    t.patch(&one, &alice, json!({ "name": "phone" })).await.is(204);
+    assert_eq!(
+        t.get("/api/v1/me/passkeys", &alice).await.ok().body["passkeys"][0]["name"],
+        "phone"
+    );
+
+    // a reset by the system admin may take them away
+    let account = t.get("/api/v1/me", &alice).await.ok().body["account"]["id"]
+        .as_i64()
+        .unwrap();
+    t.put(
+        &format!("/api/v1/accounts/{account}/password"),
+        &t.root,
+        json!({ "password": "a-new-password", "revoke_passkeys": true }),
+    )
+    .await
+    .is(204);
+    let c = challenge().await;
+    t.post(
+        "/api/v1/auth/passkey/login",
+        "",
+        key.sign(rp, inside, &c, 0x05, &handle),
+    )
+    .await
+    .is(401);
 }

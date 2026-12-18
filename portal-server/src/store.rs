@@ -758,6 +758,116 @@ impl Store for SqliteStore<'_> {
         .map(drop)
     }
 
+    // ---- passkeys ------------------------------------------------------------------------
+    fn account_webauthn_id(&self, id: AccountId) -> Result<Option<Vec<u8>>> {
+        self.one("SELECT webauthn_id FROM accounts WHERE id = ?1", [id.0], |r| r.get(0))
+            .map_err(missing("account", id.0))
+    }
+    fn account_set_webauthn_id(&mut self, id: AccountId, handle: &[u8]) -> Result<()> {
+        self.exec_one(
+            "UPDATE accounts SET webauthn_id = ?2 WHERE id = ?1",
+            params![id.0, handle],
+            "account",
+            id.0,
+        )
+    }
+    fn passkey_insert(&mut self, p: &Passkey) -> Result<i64> {
+        self.insert(
+            "INSERT INTO passkeys (account_id, credential_id, public_key, alg, sign_count, name, transports, backed_up, \
+             created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                p.account.0,
+                p.credential_id,
+                p.public_key,
+                p.alg,
+                p.sign_count,
+                p.name,
+                serde_json::to_string(&p.transports).unwrap_or_else(|_| "[]".into()),
+                p.backed_up,
+                p.created_at
+            ],
+        )
+    }
+    fn passkey_by_credential(&self, credential_id: &[u8]) -> Result<Option<Passkey>> {
+        self.one(
+            &format!("SELECT {PASSKEY} FROM passkeys WHERE credential_id = ?1"),
+            [credential_id],
+            passkey,
+        )
+        .optional()
+        .map_err(db)
+    }
+    fn passkeys_of_account(&self, account: AccountId) -> Result<Vec<Passkey>> {
+        self.rows(
+            &format!("SELECT {PASSKEY} FROM passkeys WHERE account_id = ?1 ORDER BY created_at, id"),
+            [account.0],
+            passkey,
+        )
+    }
+    fn passkey_used(&mut self, id: i64, sign_count: u32, backed_up: bool, now: i64) -> Result<()> {
+        self.exec_one(
+            "UPDATE passkeys SET sign_count = ?2, backed_up = ?3, last_used_at = ?4 WHERE id = ?1",
+            params![id, sign_count, backed_up, now],
+            "passkey",
+            id,
+        )
+    }
+    fn passkey_rename(&mut self, account: AccountId, id: i64, name: &str) -> Result<()> {
+        self.exec_one(
+            "UPDATE passkeys SET name = ?3 WHERE id = ?1 AND account_id = ?2",
+            params![id, account.0, name],
+            "passkey",
+            id,
+        )
+    }
+    fn passkey_delete(&mut self, account: AccountId, id: i64) -> Result<()> {
+        self.exec_one(
+            "DELETE FROM passkeys WHERE id = ?1 AND account_id = ?2",
+            params![id, account.0],
+            "passkey",
+            id,
+        )
+    }
+    fn passkeys_delete_of_account(&mut self, account: AccountId) -> Result<usize> {
+        self.exec("DELETE FROM passkeys WHERE account_id = ?1", [account.0])
+    }
+    fn webauthn_challenge_insert(
+        &mut self,
+        challenge: &[u8],
+        account: Option<AccountId>,
+        purpose: &str,
+        expires_at: i64,
+    ) -> Result<()> {
+        self.exec(
+            "INSERT INTO webauthn_challenges (challenge, account_id, purpose, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![challenge, account.map(|a| a.0), purpose, expires_at],
+        )
+        .map(drop)
+    }
+    fn webauthn_challenge_take(
+        &mut self,
+        challenge: &[u8],
+        purpose: &str,
+        now: i64,
+    ) -> Result<Option<Option<AccountId>>> {
+        let found: Option<Option<i64>> = self
+            .one(
+                "DELETE FROM webauthn_challenges WHERE challenge = ?1 AND purpose = ?2 AND expires_at > ?3 \
+                 RETURNING account_id",
+                params![challenge, purpose, now],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        Ok(found.map(|a| a.map(AccountId)))
+    }
+    fn webauthn_challenges_purge(&mut self, now: i64) -> Result<usize> {
+        self.exec("DELETE FROM webauthn_challenges WHERE expires_at <= ?1", [now])?;
+        self.one("SELECT count(*) FROM webauthn_challenges", [], |r| r.get::<_, i64>(0))
+            .map(|n| n as usize)
+            .map_err(db)
+    }
+
     // ---- users --------------------------------------------------------------------------
     fn user_get(&self, id: UserId) -> Result<User> {
         self.one(&format!("SELECT {USER} FROM users u WHERE u.id = ?1"), [id.0], user)
@@ -2819,6 +2929,25 @@ fn node(r: &Row<'_>) -> rusqlite::Result<Node> {
         seen_at: r.get(4)?,
         identity: r.get::<_, Option<i64>>(5)?.map(IdentityId),
         own_host_groups: r.get(6)?,
+    })
+}
+
+const PASSKEY: &str = "id, account_id, credential_id, public_key, alg, sign_count, name, transports, backed_up, \
+                       created_at, last_used_at";
+
+fn passkey(r: &Row<'_>) -> rusqlite::Result<Passkey> {
+    Ok(Passkey {
+        id: r.get(0)?,
+        account: AccountId(r.get(1)?),
+        credential_id: r.get(2)?,
+        public_key: r.get(3)?,
+        alg: r.get(4)?,
+        sign_count: r.get(5)?,
+        name: r.get(6)?,
+        transports: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+        backed_up: r.get(8)?,
+        created_at: r.get(9)?,
+        last_used_at: r.get(10)?,
     })
 }
 

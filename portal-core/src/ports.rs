@@ -189,6 +189,39 @@ pub trait Store {
     /// Every session of the account except `keep`; also drops expired sessions of anybody.
     fn session_delete_others(&mut self, account: AccountId, keep: Option<&TokenHash>, now: i64) -> Result<()>;
 
+    // ---- passkeys (DESIGN §8) -----------------------------------------------------------
+    /// The account's user handle for passkeys: random, made with its first passkey.
+    fn account_webauthn_id(&self, id: AccountId) -> Result<Option<Vec<u8>>>;
+    fn account_set_webauthn_id(&mut self, id: AccountId, handle: &[u8]) -> Result<()>;
+    fn passkey_insert(&mut self, p: &Passkey) -> Result<i64>;
+    fn passkey_by_credential(&self, credential_id: &[u8]) -> Result<Option<Passkey>>;
+    fn passkeys_of_account(&self, account: AccountId) -> Result<Vec<Passkey>>;
+    /// After a sign-in with it.
+    fn passkey_used(&mut self, id: i64, sign_count: u32, backed_up: bool, now: i64) -> Result<()>;
+    /// NotFound unless it is the account's.
+    fn passkey_rename(&mut self, account: AccountId, id: i64, name: &str) -> Result<()>;
+    fn passkey_delete(&mut self, account: AccountId, id: i64) -> Result<()>;
+    /// All of an account's; how many there were.
+    fn passkeys_delete_of_account(&mut self, account: AccountId) -> Result<usize>;
+    /// A challenge handed out for making a passkey (`account`) or signing in (`None`).
+    fn webauthn_challenge_insert(
+        &mut self,
+        challenge: &[u8],
+        account: Option<AccountId>,
+        purpose: &str,
+        expires_at: i64,
+    ) -> Result<()>;
+    /// Used up: whose it was (`Some(None)` for signing in), or `None` when there is no such
+    /// challenge for `purpose` that has not expired.
+    fn webauthn_challenge_take(
+        &mut self,
+        challenge: &[u8],
+        purpose: &str,
+        now: i64,
+    ) -> Result<Option<Option<AccountId>>>;
+    /// Drops expired challenges; how many are left.
+    fn webauthn_challenges_purge(&mut self, now: i64) -> Result<usize>;
+
     // ---- users --------------------------------------------------------------------------
     fn user_get(&self, id: UserId) -> Result<User>;
     fn user_find_by_username(&self, team: TeamId, username: &str) -> Result<Option<User>>;

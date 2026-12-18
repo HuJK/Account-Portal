@@ -12,5 +12,6 @@ pub mod service;
 pub mod storage;
 pub mod tag;
 pub mod vo;
+pub mod webauthn;
 
 pub use error::DomainError;

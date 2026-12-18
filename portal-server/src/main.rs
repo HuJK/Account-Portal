@@ -4,6 +4,7 @@ mod crypt;
 mod db;
 mod http;
 mod limiter;
+mod passkey;
 mod push;
 mod store;
 #[cfg(test)]
@@ -36,6 +37,9 @@ environment:
                             (default /usr/local/share/account-portal)
   PORTAL_PUBLIC_URL         where a browser notification leads, e.g. https://portal.example.edu
                             (default: wherever the page was when the browser was allowed)
+  PORTAL_PASSKEY_ORIGINS    where the portal is opened, for passkeys, e.g.
+                            https://portal.example.edu,https://portal-in.example.edu (default: no passkeys)
+  PORTAL_PASSKEY_RP_ID      the domain passkeys are bound to (default: the longest one all of those are under)
   PORTAL_INSECURE_COOKIES=1 session cookie without Secure, for plain-HTTP testing only";
 
 fn flag(name: &str) -> bool {
@@ -45,6 +49,21 @@ fn flag(name: &str) -> bool {
 fn app(db_path: &str) -> Result<http::AppRef> {
     let trusted = http::Networks::parse(&std::env::var("PORTAL_TRUSTED_NETWORKS").unwrap_or_default())
         .map_err(|e| anyhow::anyhow!("PORTAL_TRUSTED_NETWORKS: {e}"))?;
+    let origins: Vec<String> = std::env::var("PORTAL_PASSKEY_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|o| o.trim().to_string())
+        .filter(|o| !o.is_empty())
+        .collect();
+    let passkeys = if origins.is_empty() {
+        None
+    } else {
+        let rp_id = std::env::var("PORTAL_PASSKEY_RP_ID").ok();
+        Some(
+            portal_core::webauthn::Site::new(&origins, rp_id.as_deref())
+                .map_err(|e| anyhow::anyhow!("PORTAL_PASSKEY_ORIGINS: {e}"))?,
+        )
+    };
     // Opens the file, applies pragmas and pending migrations.
     let db = db::Db::open(db_path)?;
     Ok(http::App::new(
@@ -57,6 +76,7 @@ fn app(db_path: &str) -> Result<http::AppRef> {
                 .ok()
                 .map(|u| u.trim().trim_end_matches('/').to_string())
                 .filter(|u| !u.is_empty()),
+            passkeys,
         },
     ))
 }

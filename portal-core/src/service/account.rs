@@ -92,7 +92,15 @@ impl AccountService {
     /// linked to the account, as changing one's own password does, so the two stay the same.
     /// Ends every session of the account. (A team admin's reset of a user changes the machine
     /// password only: it must not be a way into somebody's portal login.)
-    pub fn set_password(cx: &mut Cx<'_>, actor: &Actor, id: AccountId, password: &str) -> Result<()> {
+    /// Resets the password, on the account's machines too, and signs it out everywhere. With
+    /// `revoke_passkeys`, its passkeys go as well: for an account somebody else got into.
+    pub fn set_password(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        id: AccountId,
+        password: &str,
+        revoke_passkeys: bool,
+    ) -> Result<()> {
         authorize(actor, Action::ManageAccounts)?;
         check_password(password)?;
         let account = cx.store.account_get(id)?;
@@ -114,12 +122,17 @@ impl AccountService {
             )?;
         }
         cx.store.session_delete_others(id, None, cx.now)?;
+        let passkeys = if revoke_passkeys {
+            cx.store.passkeys_delete_of_account(id)?
+        } else {
+            0
+        };
         cx.audit(
             actor,
             AuditScope::Global,
             "account.set_password",
             format!("account:{}", account.login),
-            json!({ "users": users.len() }),
+            json!({ "users": users.len(), "passkeys_removed": passkeys }),
         )
     }
 

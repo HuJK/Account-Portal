@@ -601,9 +601,44 @@ window.addEventListener('hashchange', () => {
 
 // ---- login -----------------------------------------------------------------------------
 
+// Passkeys (DESIGN §8): WebAuthn takes and gives ArrayBuffers, the API base64url.
+const b64u = {
+  enc: (buf) => {
+    let s = '';
+    for (const b of new Uint8Array(buf)) s += String.fromCharCode(b);
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  },
+  dec: (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0)).buffer,
+};
+const passkeySupported = () => !!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.get);
+/** Why a passkey did not work, in words: cancelled, timed out, or the browser's reason. */
+function passkeyError(e) {
+  if (e && e.name === 'NotAllowedError') return tr('已取消、逾時，或這個裝置沒有這裡的 passkey', 'Cancelled, timed out, or no passkey for here on this device');
+  if (e && e.name === 'InvalidStateError') return tr('這個裝置已經有這個帳號的 passkey', 'This device has a passkey of this account already');
+  if (e && e.name === 'SecurityError') return tr('這個網址不能使用 passkey', 'Passkeys do not work at this address');
+  return describe(e);
+}
+let passkeyWait = null;
+
+/** Signs in with a passkey: picked from a list (the button) or from the account field's
+ *  suggestions (`conditional`, where the browser offers it). True once signed in. */
+async function passkeyLogin(o, conditional) {
+  if (passkeyWait) passkeyWait.abort();
+  const ctl = new AbortController();
+  passkeyWait = ctl;
+  const request = { publicKey: { challenge: b64u.dec(o.challenge), rpId: o.rp_id, timeout: o.timeout, userVerification: 'required' }, signal: ctl.signal };
+  if (conditional) request.mediation = 'conditional';
+  const cred = await navigator.credentials.get(request);
+  if (!cred) return false;
+  const r = cred.response;
+  await api('POST', '/auth/passkey/login', { id: b64u.enc(cred.rawId), client_data_json: b64u.enc(r.clientDataJSON),
+    authenticator_data: b64u.enc(r.authenticatorData), signature: b64u.enc(r.signature), user_handle: r.userHandle ? b64u.enc(r.userHandle) : '' });
+  return true;
+}
+
 function showLogin() {
   const fields = [
-    { name: 'login', label: tr('帳號', 'Account'), autocomplete: 'username', required: true },
+    { name: 'login', label: tr('帳號', 'Account'), autocomplete: 'username webauthn', required: true },
     { name: 'password', label: tr('密碼', 'Password'), type: 'password', autocomplete: 'current-password', required: true },
   ];
   const form = makeForm({
@@ -611,18 +646,67 @@ function showLogin() {
     onSubmit: async (v) => {
       if (!v.login || !v.password) throw new Error(tr('請輸入帳號與密碼', 'Enter your account and password'));
       await api('POST', '/auth/login', { login: v.login, password: v.password });
+      if (passkeyWait) passkeyWait.abort();
       await loadMe();
       render();
     },
   });
+  // Shown once the portal says passkeys work at this address. A challenge is fetched ahead,
+  // so that the click itself asks the browser: Safari takes a passkey request only then.
+  const said = h('p', { class: 'muted small passkey-note', hidden: true });
+  const signedIn = async () => { await loadMe(); render(); };
+  const failed = (e) => {
+    said.textContent = e && e.status === 401 ? tr('這個 passkey 不能登入：可能已被移除，請改用密碼', 'This passkey cannot sign in: it may have been removed; use the password') : passkeyError(e);
+    said.hidden = false;
+  };
+  let fresh = null;
+  const prefetch = async () => {
+    try { fresh = { o: await api('POST', '/auth/passkey/options', {}), at: Date.now() }; } catch { fresh = null; }
+    return fresh;
+  };
+  const button = h('button', { class: 'passkey-btn', type: 'button', hidden: true, onclick: async () => {
+    said.hidden = true;
+    button.disabled = true;
+    try {
+      const f = fresh && Date.now() - fresh.at < 240000 ? fresh : await prefetch();
+      fresh = null;
+      if (!f) throw new Error(tr('現在不能用 passkey 登入，請稍後再試', 'Signing in with a passkey does not work right now; try again later'));
+      if (await passkeyLogin(f.o, false)) await signedIn();
+    } catch (e) {
+      failed(e);
+    } finally {
+      button.disabled = false;
+      prefetch();
+    }
+  } }, tr('用 passkey 登入', 'Sign in with a passkey'));
   app.replaceChildren(h('div', { class: 'login-wrap' },
     h('div', { class: 'login' },
       h('div', { class: 'brand' }, h('span', { class: 'brand-mark' }, 'P'), 'Account Portal'),
       h('p', { class: 'lead' }, tr('用 portal 帳號登入。節點上的帳號與 portal 帳號是同一組密碼。',
         'Sign in with your portal account. Your accounts on the nodes use the same password as the portal account.')),
-      form,
+      form, button, said,
       h('div', { class: 'lang-row' }, langSwitch()))));
   form.elements.login.focus();
+  if (!passkeySupported()) return;
+  (async () => {
+    if (!await prefetch()) return; // none here
+    const o = fresh.o;
+    if (!o.origins.includes(location.origin)) {
+      said.replaceChildren(tr('passkey 請從 ', 'For a passkey, open '), h('a', { href: o.origins[0] }, o.origins[0]), tr(' 登入。', '.'));
+      said.hidden = false;
+      return;
+    }
+    button.hidden = false;
+    // The account field offers passkeys too, where the browser can; with a challenge of its own.
+    if (!(PublicKeyCredential.isConditionalMediationAvailable && await PublicKeyCredential.isConditionalMediationAvailable())) return;
+    try {
+      const c = await api('POST', '/auth/passkey/options', {});
+      if (await passkeyLogin(c, true)) await signedIn();
+    } catch (e) {
+      // Unasked, it says nothing unless a passkey was picked and the portal refused it.
+      if (e instanceof ApiError) failed(e);
+    }
+  })();
 }
 
 // From outside the trusted networks only a team's registration form is open (DESIGN §8).
@@ -1046,6 +1130,7 @@ async function pageMe() {
         !anyAdmin() ? badge(tr('一般使用者', 'regular user')) : null)))));
   const idents = await myIdentitiesPanel();
   if (idents) sections.push(idents);
+  const passkeys = await passkeysPanel();
 
   sections.push(panel(tr('變更密碼', 'Change password'), { sub: tr('同時更新 portal 與每個 team 節點上的密碼，並登出其他裝置。',
     'Updates the password for the portal and on every team\'s nodes, and signs out your other devices.') },
@@ -1063,6 +1148,7 @@ async function pageMe() {
         toast(tr('密碼已變更；節點會在下一次同步後套用', 'Password changed; the nodes apply it at the next sync'));
       },
     })));
+  if (passkeys) sections.push(passkeys);
 
   for (const u of me.users) {
     const t = await team(u.team_id).catch(() => null);
@@ -1083,6 +1169,102 @@ async function pageMe() {
     sections.push(sshKeysPanel(tr(`SSH 公鑰：${label}`, `SSH public keys: ${label}`), keys, `/me/ssh-keys`, q));
   }
   return h('div', { class: 'page' }, pageHead(tr('個人設定', 'My settings')), ...sections);
+}
+
+/** The second step of adding a passkey: the browser makes it on a click, and the portal keeps it. */
+function passkeyMake(o, name) {
+  const said = h('div', { class: 'form-error', hidden: true });
+  let dlg;
+  const go = h('button', { class: 'primary', type: 'button', onclick: async () => {
+    said.hidden = true;
+    go.disabled = true;
+    try {
+      let cred;
+      try {
+        cred = await navigator.credentials.create({ publicKey: {
+          challenge: b64u.dec(o.challenge), rp: { id: o.rp.id, name: o.rp.name },
+          user: { id: b64u.dec(o.user.id), name: o.user.name, displayName: o.user.display_name },
+          pubKeyCredParams: o.algorithms.map((alg) => ({ type: 'public-key', alg })),
+          excludeCredentials: o.exclude.map((id) => ({ type: 'public-key', id: b64u.dec(id) })),
+          authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
+          attestation: 'none', timeout: o.timeout,
+        } });
+      } catch (e) { throw new Error(passkeyError(e)); }
+      const res = cred.response;
+      await api('POST', '/me/passkeys', { client_data_json: b64u.enc(res.clientDataJSON), attestation_object: b64u.enc(res.attestationObject),
+        transports: res.getTransports ? res.getTransports() : [], name });
+      dlg.close();
+      toast(tr('已新增 passkey', 'Passkey added'));
+      await refresh();
+    } catch (e) {
+      said.textContent = e instanceof ApiError ? describe(e) : e.message;
+      said.hidden = false;
+      go.disabled = false;
+    }
+  } }, tr('建立 passkey', 'Make the passkey'));
+  dlg = openDialog(tr('新增 passkey', 'Add a passkey'),
+    h('p', null, tr('按下按鈕，照瀏覽器的指示用指紋、臉部辨識、螢幕鎖或安全金鑰建立。5 分鐘內有效。', 'Press the button and follow the browser: a fingerprint, your face, the screen lock or a security key. Good for 5 minutes.')),
+    said, h('div', { class: 'row' }, go, h('button', { type: 'button', onclick: () => dlg.close() }, tr('取消', 'Cancel'))));
+}
+
+/** A name for a new passkey from where it is made: "Chrome on Windows" and the like. */
+function devicePasskeyName() {
+  const ua = navigator.userAgent;
+  const os = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android' : /Mac OS X/.test(ua) ? 'macOS'
+    : /Windows/.test(ua) ? 'Windows' : /CrOS/.test(ua) ? 'ChromeOS' : /Linux/.test(ua) ? 'Linux' : '';
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : '';
+  return [browser, os].filter(Boolean).join(tr(' · ', ' on ')) || 'passkey';
+}
+
+/** The account's passkeys (DESIGN §8): sign in to the portal without the password. Made only
+ *  at the portal's own addresses, giving the password once more. */
+async function passkeysPanel() {
+  const r = await api('GET', '/me/passkeys').catch(() => null);
+  if (!r || !r.enabled) return null;
+  const here = r.origins.includes(location.origin);
+  const add = h('button', { class: 'primary', type: 'button', disabled: !here || !passkeySupported(), onclick: () => formDialog({
+    title: tr('新增 passkey', 'Add a passkey'), columns: 1, submitText: tr('下一步', 'Next'),
+    intro: tr('先輸入目前的密碼，接著瀏覽器會請你用指紋、臉部辨識、螢幕鎖或安全金鑰建立 passkey。也可以選「使用手機」，用手機掃 QR code 存在手機上。',
+      'Give your current password first; then the browser asks you to make the passkey with a fingerprint, your face, the screen lock or a security key. "Use a phone" keeps it on your phone by scanning a QR code.'),
+    fields: [
+      { name: 'password', label: tr('目前的密碼', 'Current password'), type: 'password', autocomplete: 'current-password', required: true, wide: true },
+      { name: 'name', label: tr('名稱', 'Name'), value: devicePasskeyName(), wide: true, hint: tr('之後認得出是哪一個就好，例如「辦公室電腦」', 'So you know it later, e.g. "office desktop"') },
+    ],
+    // The password first; then a click of its own asks the browser (Safari takes a passkey
+    // request only straight from a click).
+    onSubmit: async (v) => {
+      let o;
+      try {
+        o = await api('POST', '/me/passkeys/options', { password: v.password });
+      } catch (e) {
+        if (e instanceof ApiError && /current password/.test(e.message)) throw new Error(tr('目前的密碼不對', 'The current password is wrong'));
+        throw e;
+      }
+      setTimeout(() => passkeyMake(o, v.name));
+    },
+  }) }, tr('新增 passkey', 'Add a passkey'));
+  const rows = r.passkeys.map((p) => h('tr', null,
+    h('td', null, p.name, p.synced ? [' ', badge(tr('已同步', 'synced'), 'ok')] : null),
+    h('td', null, fmtTime(p.created_at)),
+    h('td', null, p.last_used_at ? fmtTime(p.last_used_at) : h('span', { class: 'faint' }, tr('還沒用過', 'not yet'))),
+    h('td', { class: 'actions' },
+      h('button', { class: 'small', type: 'button', onclick: () => formDialog({
+        title: tr('改名', 'Rename'), columns: 1, submitText: tr('儲存', 'Save'),
+        fields: [{ name: 'name', label: tr('名稱', 'Name'), value: p.name, wide: true }],
+        onSubmit: (v) => act(() => api('PATCH', `/me/passkeys/${p.id}`, { name: v.name }), tr('已改名', 'Renamed')),
+      }) }, tr('改名', 'Rename')), ' ',
+      h('button', { class: 'small danger', type: 'button', onclick: () => confirmAction({
+        title: tr(`移除「${p.name}」？`, `Remove "${p.name}"?`), confirmText: tr('移除', 'Remove'),
+        message: tr('之後不能再用它登入 portal；裝置上的 passkey 請自己在裝置的密碼管理裡刪掉。', 'It no longer signs in to the portal; delete it from the device\'s password manager yourself.'),
+        onConfirm: () => act(() => api('DELETE', `/me/passkeys/${p.id}`), tr('已移除', 'Removed')),
+      }) }, tr('移除', 'Remove')))));
+  return panel('Passkey', { flush: true, actions: add,
+    sub: tr('用手機或電腦的指紋、臉部辨識、螢幕鎖登入 portal，不用輸入密碼。只用來登入 portal；節點的 ssh 仍用密碼或公鑰。',
+      'Sign in to the portal with your phone\'s or computer\'s fingerprint, face or screen lock instead of the password. For the portal only; ssh to the nodes still takes the password or a key.') },
+    here ? null : h('div', { class: 'notice warn' }, tr('passkey 只能在這些網址新增與使用：', 'Passkeys are added and used at these addresses only: '),
+      r.origins.map((o, i) => [i ? '、' : null, h('a', { href: o }, o)])),
+    here && !passkeySupported() ? h('div', { class: 'notice warn' }, tr('這個瀏覽器不支援 passkey。', 'This browser does not support passkeys.')) : null,
+    table([tr('名稱', 'Name'), tr('建立', 'Made'), tr('最後使用', 'Last used'), ''], rows, tr('還沒有 passkey。', 'No passkeys yet.')));
 }
 
 function sshKeysPanel(title, keys, base, query = '') {
@@ -3533,9 +3715,12 @@ async function pageAccounts() {
         title: tr(`重設 ${a.login} 的密碼`, `Reset the password of ${a.login}`),
         intro: tr('portal 登入密碼和他綁定的節點帳號密碼一起改成這個；節點下一次同步後生效，他現在的登入都會被登出。',
           'Sets the portal sign-in password and the password of the node accounts linked to it alike; the nodes take it at their next sync, and every session of the account ends.'), columns: 1,
-        fields: [{ name: 'password', label: tr('新密碼', 'New password'), type: 'password', autocomplete: 'new-password' }], submitText: tr('重設', 'Reset'),
+        fields: [{ name: 'password', label: tr('新密碼', 'New password'), type: 'password', autocomplete: 'new-password' },
+          { name: 'revoke', label: tr('也移除他的 passkey', 'Remove their passkeys too'), type: 'checkbox', value: true,
+            hint: tr('帳號可能被別人用過時要勾：不然對方加的 passkey 還能登入', 'Tick it when somebody else may have got in: a passkey they added would still sign in') }],
+        submitText: tr('重設', 'Reset'),
         onSubmit: async (v) => {
-          await api('PUT', `/accounts/${a.id}/password`, { password: v.password });
+          await api('PUT', `/accounts/${a.id}/password`, { password: v.password, revoke_passkeys: v.revoke });
           toast(tr('已重設', 'Reset done'));
         },
       }) }, tr('重設密碼', 'Reset password')), ' ',
