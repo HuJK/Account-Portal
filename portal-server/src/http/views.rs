@@ -33,8 +33,7 @@ pub fn team(t: &Team, ranges: Option<&RangeSet>, admin: bool) -> Value {
         "registration_mode": format!("{:?}", t.registration_mode).to_lowercase(),
         "max_owned_groups": t.max_owned_groups, "max_groups_per_user": t.max_groups_per_user,
         "group_approval": t.group_approval, "project_notes": t.project_notes,
-        "gpu_max_days": t.gpu_max_days,
-        "gpu_auto": t.gpu_auto.map(|(g, d)| json!({ "gpus": g, "days": d })),
+        "gpu_rules": t.gpu_rules.to_json(),
         "everyone_group": t.everyone_group.map(|g| g.0),
     });
     if let Some(r) = ranges {
@@ -101,6 +100,7 @@ pub fn group_detail(d: &GroupDetail) -> Value {
     v["owner"] = json!(d.owner);
     v["admins"] = json!(d.admins);
     v["members"] = json!(d.members);
+    v["planners"] = json!(d.planners);
     v
 }
 

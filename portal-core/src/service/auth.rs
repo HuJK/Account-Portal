@@ -78,6 +78,7 @@ impl AuthService {
             owner_of: roles.owner_of,
             admin_of: roles.admin_of,
             member_of: roles.member_of,
+            plans_of: roles.plans_of,
             team_perms,
             identities: store
                 .identity_memberships(account.id)?

@@ -117,6 +117,8 @@ pub struct GroupRoles {
     pub owner_of: BTreeSet<GroupId>,
     pub admin_of: BTreeSet<GroupId>,
     pub member_of: BTreeSet<GroupId>,
+    /// Groups with the entitlement `plans` (DESIGN §11.2).
+    pub plans_of: BTreeSet<GroupId>,
 }
 
 #[derive(Debug, Clone)]
@@ -234,6 +236,10 @@ pub trait Store {
     fn group_set_members(&mut self, id: GroupId, members: &[UserId]) -> Result<()>;
     fn group_admins(&self, id: GroupId) -> Result<Vec<UserId>>;
     fn group_set_admins(&mut self, id: GroupId, admins: &[UserId]) -> Result<()>;
+    /// Members given an entitlement of the group (DESIGN §11.2), and setting them: only
+    /// members; leaving the group takes it away.
+    fn group_entitled(&self, id: GroupId, entitlement: &str) -> Result<Vec<UserId>>;
+    fn group_set_entitled(&mut self, id: GroupId, entitlement: &str, users: &[UserId]) -> Result<()>;
     /// (group, member) pairs of a whole team, for the snapshot.
     fn memberships_of_team(&self, team: TeamId) -> Result<Vec<(GroupId, UserId)>>;
     /// Normal groups the user owns.
@@ -531,6 +537,7 @@ pub trait Store {
     /// Adds GPUs seen for the first time, refreshes the rest, marks those missing absent.
     fn gpus_sync(&mut self, node: NodeId, seen: &[portal_types::access::ReportedGpu]) -> Result<()>;
     fn gpu_set_identity(&mut self, id: GpuId, identity: Option<IdentityId>) -> Result<()>;
+    fn gpu_set_tags(&mut self, id: GpuId, tags: &crate::tag::Tags) -> Result<()>;
     fn gpu_request_insert(&mut self, r: &GpuRequest) -> Result<GpuRequestId>;
     fn gpu_request_get(&self, id: GpuRequestId) -> Result<GpuRequest>;
     fn gpu_request_update(&mut self, r: &GpuRequest) -> Result<()>;
@@ -539,6 +546,8 @@ pub trait Store {
     /// Plans (and changes of them) with the node among their servers that end after `from`,
     /// whatever their state.
     fn gpu_requests_of_node(&self, node: NodeId, from: i64) -> Result<Vec<GpuRequest>>;
+    /// Approved plans (not changes) an account asked for that end after `from`.
+    fn gpu_requests_of_requester(&self, account: AccountId, from: i64) -> Result<Vec<GpuRequest>>;
     fn gpu_requests_pending(&self, team: TeamId) -> Result<Vec<GpuRequest>>;
     /// Approved requests with reminders still to send: ending before `to`, `told` below 3.
     fn gpu_requests_to_tell(&self, to: i64) -> Result<Vec<GpuRequest>>;

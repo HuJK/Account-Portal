@@ -20,6 +20,9 @@ pub struct Actor {
     pub owner_of: BTreeSet<GroupId>,
     pub admin_of: BTreeSet<GroupId>,
     pub member_of: BTreeSet<GroupId>,
+    /// Groups whose plans the account's users may ask for and look after besides their owner
+    /// and admins: the entitlement `plans` (DESIGN §11.2).
+    pub plans_of: BTreeSet<GroupId>,
     /// What the account's roles let it do, per team (DESIGN §3.1).
     pub team_perms: std::collections::BTreeMap<TeamId, BTreeSet<Permission>>,
     /// Identities the account holds, with the end of each membership (DESIGN §2.11).
@@ -162,6 +165,12 @@ pub enum Action {
         scope: TeamScope,
         group: GroupId,
     },
+    /// Ask for plans of `group` and change, withdraw and end them (DESIGN §11.2): its owner and
+    /// admins, and members given the entitlement `plans`.
+    ManagePlans {
+        scope: TeamScope,
+        group: GroupId,
+    },
     /// Create, change, archive and restore volumes of `group`: its owner and admins.
     /// Handing a volume to another group is the owner's alone.
     TransferVolume {
@@ -226,6 +235,9 @@ pub fn authorize(actor: &Actor, action: Action) -> Result<()> {
         Action::EditMembers { scope, group } => team_admin(&scope) || owner(&group) || actor.admin_of.contains(&group),
         Action::ManageVolumes { scope, group } => {
             team_admin(&scope) || owner(&group) || actor.admin_of.contains(&group)
+        }
+        Action::ManagePlans { scope, group } => {
+            team_admin(&scope) || owner(&group) || actor.admin_of.contains(&group) || actor.plans_of.contains(&group)
         }
         Action::TransferVolume { scope, group } => team_admin(&scope) || owner(&group),
         Action::CreateChildVolume { scope, group, policy } => {
@@ -294,6 +306,10 @@ mod tests {
         let member = Actor {
             member_of: [g].into(),
             ..user.clone()
+        };
+        let planner = Actor {
+            plans_of: [g].into(),
+            ..member.clone()
         };
         let reviewer = Actor {
             team_perms: [(
@@ -365,6 +381,22 @@ mod tests {
             (&group_admin, Action::TransferVolume { scope, group: g }, false),
             (&member, Action::ManageVolumes { scope, group: g }, false),
             (&member, Action::EditMembers { scope, group: g }, false),
+            // plans: owner, admins, team admins, and a member given the entitlement
+            (&group_owner, Action::ManagePlans { scope, group: g }, true),
+            (&group_admin, Action::ManagePlans { scope, group: g }, true),
+            (&team_admin, Action::ManagePlans { scope, group: g }, true),
+            (&member, Action::ManagePlans { scope, group: g }, false),
+            (&planner, Action::ManagePlans { scope, group: g }, true),
+            (&planner, Action::ManageVolumes { scope, group: g }, false),
+            (&planner, Action::EditMembers { scope, group: g }, false),
+            (
+                &planner,
+                Action::ManagePlans {
+                    scope,
+                    group: GroupId(101),
+                },
+                false,
+            ),
             (&team_admin, Action::EditGroupAdmins { scope, group: g }, true),
             (&team_admin, Action::ManageVolumes { scope, group: g }, true),
             // sub-volumes by child_policy

@@ -4,10 +4,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use portal_core::entity::*;
+use portal_core::gpu_rules::{Measure, ACCEPT_ITEMS, REJECT_ITEMS};
 use portal_core::service::{
     Edited, GpuService, HolderView, IdentityPatch, IdentityService, MountService, NewIdentity, NodeService, NodeView,
-    PlanPatch, PlanSpec, RequestView,
+    Outcome, PlanPatch, PlanSpec, RequestView,
 };
+use portal_core::tag::{Tags, TAGS};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -401,9 +403,23 @@ fn node(v: &NodeView) -> Value {
             "id": g.gpu.id.0, "uuid": g.gpu.uuid, "index": g.gpu.index, "model": g.gpu.model,
             "memory_mb": g.gpu.memory_mb, "present": g.gpu.present,
             "identity": g.identity.as_ref().map(identity_ref), "own_identity": g.gpu.identity.is_some(),
-            "may_edit": g.may_edit,
+            "may_edit": g.may_edit, "tags": tag_names(&g.gpu.tags),
         })).collect::<Vec<_>>(),
     })
+}
+
+fn tag_names(t: &Tags) -> Vec<&str> {
+    t.names().collect()
+}
+
+/// The tags there may be (DESIGN §11.2), for pages to offer and explain.
+fn tag_list() -> Vec<Value> {
+    TAGS.iter()
+        .map(|d| {
+            json!({ "name": d.name, "on": d.on.as_str(), "set_by": d.set_by.as_str(),
+                    "label": { "zh": d.label.0, "en": d.label.1 }, "about": { "zh": d.about.0, "en": d.about.1 } })
+        })
+        .collect()
 }
 
 /// `pending`, `scheduled`, `active`, `ended`, `rejected`, `withdrawn` or `released`.
@@ -460,7 +476,8 @@ fn gpu_request(v: &RequestView, now: i64) -> Value {
             "gpus": o.gpus.iter().map(|(h, i)| json!({ "hostname": h, "index": i })).collect::<Vec<_>>(),
             "start_at": o.request.start_at, "end_at": end(&o.request), "state": state(&o.request, now),
         })).collect::<Vec<_>>(),
-        "start_at": r.start_at, "end_at": end(r), "purpose": r.purpose, "status": r.status.as_str(),
+        "start_at": r.start_at, "end_at": end(r), "purpose": r.purpose, "tags": tag_names(&r.tags),
+        "status": r.status.as_str(),
         "state": state(r, now), "requested_by": v.requested_by, "reason": r.reason,
         "created_at": r.created_at, "decided_at": r.decided_at, "change_of": r.change_of.map(|e| e.0),
         "change": v.change.as_ref().map(|c| gpu_request(c, now)),
@@ -475,8 +492,12 @@ pub async fn nodes(State(app): State<AppRef>, headers: HeaderMap, Path(team): Pa
         Ok(Json(json!({
             "default_identity": default_identity(cx, t.org_id)?,
             "nodes": list.iter().map(node).collect::<Vec<_>>(),
-            "max_days": t.gpu_max_days,
-            "auto": t.gpu_auto.map(|(g, d)| json!({ "gpus": g, "days": d })),
+            "rules": t.gpu_rules.to_json(),
+            "rule_items": {
+                "reject": REJECT_ITEMS.iter().map(|m| m.as_str()).collect::<Vec<_>>(),
+                "accept": ACCEPT_ITEMS.iter().map(|m| m.as_str()).collect::<Vec<_>>(),
+            },
+            "tags": tag_list(),
         })))
     })
     .await
@@ -509,8 +530,11 @@ pub async fn node_update(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GpuReq {
-    /// `null`: follow the node.
-    identity: Option<i64>,
+    /// `null`: follow the node; left out: as it is.
+    #[serde(default, deserialize_with = "nullable")]
+    identity: Option<Option<i64>>,
+    /// Left out: as they are.
+    tags: Option<Vec<String>>,
 }
 
 pub async fn gpu_update(
@@ -520,7 +544,13 @@ pub async fn gpu_update(
     Body(req): Body<GpuReq>,
 ) -> Api<StatusCode> {
     app.write_as(&headers, move |cx, who| {
-        GpuService::set_gpu(cx, &who.actor, GpuId(id), req.identity.map(IdentityId))?;
+        GpuService::set_gpu(
+            cx,
+            &who.actor,
+            GpuId(id),
+            req.identity.map(|i| i.map(IdentityId)),
+            req.tags,
+        )?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -584,6 +614,9 @@ pub struct PlanReq {
     end_at: Option<i64>,
     #[serde(default)]
     purpose: String,
+    /// Its tags (§11.2); left out: none.
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 /// A new plan of the group: asked for, or given at once by whoever approves (§11.2).
@@ -594,22 +627,56 @@ pub async fn group_request(
     Body(req): Body<PlanReq>,
 ) -> Api<(StatusCode, Json<Value>)> {
     app.write_as(&headers, move |cx, who| {
-        let r = GpuService::request(
-            cx,
-            &who.actor,
-            GroupId(group),
-            PlanSpec {
-                nodes: req.servers.into_iter().map(NodeId).collect(),
-                gpus: req.gpus.into_iter().map(GpuId).collect(),
-                start_at: req.start_at,
-                end_at: req.end_at,
-                purpose: req.purpose,
-            },
-        )?;
+        let r = GpuService::request(cx, &who.actor, GroupId(group), plan_spec(req))?;
         Ok((
             StatusCode::CREATED,
             Json(json!({ "id": r.id.0, "status": r.status.as_str(), "start_at": r.start_at, "end_at": end(&r) })),
         ))
+    })
+    .await
+}
+
+/// What sending it would do (§11.2), for the plan dialog as it is filled in:
+/// `{outcome: unchanged|in_force|accept|review|reject, items: [{measure, limit, value}]}`, the
+/// items being the reject items it is over, or the accept items it misses.
+fn outcome(o: &Outcome) -> Value {
+    let (name, items) = match o {
+        Outcome::Unchanged => ("unchanged", &[][..]),
+        Outcome::InForce => ("in_force", &[][..]),
+        Outcome::Accept => ("accept", &[][..]),
+        Outcome::Review(h) => ("review", &h[..]),
+        Outcome::Reject(h) => ("reject", &h[..]),
+    };
+    json!({ "outcome": name, "items": items.iter().map(|h| json!({
+        "measure": h.measure.as_str(), "limit": h.limit, "value": h.value,
+    })).collect::<Vec<_>>() })
+}
+
+fn plan_spec(req: PlanReq) -> PlanSpec {
+    PlanSpec {
+        nodes: req.servers.into_iter().map(NodeId).collect(),
+        gpus: req.gpus.into_iter().map(GpuId).collect(),
+        start_at: req.start_at,
+        end_at: req.end_at,
+        purpose: req.purpose,
+        tags: req.tags,
+    }
+}
+
+/// What asking for this plan would do, without asking.
+pub async fn group_request_check(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(group): Path<i64>,
+    Body(req): Body<PlanReq>,
+) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        Ok(Json(outcome(&GpuService::check_request(
+            cx,
+            &who.actor,
+            GroupId(group),
+            plan_spec(req),
+        )?)))
     })
     .await
 }
@@ -624,6 +691,36 @@ pub struct PlanPatchReq {
     #[serde(default, deserialize_with = "nullable")]
     end_at: Option<Option<i64>>,
     purpose: Option<String>,
+    tags: Option<Vec<String>>,
+}
+
+fn plan_patch(req: PlanPatchReq) -> PlanPatch {
+    PlanPatch {
+        nodes: req.servers.map(|v| v.into_iter().map(NodeId).collect()),
+        gpus: req.gpus.map(|v| v.into_iter().map(GpuId).collect()),
+        start_at: req.start_at,
+        end_at: req.end_at,
+        purpose: req.purpose,
+        tags: req.tags,
+    }
+}
+
+/// What saving this edit would do, without saving it.
+pub async fn plan_update_check(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<PlanPatchReq>,
+) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        Ok(Json(outcome(&GpuService::check_edit(
+            cx,
+            &who.actor,
+            GpuRequestId(id),
+            plan_patch(req),
+        )?)))
+    })
+    .await
 }
 
 /// Changes a plan: `{id, status, change}`, where `change` is the change that waits for approval
@@ -635,18 +732,7 @@ pub async fn plan_update(
     Body(req): Body<PlanPatchReq>,
 ) -> Api {
     app.write_as(&headers, move |cx, who| {
-        let done = GpuService::edit(
-            cx,
-            &who.actor,
-            GpuRequestId(id),
-            PlanPatch {
-                nodes: req.servers.map(|v| v.into_iter().map(NodeId).collect()),
-                gpus: req.gpus.map(|v| v.into_iter().map(GpuId).collect()),
-                start_at: req.start_at,
-                end_at: req.end_at,
-                purpose: req.purpose,
-            },
-        )?;
+        let done = GpuService::edit(cx, &who.actor, GpuRequestId(id), plan_patch(req))?;
         Ok(Json(match done {
             Edited::Applied(r) => json!({ "id": r.id.0, "status": r.status.as_str(), "change": null }),
             // Approved on its own, the change is the plan now.
@@ -706,40 +792,35 @@ pub async fn gpu_release(State(app): State<AppRef>, headers: HeaderMap, Path(id)
     .await
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AutoReq {
-    gpus: u32,
-    days: u32,
-}
-
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub struct GpuSettingsReq {
-    max_days: Option<u32>,
-    #[serde(default, deserialize_with = "nullable")]
-    auto: Option<Option<AutoReq>>,
+pub struct GpuRulesReq {
+    /// The ticked items and their limits: `{"days": 28, "personal": 0, …}`.
+    #[serde(default)]
+    reject: std::collections::BTreeMap<String, u32>,
+    #[serde(default)]
+    accept: std::collections::BTreeMap<String, u32>,
 }
 
-/// How long requests may be and what is approved without anybody looking: team admins.
+/// The request rules (§11.2): team admins.
 pub async fn settings(
     State(app): State<AppRef>,
     headers: HeaderMap,
     Path(team): Path<i64>,
-    Body(req): Body<GpuSettingsReq>,
+    Body(req): Body<GpuRulesReq>,
 ) -> Api {
     app.write_as(&headers, move |cx, who| {
-        let t = GpuService::set_team(
-            cx,
-            &who.actor,
-            TeamId(team),
-            req.max_days,
-            req.auto.map(|a| a.map(|a| (a.gpus, a.days))),
-        )?;
-        Ok(Json(json!({
-            "max_days": t.gpu_max_days,
-            "auto": t.gpu_auto.map(|(g, d)| json!({ "gpus": g, "days": d })),
-        })))
+        let items = |m: std::collections::BTreeMap<String, u32>| {
+            m.into_iter()
+                .map(|(k, n)| {
+                    Measure::parse(&k)
+                        .map(|m| (m, n))
+                        .ok_or_else(|| portal_core::DomainError::Invalid(format!("there is no item {k:?}")))
+                })
+                .collect::<Result<_, _>>()
+        };
+        let t = GpuService::set_rules(cx, &who.actor, TeamId(team), items(req.reject)?, items(req.accept)?)?;
+        Ok(Json(t.gpu_rules.to_json()))
     })
     .await
 }

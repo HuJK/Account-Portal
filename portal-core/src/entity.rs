@@ -64,11 +64,9 @@ pub struct Team {
     pub home_mode: String,
     /// What the team tells its people about projects, Markdown per language (`zh`, `en`).
     pub project_notes: std::collections::BTreeMap<String, String>,
-    /// The longest a GPU request may be (DESIGN §11.2).
-    pub gpu_max_days: u32,
-    /// Requests of at most this many GPUs for at most this many days are approved without
-    /// anybody looking; `None`: every request needs somebody to approve it.
-    pub gpu_auto: Option<(u32, u32)>,
+    /// The request rules (DESIGN §11.2): what is asked for is turned down on the spot, approved
+    /// on its own, or waits for whoever approves.
+    pub gpu_rules: crate::gpu_rules::GpuRules,
     /// team-everyone (DESIGN §2.4): the special group made with the team, which has everybody of
     /// the team in it. It holds new nodes (§11.1); for volumes and GPUs it is a group like any
     /// other. `None` only for a team from before that nobody has given one yet.
@@ -693,6 +691,8 @@ pub struct Gpu {
     pub present: bool,
     /// Its own identity; `None`: the node's.
     pub identity: Option<IdentityId>,
+    /// What the request rules may ask about it (DESIGN §11.2).
+    pub tags: crate::tag::Tags,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -754,6 +754,8 @@ pub struct GpuRequest {
     pub released_at: Option<i64>,
     /// Reminders sent: 1 a day before the end, 2 an hour before, 3 ended.
     pub told: u8,
+    /// What the request rules may ask about it when somebody else asks (DESIGN §11.2).
+    pub tags: crate::tag::Tags,
 }
 
 impl GpuRequest {

@@ -191,7 +191,17 @@ function describe(err) {
     case 401: return tr('帳號或密碼不對', 'Wrong account or password');
     case 403: return tr('沒有權限做這件事', 'You are not allowed to do this');
     case 404: return tr(`找不到：${err.message}`, `Not found: ${err.message}`);
-    case 409:
+    case 409: {
+      // Turned down by the team's request rules (DESIGN §11.2): the items it is over.
+      const m = /^conflict: turned down by the team's rules: (.*)$/.exec(err.message);
+      if (m) {
+        return tr('依 team 的規則自動拒絕：', 'Turned down by the team\'s rules: ') + m[1].split('; ').map((x) => {
+          const [k, n] = x.split(' > ');
+          return RULE_ITEM[k] && RULE_ITEM[k].reject ? RULE_ITEM[k].reject.replace('{n}', n) : x;
+        }).join(tr('；', '; '));
+      }
+      return err.message;
+    }
     case 422: return err.message;
     case 429: return tr(`嘗試太多次，請 ${err.retryAfter || '幾'} 秒後再試`, `Too many attempts, try again in ${err.retryAfter || 'a few'} seconds`);
     case 501: return tr(`尚未實作：${err.message}`, `Not implemented yet: ${err.message}`);
@@ -2186,7 +2196,8 @@ async function projectPage({ g, d }) {
   const dl = 'dl-project-users';
   const badges = d ? [draftBadge(d)]
     : [isUserGroup ? badge('user group') : isEveryone ? badge(tr('team-everyone：所有人', 'team-everyone: everybody'), 'ok') : badge(tr('專案', 'project'), 'accent'), statusBadge(g),
-      owner ? badge(tr('你可以管理', 'you manage it'), 'accent') : manager ? badge(tr('你是 admin', 'you are admin'), 'accent') : null];
+      owner ? badge(tr('你可以管理', 'you manage it'), 'accent') : manager ? badge(tr('你是 admin', 'you are admin'), 'accent')
+        : g && (me.plans_of || []).includes(g.id) ? badge(tr('你可以申請計畫', 'you may ask for plans'), 'accent') : null];
   const out = [
     h('datalist', { id: dl }, users.map((u) => h('option', { value: u.username }, u.full_name || ''))),
     pageHead(groupLabel(p), { crumbs: [link(`/teams/${t.id}`, t.name), link(`/teams/${t.id}/groups`, tr('專案群組', 'Project groups'))],
@@ -2201,8 +2212,13 @@ async function projectPage({ g, d }) {
   if (g && g.kind === 'normal') {
     const memberEditor = (title, list, editable, path, sub) => panel(title, { sub },
       nameChips(list, editable, (next) => api('PUT', path, { users: next }), dl));
+    const members = 'dl-project-members';
+    out.push(h('datalist', { id: members }, g.members.map((u) => h('option', { value: u }))));
     out.push(h('div', { class: 'grid2' },
       memberEditor(tr('專案群組 admin', 'Project group admins'), g.admins, owner, `/groups/${g.id}/admins`, tr('可以管理成員', 'Can manage members')),
+      panel(tr('可以申請計畫', 'May ask for plans'), { sub: tr('owner 與 admin 本來就可以；這裡另外讓成員代表專案申請、編輯、結束伺服器與 GPU 的計畫。只能選成員，離開專案就失去。',
+        'The owner and admins may anyway; these members may also ask for the project\'s plans of servers and GPUs, and edit and end them. Members only; leaving takes it away.') },
+      nameChips(g.planners || [], manager, (next) => api('PUT', `/groups/${g.id}/planners`, { users: next }), members)),
       admin ? panel('Owner', { sub: tr('owner 可以管理 admin 與存放區', 'The owner manages admins and volumes') }, makeForm({
         columns: 1,
         fields: [{ name: 'owner', label: tr('改成', 'Change to'), list: dl, value: g.owner ?? '', placeholder: tr('留空表示沒有 owner', 'Leave empty for no owner') }],
@@ -2218,7 +2234,7 @@ async function projectPage({ g, d }) {
   out.push(projectVolumes({ g, d, volumes, storages, manager }));
   if (usage) out.push(groupUsagePanel(g, t, usage));
   if (g) {
-    const gpus = await groupPlansPanel(g, t, manager);
+    const gpus = await groupPlansPanel(g, t, manager || plansFor(t, g.id));
     if (gpus) out.push(gpus);
   }
   return h('div', { class: 'page' }, ...out);
@@ -2865,6 +2881,8 @@ function canCreateIn(t, { storage, volume }) {
   return policy === 'everyone' && !!myUserIn(t.id);
 }
 const managesGroup = (t, gid) => teamAdmin(t) || me.owner_of.includes(gid) || me.admin_of.includes(gid);
+/** Who asks for a group's plans: its managers, and members given the entitlement (DESIGN §11.2). */
+const plansFor = (t, gid) => managesGroup(t, gid) || (me.plans_of || []).includes(gid);
 const placeLabel = ({ storage, volume }) => `${storage.name}:/${volume ? volume.path + '/' : ''}`;
 const templateDirs = (subs, prefix = '') => (subs || []).flatMap((x) => [prefix + x.name, ...templateDirs(x.subs, `${prefix}${x.name}/`)]);
 
@@ -4272,13 +4290,58 @@ const fromLocal = (v) => Math.floor(new Date(v).getTime() / 1000);
 const FAR = 253402300799;
 const gpuNames = (list) => list.map((g) => `${g.hostname} GPU ${g.index}`).join(', ');
 
+// The request rules' items (DESIGN §11.2): what each counts, as the settings and the plan dialog
+// say it. A reject item holds over its limit, an accept item within it; `{n}` is the limit.
+const RULE_ITEM = {
+  days: { reject: tr('天數超過 {n} 天', 'Longer than {n} days'), accept: tr('天數不超過 {n} 天', 'At most {n} days'),
+    hint: tr('從現在算起；不設結束的兩邊都不算', 'Counted from now; one with no end is neither'), n: { reject: 28, accept: 2 } },
+  personal: { reject: tr('申請給個人（user group）', 'For somebody\'s own group (user group)') },
+  unshared_conflicts: { reject: tr('和別人不可共用的計畫重疊', 'Overlaps a plan of others that does not share'),
+    hint: tr('同時段、同一張 GPU，對方的計畫沒有勾「可共用」', 'The same GPU at the same time, in a plan not ticked shareable') },
+  gpus: { reject: tr('GPU 超過 {n} 張', 'More than {n} GPUs'), accept: tr('GPU 不超過 {n} 張', 'At most {n} GPUs'), n: { reject: 4, accept: 2 } },
+  requester_gpus: { reject: tr('申請人名下 GPU 超過 {n} 張', 'The requester would have more than {n} GPUs'),
+    accept: tr('申請人名下 GPU 不超過 {n} 張', 'The requester would have at most {n} GPUs'),
+    hint: tr('這次的加上申請人同一段時間其他已核准的計畫，同一張只算一次；計畫算在當初申請的人名下', 'This one and the requester\'s other approved plans at that time, each GPU once; a plan counts for whoever asked for it'),
+    n: { reject: 4, accept: 2 } },
+  conflicts: { accept: tr('不和別人已核准的計畫重疊', 'Overlaps no approved plan of others'), hint: tr('同時段、同一張 GPU', 'The same GPU at the same time') },
+  review_gpus: { accept: tr('不含需審核的 GPU', 'No GPU that requires review'), hint: tr('GPU 的標籤，在伺服器的「身分與標籤」設定', 'A GPU\'s tag, set in the server\'s identities and tags') },
+};
+/** Items that are ticked or not, with no limit. */
+const RULE_FLAGS = new Set(['personal', 'unshared_conflicts', 'conflicts', 'review_gpus']);
+
+/** How what is asked for stands against an item: why it is turned down, or why it waits. */
+function ruleHit(x) {
+  const v = x.value == null ? null : Math.round(x.value * 10) / 10;
+  switch (x.measure) {
+    case 'days': return v == null ? tr('不設結束', 'no end') : tr(`${v} 天（上限 ${x.limit}）`, `${v} days (limit ${x.limit})`);
+    case 'gpus': return tr(`${v} 張 GPU（上限 ${x.limit}）`, `${v} GPUs (limit ${x.limit})`);
+    case 'requester_gpus': return tr(`申請人名下會有 ${v} 張 GPU（上限 ${x.limit}）`, `the requester would have ${v} GPUs (limit ${x.limit})`);
+    case 'conflicts': return tr(`和 ${v} 個別人已核准的計畫重疊`, `overlaps ${v} approved ${v === 1 ? 'plan' : 'plans'} of others`);
+    case 'unshared_conflicts': return tr(`和 ${v} 個不可共用的計畫重疊`, `overlaps ${v} ${v === 1 ? 'plan' : 'plans'} that do not share`);
+    case 'review_gpus': return tr(`含 ${v} 張需審核的 GPU`, `${v} ${v === 1 ? 'GPU requires' : 'GPUs require'} review`);
+    case 'personal': return tr('申請給個人', 'for somebody\'s own group');
+    default: return x.measure;
+  }
+}
+
+// Tags (DESIGN §11.2): the server lists them with each team's nodes; these are their names for
+// pages that show tags without having fetched the list.
+let TAG_DEFS = [];
+const TAG_FALLBACK = { shareable: tr('可共用', 'shareable'), 'require-review': tr('需審核', 'review required') };
+const tagLabel = (on, name) => {
+  const d = TAG_DEFS.find((x) => x.on === on && x.name === name);
+  return d ? d.label[LANG] || d.label.en : TAG_FALLBACK[name] || name;
+};
+const tagAbout = (d) => d.about[LANG] || d.about.en;
+
 /** Other holders on the same GPUs at the same time: told, not refused; whoever approves decides. */
 function overlapNote(list) {
   if (!list || !list.length) return null;
   return h('div', { class: 'overlaps' }, list.map((o) => h('div', null,
     tr(`和 ${holderName(o.holder)} 重疊：${gpuNames(o.gpus)} · ${gpuWhen(o)}${o.people == null ? '' : ` · ${o.people} 人`}`,
       `overlaps ${holderName(o.holder)}: ${gpuNames(o.gpus)} · ${gpuWhen(o)}${o.people == null ? '' : ` · ${o.people} ${o.people === 1 ? 'person' : 'people'}`}`),
-    o.state === 'pending' ? tr('（也在等審核）', ' (also pending)') : null)));
+    o.state === 'pending' ? tr('（也在等審核）', ' (also pending)') : null,
+    o.shareable === false && o.state !== 'pending' ? tr('（不可共用）', ' (does not share)') : null)));
 }
 
 /** Approving or rejecting a plan, or a change of one. */
@@ -4305,7 +4368,8 @@ function planRows(list, { t, manager, approver, showHolder }) {
     return h('tr', null,
       showHolder ? h('td', null, holderHref(r.holder) ? h('a', { href: holderHref(r.holder) }, holderName(r.holder)) : holderName(r.holder)) : null,
       h('td', { class: 'pre-wrap' }, r.purpose || h('span', { class: 'faint' }, tr(`計畫 #${r.id}`, `Plan #${r.id}`)),
-        h('div', { class: 'muted small' }, r.requested_by || '')),
+        (r.tags || []).map((x) => [' ', badge(tagLabel('plan', x))]),
+        h('div', { class: 'muted small' }, r.requested_by ? tr(`申請人 ${r.requested_by}`, `asked by ${r.requested_by}`) : '')),
       h('td', null, planWhere(r), overlapNote(r.overlaps),
         c ? h('div', { class: 'plan-change' }, badge(tr('變更等待審核', 'change pending'), 'warn'),
           h('div', null, planWhere(c), ' · ', gpuWhen(c)), c.purpose !== r.purpose ? h('div', { class: 'muted small' }, c.purpose) : null,
@@ -4369,31 +4433,59 @@ function identityOptions(list, mine) {
   return [['', dflt ? identName(dflt) : '—'], ...usable.map((i) => [String(i.id), identName(i)])];
 }
 
+/**
+ * The request rules (DESIGN §11.2): items team admins tick, each with its limit. Anything over a
+ * ticked reject item is turned down on the spot; else what is within every ticked accept item is
+ * approved on its own; else it waits. Whoever approves is not held to them.
+ */
+function gpuRulesPanel(t, r) {
+  const boxes = [];
+  const list = (kind) => r.rule_items[kind].map((m) => {
+    const it = RULE_ITEM[m] || {};
+    const set = r.rules[kind][m];
+    const box = h('input', { type: 'checkbox', checked: set != null });
+    const num = RULE_FLAGS.has(m) ? null : h('input', { type: 'number', class: 'rule-n', min: 0, max: 3650, step: 1,
+      value: set ?? (it.n ? it.n[kind] : 1), 'aria-label': tr('上限', 'Limit'),
+      oninput: () => { box.checked = true; } });
+    boxes.push({ kind, m, box, num });
+    const [before, after] = (it[kind] || m).split('{n}');
+    return h('label', { class: 'check rule-item' }, box,
+      h('span', null, before, num, after ?? '', it.hint ? h('small', null, it.hint) : null));
+  });
+  const save = h('button', { class: 'primary', type: 'button', onclick: () => act(async () => {
+    const body = { reject: {}, accept: {} };
+    for (const x of boxes) {
+      if (!x.box.checked) continue;
+      const n = x.num ? Number(x.num.value) : 0;
+      if (!Number.isInteger(n) || n < 0) throw new Error(tr('上限要是 0 以上的整數', 'A limit is a whole number, 0 or more'));
+      body[x.kind][x.m] = n;
+    }
+    await api('PUT', `/teams/${t.id}/gpu-settings`, body);
+  }, tr('已儲存', 'Saved')) }, tr('儲存', 'Save'));
+  return panel(tr('申請規則', 'Request rules'), {
+    sub: tr('送出計畫時照這些條件判斷：符合任一項拒絕條件就直接拒絕；否則符合全部的核准條件就自動核准；其他的等審核。審核的人新增或修改計畫不受這些條件限制。',
+      'Each plan sent is held against these: over any ticked reject item, it is turned down on the spot; else within every ticked accept item, it is approved on its own; else it waits. Whoever approves is not held to them.'),
+    actions: save },
+  h('div', { class: 'grid2 rules' },
+    h('fieldset', { class: 'rule-list' }, h('legend', null, tr('拒絕條件（任一項成立就拒絕）', 'Turn down when any holds')), ...list('reject')),
+    h('fieldset', { class: 'rule-list' }, h('legend', null, tr('自動核准條件（全部成立才核准）', 'Approve on its own when all hold')), ...list('accept'),
+      h('p', { class: 'muted small' }, tr('一項都不勾：每個都要審核。', 'None ticked: every plan waits for somebody.')))));
+}
+
 async function teamGpus(t, admin) {
   const [r, idents] = await Promise.all([
     api('GET', `/teams/${t.id}/nodes`),
     api('GET', `/orgs/${t.org_id}/identities`).catch(() => ({ identities: [], may_manage: false })),
   ]);
+  TAG_DEFS = r.tags || [];
   const out = [];
-  if (admin) {
-    out.push(panel(tr('申請規則', 'Request rules'), null, makeForm({
-      fields: [
-        { name: 'max_days', label: tr('一個計畫最長幾天', 'Longest plan (days)'), type: 'number', value: r.max_days, required: true,
-          hint: tr('不設結束的不受這個限制，但一定要審核', 'One with no end is not bound by it, but always needs approval') },
-        { name: 'auto_gpus', label: tr('自動核准：最多幾張', 'Approve on its own: at most GPUs'), type: 'number', value: r.auto ? r.auto.gpus : '',
-          hint: tr('留空表示每個都要人審；和別人重疊的一律要人審', 'Empty: every plan needs somebody; one that overlaps others always does') },
-        { name: 'auto_days', label: tr('自動核准：最多幾天', 'Approve on its own: at most days'), type: 'number', value: r.auto ? r.auto.days : '' },
-      ],
-      onSubmit: (v) => act(() => api('PUT', `/teams/${t.id}/gpu-settings`, {
-        max_days: v.max_days, auto: v.auto_gpus !== '' && v.auto_days ? { gpus: v.auto_gpus, days: v.auto_days } : null,
-      }), tr('已儲存', 'Saved')),
-    })));
-  }
+  if (admin) out.push(gpuRulesPanel(t, r));
   if (!r.nodes.length) {
     out.push(h('p', { class: 'muted' }, tr('還沒有伺服器回報。伺服器用新版 agent 同步後會自動出現，一開始大家共用。', 'No server has reported yet. Servers show up once they sync with the new agent, shared by everybody at first.')));
   }
   const scheds = await Promise.all(r.nodes.map((n) => api('GET', `/nodes/${n.id}/schedule`).catch(() => ({ plans: [], now: {}, you: null, from: 0, to: 1 }))));
-  const ctx = { t, defaultIdentity: r.default_identity, idents: idents.identities, orgAdminHere: orgAdmin(t.org_id), approver: can(t, 'gpus.approve') };
+  const ctx = { t, defaultIdentity: r.default_identity, idents: idents.identities, orgAdminHere: orgAdmin(t.org_id), approver: can(t, 'gpus.approve'),
+    gpuTags: TAG_DEFS.filter((d) => d.on === 'gpu') };
   r.nodes.forEach((n, i) => out.push(serverPanel(n, scheds[i], ctx)));
   return h('div', { class: 'stack' },
     h('p', { class: 'muted' }, tr('每張卡片是一張 GPU。點下去看現在誰在用、接下來誰要用，也可以替專案或自己申請。標著「你拿得到」的，你的容器現在就看得到。',
@@ -4403,32 +4495,43 @@ async function teamGpus(t, admin) {
 
 /** A server: whether the viewer logs in, its GPUs as cards (two a row), and behind a fold the
  *  next 14 days and every plan, where whoever approves changes, ends or decides them. */
-function serverPanel(n, sched, { t, defaultIdentity, idents, orgAdminHere, approver }) {
+function serverPanel(n, sched, { t, defaultIdentity, idents, orgAdminHere, approver, gpuTags = [] }) {
   const now = Date.now() / 1000;
   const holdingNow = sched.plans.filter((x) => x.state === 'active' && x.start_at <= now);
   const you = sched.you;
   const own = n.identity && (!defaultIdentity || n.identity.id !== defaultIdentity.id) ? n.identity : null;
   const models = new Map();
   for (const g of n.gpus.filter((x) => x.present)) models.set(g.model || 'GPU', (models.get(g.model || 'GPU') || 0) + 1);
-  // The server's identity and each GPU's, in one dialog.
+  // The server's identity, and each GPU's identity and tags, in one dialog.
   const gpuOptions = [['', tr('跟著伺服器', 'follow the server')], ...idents.filter((i) => orgAdminHere || i.member).map((i) => [String(i.id), identName(i)])];
   const editable = n.gpus.filter((g) => g.may_edit);
+  const tagKey = (g, d) => `t${g.id}_${d.name}`;
   const edit = n.may_edit || editable.length ? h('button', { class: 'small', type: 'button', onclick: () => formDialog({
-    title: tr(`${n.hostname} 的身分`, `Identities on ${n.hostname}`), columns: 1,
-    intro: tr('計畫之外再加一道：只有這個身分的成員能登入、拿到 GPU，其他人看不到；帳號照樣同步但被鎖住。',
-      'On top of the plans: only members of the identity log in and get the GPUs, and nobody else sees them; the others\' accounts are there but locked.'),
+    title: tr(`${n.hostname} 的身分與標籤`, `Identities and tags on ${n.hostname}`), columns: 1,
+    intro: [tr('身分：計畫之外再加一道，只有這個身分的成員能登入、拿到 GPU，其他人看不到；帳號照樣同步但被鎖住。',
+      'Identity: on top of the plans, only members of the identity log in and get the GPUs, and nobody else sees them; the others\' accounts are there but locked.'),
+    ...gpuTags.map((d) => [' ', tr(`「${tagLabel('gpu', d.name)}」：`, `"${tagLabel('gpu', d.name)}": `), tagAbout(d)])],
     fields: [
       n.may_edit ? { name: 'node', label: tr('伺服器', 'Server'), type: 'select', value: n.identity ? String(n.identity.id) : '', options: identityOptions(idents, orgAdminHere), wide: true } : null,
-      ...editable.map((g) => ({ name: `g${g.id}`, label: `GPU ${g.index}`, type: 'select', value: g.own_identity && g.identity ? String(g.identity.id) : '', options: gpuOptions, wide: true })),
+      ...editable.flatMap((g) => [
+        { name: `g${g.id}`, label: `GPU ${g.index}`, type: 'select', value: g.own_identity && g.identity ? String(g.identity.id) : '', options: gpuOptions, wide: true },
+        ...gpuTags.map((d) => ({ name: tagKey(g, d), label: tr(`GPU ${g.index}：${tagLabel('gpu', d.name)}`, `GPU ${g.index}: ${tagLabel('gpu', d.name)}`), type: 'checkbox',
+          value: (g.tags || []).includes(d.name), wide: true })),
+      ]),
     ].filter(Boolean),
     onSubmit: (v) => act(async () => {
       const id = (x) => (x ? Number(x) : null);
       if (n.may_edit && id(v.node) !== (n.identity ? n.identity.id : null)) await api('PATCH', `/nodes/${n.id}`, { identity: id(v.node) });
       for (const g of editable) {
-        if (id(v[`g${g.id}`]) !== (g.own_identity && g.identity ? g.identity.id : null)) await api('PATCH', `/gpus/${g.id}`, { identity: id(v[`g${g.id}`]) });
+        const patch = {};
+        if (id(v[`g${g.id}`]) !== (g.own_identity && g.identity ? g.identity.id : null)) patch.identity = id(v[`g${g.id}`]);
+        const had = (g.tags || []).filter((x) => !gpuTags.some((d) => d.name === x));
+        const tags = [...had, ...gpuTags.filter((d) => v[tagKey(g, d)]).map((d) => d.name)].sort();
+        if (tags.join() !== [...(g.tags || [])].sort().join()) patch.tags = tags;
+        if (Object.keys(patch).length) await api('PATCH', `/gpus/${g.id}`, patch);
       }
     }, tr('已儲存', 'Saved')),
-  }) }, tr('身分', 'Identity')) : null;
+  }) }, gpuTags.length ? tr('身分與標籤', 'Identities and tags') : tr('身分', 'Identity')) : null;
 
   const card = (g) => {
     const on = holdingNow.filter((x) => x.gpus.some((y) => y.id === g.id));
@@ -4454,6 +4557,7 @@ function serverPanel(n, sched, { t, defaultIdentity, idents, orgAdminHere, appro
     h('div', { class: 'gpu-foot' },
       mine ? badge(tr('你拿得到', 'yours now'), 'ok') : null,
       g.own_identity ? identBadge(g.identity) : null,
+      (g.tags || []).map((x) => badge(tagLabel('gpu', x), 'warn')),
       next ? h('span', { class: 'muted small' }, tr(`${fmtTime(next.start_at)} 起 ${holderName(next.holder)}`, `${holderName(next.holder)} from ${fmtTime(next.start_at)}`),
         next.state === 'pending' ? tr('（等待審核）', ' (pending)') : null) : null));
   };
@@ -4482,7 +4586,7 @@ async function gpuDialog(n, g, sched, t) {
   const next = on.filter((x) => !current.includes(x)).sort((a, b) => a.start_at - b.start_at);
   const groups = await api('GET', `/teams/${t.id}/groups${approver ? '' : '?mine=1'}`).catch(() => []);
   const live = groups.filter((x) => !GROUP_STATUS[x.status]);
-  const asks = live.filter((x) => approver || managesGroup(t, x.id))
+  const asks = live.filter((x) => approver || plansFor(t, x.id))
     .sort((a, b) => (b.kind === 'user' && me.owner_of.includes(b.id)) - (a.kind === 'user' && me.owner_of.includes(a.id))
       || (a.kind === 'everyone') - (b.kind === 'everyone') || groupLabel(a).localeCompare(groupLabel(b)));
   const onlyMember = live.filter((x) => x.kind === 'normal' && !asks.includes(x) && me.member_of.includes(x.id));
@@ -4493,7 +4597,8 @@ async function gpuDialog(n, g, sched, t) {
   const sel = asks.length ? h('select', { 'aria-label': tr('給誰', 'For whom') }, asks.map((x) => h('option', { value: x.id }, nameOf(x)))) : null;
   let dlg;
   dlg = openDialog(`${n.hostname} · GPU ${g.index}`,
-    h('p', { class: 'muted' }, [g.model, g.memory_mb ? `${Math.round(g.memory_mb / 1024)} GB` : null, g.identity ? identName(g.identity) : null].filter(Boolean).join(' · ')),
+    h('p', { class: 'muted' }, [g.model, g.memory_mb ? `${Math.round(g.memory_mb / 1024)} GB` : null, g.identity ? identName(g.identity) : null].filter(Boolean).join(' · '),
+      (g.tags || []).map((x) => [' ', badge(tagLabel('gpu', x), 'warn')])),
     h('h3', null, tr('現在使用中', 'In use now')),
     current.length ? h('ul', { class: 'plain' }, current.map((x) => h('li', null, ...who(x)))) : h('p', { class: 'muted' }, tr('沒有人佔用。', 'Nobody holds it.')),
     next.length ? [h('h3', null, tr('接下來', 'Next')), h('ul', { class: 'plain' }, next.map((x) => h('li', null, ...who(x),
@@ -4505,8 +4610,8 @@ async function gpuDialog(n, g, sched, t) {
       planDialog({ group, t, pre: { servers: [n.id], gpus: [g.id] } });
     } }, approver ? tr('分配', 'Allocate') : tr('申請', 'Ask')))
       : h('p', { class: 'muted' }, tr('你沒有可以申請的專案。', 'There is no project you may ask for.')),
-    onlyMember.length ? h('p', { class: 'muted small' }, tr(`你只是成員的專案（${onlyMember.map(groupLabel).join('、')}）請 owner 或 admin 申請。`,
-      `Projects you are only a member of (${onlyMember.map(groupLabel).join(', ')}): their owner or an admin asks.`)) : null,
+    onlyMember.length ? h('p', { class: 'muted small' }, tr(`你只是成員的專案（${onlyMember.map(groupLabel).join('、')}）請 owner 或 admin 申請，或請他們讓你可以申請計畫。`,
+      `Projects you are only a member of (${onlyMember.map(groupLabel).join(', ')}): their owner or an admin asks, or lets you ask for plans.`)) : null,
     h('p', { class: 'muted small' }, tr('申請會建立一個新的計畫，已選好這台伺服器與這張 GPU；也可以到專案頁編輯現有的計畫。',
       'Asking makes a new plan with this server and GPU picked; a plan the project has can be edited on its page instead.')));
 }
@@ -4546,12 +4651,15 @@ async function groupPlansPanel(g, t, manager) {
 }
 
 /**
- * A new plan of `group`, or `plan` edited: what for, when, and which servers with which of their
- * GPUs; ticking a GPU ticks its server, unticking a server unticks its GPUs (DESIGN §11.2).
- * What it would overlap shows as it is filled in.
+ * A new plan of `group`, or `plan` edited: what for, when, which servers with which of their
+ * GPUs, and its tags; ticking a GPU ticks its server, unticking a server unticks its GPUs (DESIGN
+ * §11.2). As it is filled in it shows who else holds each GPU then (red: a plan that does not
+ * share, orange: one that does), what it would overlap, and what sending it would do: in force,
+ * approved on its own, waiting, or turned down, with why. What would be turned down is not sent.
  */
 async function planDialog({ group, t, plan = null, pre = {} }) {
   const r = await api('GET', `/teams/${t.id}/nodes`);
+  TAG_DEFS = r.tags || [];
   const nodes = r.nodes;
   if (!nodes.length) return toast(tr('沒有你看得到的伺服器', 'There is no server you may see'), 'error');
   const approver = can(t, 'gpus.approve');
@@ -4564,14 +4672,20 @@ async function planDialog({ group, t, plan = null, pre = {} }) {
   const name = group.label || groupLabel(group);
   const me_ = { kind: 'group', id: group.id };
   const preview = h('div', { class: 'overlaps' });
+  const verdict = h('div', { class: 'plan-verdict', 'aria-live': 'polite' });
   const scheds = new Map();
+  // The plan's tags this person may tick; the others it has stay as they are.
+  const planTags = TAG_DEFS.filter((d) => d.on === 'plan' && (d.set_by === 'holder' || approver));
+  const keptTags = plan ? (plan.tags || []).filter((x) => !planTags.some((d) => d.name === x)) : [];
   let form;
   const fields = [
     { name: 'purpose', label: tr('計畫名稱／用途', 'What the plan is for'), value: plan ? plan.purpose : '', wide: true, placeholder: tr('例：ASR 模型訓練', 'e.g. training an ASR model') },
     { name: 'start', label: tr('開始', 'Start'), type: 'datetime-local', value: localInput(plan ? plan.start_at : now), required: true, readonly: started,
       hint: started ? tr('已經開始，開始時間不能改', 'It has started; its start stays') : null },
     { name: 'end', label: tr('結束', 'End'), type: 'datetime-local', value: plan ? (plan.end_at == null ? '' : localInput(plan.end_at)) : localInput(now + 2 * 86400),
-      hint: tr(`留空 = 不設結束，一定要審核；有結束的最長 ${r.max_days} 天`, `Empty: no end, which always needs approval; with an end at most ${r.max_days} days`) },
+      hint: tr('留空 = 不設結束', 'Empty: no end') },
+    ...planTags.map((d) => ({ name: `tag_${d.name}`, label: tagLabel('plan', d.name), type: 'checkbox', wide: true,
+      value: plan ? (plan.tags || []).includes(d.name) : false, hint: tagAbout(d) })),
   ];
   const window_ = () => {
     const v = form ? readForm(form, fields) : { start: fields[1].value, end: fields[2].value };
@@ -4584,9 +4698,10 @@ async function planDialog({ group, t, plan = null, pre = {} }) {
     const present = n.gpus.filter((x) => x.present);
     const boxes = present.map((x) => h('input', { type: 'checkbox', name: 'gpu', value: x.id, checked: gpus.has(x.id) }));
     const holders = present.map(() => h('span', { class: 'muted' }));
-    const list = present.length ? h('div', { class: 'plan-gpus', hidden: !boxes.some((b) => b.checked) },
-      present.map((x, i) => h('label', { class: 'check' }, boxes[i],
-        h('span', null, `GPU ${x.index}`, h('small', null, [x.model, x.identity ? identName(x.identity) : null].filter(Boolean).join(' · '), h('br'), holders[i]))))) : null;
+    const labels = present.map((x, i) => h('label', { class: 'check' }, boxes[i],
+      h('span', null, `GPU ${x.index}`, (x.tags || []).map((y) => [' ', badge(tagLabel('gpu', y), 'warn')]),
+        h('small', null, [x.model, x.identity ? identName(x.identity) : null].filter(Boolean).join(' · '), h('br'), holders[i]))));
+    const list = present.length ? h('div', { class: 'plan-gpus', hidden: !boxes.some((b) => b.checked) }, labels) : null;
     const summary = h('span', { class: 'muted small' });
     const toggle = list ? h('button', { class: 'small', type: 'button', onclick: () => { list.hidden = !list.hidden; draw(); } }) : null;
     const draw = () => {
@@ -4606,7 +4721,7 @@ async function planDialog({ group, t, plan = null, pre = {} }) {
     });
     for (const b of boxes) b.addEventListener('change', () => { if (b.checked) box.checked = true; draw(); showOverlaps(); });
     draw();
-    return { n, present, holders, el: h('div', { class: 'plan-server' },
+    return { n, present, holders, labels, el: h('div', { class: 'plan-server' },
       h('div', { class: 'plan-server-head' },
         h('label', { class: 'check' }, box, h('span', null, h('strong', null, n.hostname), summary, n.identity ? [' ', identBadge(n.identity)] : null,
           h('small', null, present.length ? tr(`${present.length} 張 GPU；勾選 = 能登入，展開後可以再勾 GPU`, `${present.length} GPUs; ticked = logging in, unfold to pick GPUs too`)
@@ -4614,61 +4729,124 @@ async function planDialog({ group, t, plan = null, pre = {} }) {
         toggle),
       list) };
   });
-  const showOverlaps = () => {
-    const [from, until] = window_();
-    const picked = new Set(form ? [...form.querySelectorAll('input[name=gpu]:checked')].map((x) => Number(x.value)) : gpus);
-    const hits = new Map();
+  // Another holder's approved plans on a GPU in the window, this plan and its holder's left out.
+  const others = (gpuId, from, until) => {
+    const out = new Map();
     for (const s of scheds.values()) {
       for (const x of s.plans) {
-        if (sameHolder(x.holder, me_) || !(x.start_at < until && from < (x.end_at ?? FAR))) continue;
-        const both = x.gpus.filter((y) => picked.has(y.id));
-        if (both.length) hits.set(x.id, { holder: x.holder, gpus: both, start_at: x.start_at, end_at: x.end_at, state: x.state, people: null });
+        if (sameHolder(x.holder, me_) || (plan && x.id === plan.id)) continue;
+        if (!(x.start_at < until && from < (x.end_at ?? FAR)) || !x.gpus.some((y) => y.id === gpuId)) continue;
+        out.set(x.id, x);
+      }
+    }
+    return [...out.values()];
+  };
+  const showOverlaps = () => {
+    const [from, until] = window_();
+    // Each GPU as it stands then: red held by a plan that does not share, orange by one that does.
+    for (const row of rows) {
+      row.present.forEach((x, i) => {
+        const held = others(x.id, from, until).filter((p) => p.state === 'active' || p.state === 'scheduled');
+        const hard = held.filter((p) => !(p.tags || []).includes('shareable'));
+        row.labels[i].classList.toggle('taken-hard', hard.length > 0);
+        row.labels[i].classList.toggle('taken-soft', !hard.length && held.length > 0);
+        const who = [...new Set(held.map((p) => holderName(p.holder)))];
+        const own = [...scheds.values()].some((s) => s.plans.some((p) => sameHolder(p.holder, me_) && (!plan || p.id !== plan.id)
+          && (p.state === 'active' || p.state === 'scheduled') && p.start_at < until && from < (p.end_at ?? FAR) && p.gpus.some((y) => y.id === x.id)));
+        row.holders[i].textContent = !who.length ? (own ? tr(`這段時間：${name} 已經有了`, `then: ${name} has it already`) : tr('這段時間沒有人佔用', 'nobody holds it then'))
+          : hard.length ? tr(`這段時間：${who.join('、')}（不可共用）`, `then: ${who.join(', ')} (does not share)`)
+            : tr(`這段時間：${who.join('、')}（可共用）`, `then: ${who.join(', ')} (shares)`);
+      });
+    }
+    const picked = new Set(form ? [...form.querySelectorAll('input[name=gpu]:checked')].map((x) => Number(x.value)) : gpus);
+    const hits = new Map();
+    for (const id of picked) {
+      for (const x of others(id, from, until)) {
+        const e = hits.get(x.id) || { holder: x.holder, gpus: [], start_at: x.start_at, end_at: x.end_at, state: x.state, people: null,
+          shareable: (x.tags || []).includes('shareable') };
+        e.gpus.push(...x.gpus.filter((y) => y.id === id));
+        hits.set(x.id, e);
       }
     }
     preview.replaceChildren(...(hits.size ? [
       h('div', null, approver ? tr('會和這些計畫重疊（照樣可以分配，大家一起用）：', 'Overlaps these plans (you may still allocate; they share):')
-        : tr('會和這些計畫重疊：不會自動核准，由審核的人決定。', 'Overlaps these plans: it waits for whoever approves to decide.')),
+        : tr('會和這些計畫重疊：', 'Overlaps these plans:')),
       overlapNote([...hits.values()]),
     ] : []));
+    check();
+  };
+  // What would be sent, from the form as it is.
+  const bodyOf = (v, f) => {
+    const servers_ = [...f.querySelectorAll('input[name=server]:checked')].map((x) => Number(x.value));
+    const gpus_ = [...f.querySelectorAll('input[name=gpu]:checked')].map((x) => Number(x.value));
+    if (!servers_.length) throw new Error(tr('至少勾一台伺服器', 'Tick at least one server'));
+    const body = { servers: servers_, gpus: gpus_, end_at: v.end ? fromLocal(v.end) : null, purpose: v.purpose,
+      tags: [...keptTags, ...planTags.filter((d) => v[`tag_${d.name}`]).map((d) => d.name)] };
+    if (!plan || !started) body.start_at = fromLocal(v.start);
+    return body;
+  };
+  // What sending it would do, asked of the server as the form changes (DESIGN §11.2).
+  let seq = 0;
+  let timer = null;
+  const submit = () => form.querySelector('button[type=submit]');
+  const show = (res, err) => {
+    const why = (items) => items.map(ruleHit).join(tr('；', '; '));
+    const line = (kind, text, more) => [badge(text, kind), more ? h('span', null, ' ', more) : null];
+    let out;
+    if (err) out = h('span', { class: 'muted' }, describe(err));
+    else if (res.outcome === 'reject') out = line('danger', tr('會被拒絕', 'Would be turned down'), tr(`依 team 的規則：${why(res.items)}。改一下時間或 GPU 再送出。`, `by the team's rules: ${why(res.items)}. Change the time or the GPUs.`));
+    else if (res.outcome === 'accept') out = line('ok', plan && plan.state !== 'pending' ? tr('變更會自動核准', 'The change is approved on its own') : tr('會自動核准', 'Approved on its own'));
+    else if (res.outcome === 'review') {
+      out = line('warn', plan && plan.state !== 'pending' ? tr('變更要等審核', 'The change waits for approval') : tr('要等審核', 'Waits for approval'),
+        res.items.length ? tr(`沒有自動核准：${why(res.items)}。`, `not approved on its own: ${why(res.items)}.`) : tr('team 沒有設定自動核准。', 'The team approves nothing on its own.'));
+    } else if (res.outcome === 'in_force') out = line('ok', tr('存檔就生效', 'In force once saved'));
+    else out = h('span', { class: 'muted' }, tr('沒有變更', 'No changes'));
+    verdict.replaceChildren(h('strong', null, tr('送出後：', 'Once sent: ')), h('span', null, out));
+    const b = submit();
+    if (b) b.disabled = !err && res.outcome === 'reject';
+  };
+  const check = () => {
+    if (!form) return;
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      const mine = ++seq;
+      let res = null;
+      let err = null;
+      try {
+        res = await api('POST', plan ? `/plans/${plan.id}/check` : `/groups/${group.id}/plans/check`, bodyOf(readForm(form, fields), form));
+      } catch (e) { err = e; }
+      if (mine === seq) show(res, err);
+    }, 250);
   };
   const load = async () => {
     const [from, until] = window_();
-    const t0 = Date.now() / 1000;
     await Promise.all(rows.map(async (row) => {
       const s = await api('GET', `/nodes/${row.n.id}/schedule?from=${from}&to=${Math.min(until, from + 400 * 86400)}`).catch(() => null);
-      if (!s) return;
-      scheds.set(row.n.id, s);
-      row.present.forEach((x, i) => {
-        const by = [...new Set(s.plans.filter((p) => p.state === 'active' && p.start_at <= t0 && p.gpus.some((y) => y.id === x.id)).map((p) => holderName(p.holder)))];
-        row.holders[i].textContent = by.length ? tr(`現在：${by.join('、')}`, `now: ${by.join(', ')}`) : tr('現在沒有人佔用', 'nobody holds it now');
-      });
+      if (s) scheds.set(row.n.id, s);
     }));
     showOverlaps();
   };
-  const intro = approver ? tr('你有審核權限：存檔就生效。', 'You approve: it is in force once saved.')
-    : plan && plan.state !== 'pending' ? tr('提早結束、拿掉伺服器或 GPU 會立即生效；加伺服器或 GPU、延後結束、提早開始要審核，審核前照原本的計畫。',
-      'Ending earlier or taking servers or GPUs away is in force at once; more servers or GPUs, a later end or an earlier start wait for approval, and the plan goes on as it is until then.')
-      : r.auto ? tr(`送出後等審核；${r.auto.gpus} 張 GPU 以內、${r.auto.days} 天以內、沒有和別人重疊的會自動核准。`,
-        `It waits for approval once sent; up to ${r.auto.gpus} GPUs for up to ${r.auto.days} days, overlapping nobody, is approved on its own.`)
-        : tr('送出後等審核。', 'It waits for approval once sent.');
+  const intro = approver ? tr('你有審核權限：存檔就生效，不受申請規則限制。', 'You approve: it is in force once saved, whatever the request rules say.')
+    : plan && plan.state !== 'pending' ? tr('提早結束、拿掉伺服器或 GPU 會立即生效；加伺服器或 GPU、延後結束、提早開始照 team 的申請規則判斷，要審核的話審核前照原本的計畫。',
+      'Ending earlier or taking servers or GPUs away is in force at once; more servers or GPUs, a later end or an earlier start go by the team\'s request rules, and the plan goes on as it is until a change is approved.')
+      : tr('填的時候下方會即時顯示送出後的結果：自動核准、要等審核，或依 team 的規則被拒絕。', 'As you fill it in, the bottom shows what sending it would do: approved on its own, waiting for approval, or turned down by the team\'s rules.');
+  const legend = h('div', { class: 'muted small plan-legend' },
+    h('span', { class: 'swatch hard' }), tr('這段時間被別人不可共用的計畫佔用', 'held then by a plan of others that does not share'), ' ',
+    h('span', { class: 'swatch soft' }), tr('被別人可共用的計畫佔用', 'by one that shares'));
   let dlg;
   form = makeForm({
     fields, submitText: plan ? tr('儲存', 'Save') : approver ? tr('分配', 'Allocate') : tr('送出申請', 'Send'),
-    extra: h('div', { class: 'stack' }, h('div', { class: 'field wide' }, h('span', null, tr('伺服器（勾選 = 能登入）與 GPU', 'Servers (ticked = logging in) and GPUs')), ...rows.map((x) => x.el)), preview),
+    extra: h('div', { class: 'stack' }, h('div', { class: 'field wide' }, h('span', null, tr('伺服器（勾選 = 能登入）與 GPU', 'Servers (ticked = logging in) and GPUs')), ...rows.map((x) => x.el), legend),
+      preview, verdict),
     cancel: h('button', { type: 'button', onclick: () => dlg.close() }, tr('取消', 'Cancel')),
     onSubmit: async (v, f) => {
-      const servers_ = [...f.querySelectorAll('input[name=server]:checked')].map((x) => Number(x.value));
-      const gpus_ = [...f.querySelectorAll('input[name=gpu]:checked')].map((x) => Number(x.value));
-      if (!servers_.length) throw new Error(tr('至少勾一台伺服器', 'Tick at least one server'));
-      const end_at = v.end ? fromLocal(v.end) : null;
+      const body = bodyOf(v, f);
       if (plan) {
-        const body = { servers: servers_, gpus: gpus_, end_at, purpose: v.purpose };
-        if (!started) body.start_at = fromLocal(v.start);
         const res = await api('PATCH', `/plans/${plan.id}`, body);
         dlg.close();
         toast(res.change ? tr('變更已送出，等待審核；在那之前照原本的計畫', 'The change waits for approval; the plan goes on as it is until then') : tr('已更新', 'Updated'));
       } else {
-        const res = await api('POST', `/groups/${group.id}/plans`, { servers: servers_, gpus: gpus_, start_at: fromLocal(v.start), end_at, purpose: v.purpose });
+        const res = await api('POST', `/groups/${group.id}/plans`, body);
         dlg.close();
         toast(approver ? tr('已生效', 'In force') : res.status === 'approved' ? tr('已自動核准', 'Approved on its own') : tr('已送出，等待審核', 'Sent; waiting for approval'));
       }
@@ -4679,6 +4857,8 @@ async function planDialog({ group, t, plan = null, pre = {} }) {
     const input = form.querySelector(`[name=${k}]`);
     if (input) input.addEventListener('change', load);
   }
+  form.addEventListener('input', check);
+  form.addEventListener('change', check);
   dlg = openDialog(plan ? tr(`編輯 ${name} 的計畫`, `Edit a plan of ${name}`) : approver ? tr(`分配給 ${name}`, `Allocate to ${name}`) : tr(`${name} 新增計畫`, `A new plan for ${name}`),
     h('p', { class: 'muted' }, intro), form);
   await load();

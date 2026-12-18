@@ -104,6 +104,7 @@ pub async fn me(State(app): State<AppRef>, headers: HeaderMap) -> Api {
             "owner_of": who.actor.owner_of.iter().map(|g| g.0).collect::<Vec<_>>(),
             "admin_of": who.actor.admin_of.iter().map(|g| g.0).collect::<Vec<_>>(),
             "member_of": who.actor.member_of.iter().map(|g| g.0).collect::<Vec<_>>(),
+            "plans_of": who.actor.plans_of.iter().map(|g| g.0).collect::<Vec<_>>(),
             // What the account's roles let it do, per team id (DESIGN §3.1).
             "team_perms": who.actor.team_perms.iter()
                 .map(|(t, ps)| (t.0.to_string(), ps.iter().map(|p| p.as_str()).collect::<Vec<_>>()))

@@ -6332,9 +6332,12 @@ async fn gpus_plans_and_the_node_plan() {
     let body = |ids: &[i64], from: i64, until: i64| json!({ "servers": [node], "gpus": ids, "start_at": from, "end_at": until, "purpose": "ASR training" });
     t.post(&asks, &alice, body(&[gpus[2]], now, now + 3600)).await.is(404);
     t.post(&asks, &carol, body(&[gpus[0]], now, now + 3600)).await.is(403);
-    t.post(&asks, &alice, body(&[gpus[0]], now, now + 40 * 86_400))
+    // longer than the team's rule lets anybody ask for: turned down on the spot
+    let r = t
+        .post(&asks, &alice, body(&[gpus[0]], now, now + 40 * 86_400))
         .await
-        .is(422);
+        .is(409);
+    assert!(r.body["error"].as_str().unwrap().ends_with("rules: days > 14"));
     let r = t
         .post(&asks, &alice, body(&[gpus[0], gpus[1]], now, now + 3600))
         .await
@@ -6381,7 +6384,7 @@ async fn gpus_plans_and_the_node_plan() {
     t.put(
         &format!("/api/v1/teams/{team}/gpu-settings"),
         &tad,
-        json!({ "max_days": 14, "auto": { "gpus": 1, "days": 1 } }),
+        json!({ "reject": { "days": 14 }, "accept": { "days": 1, "gpus": 1, "conflicts": 0 } }),
     )
     .await
     .ok();
@@ -6515,6 +6518,310 @@ async fn gpus_plans_and_the_node_plan() {
     assert_eq!(w.body["access"], tag);
 }
 
+/// The request rules (§11.2): what is over a ticked reject item is turned down on the spot, else
+/// what is within every ticked accept item goes through on its own, else it waits; the plan
+/// dialog asks the same before sending. Plans and GPUs carry tags the items count by, the GPUs a
+/// requester has add up across plans, and members given the entitlement `plans` ask for their
+/// project too. Whoever approves is not held to the rules.
+#[tokio::test]
+async fn request_rules_and_tags() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice) = t.member(team, "alice").await;
+    let (_, bob) = t.member(team, "bob").await;
+    let (_, carol) = t.member(team, "carol").await;
+    let tad = t.account("tad").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["tad"] }),
+    )
+    .await
+    .ok();
+    let eg = t.everyone(team).await;
+    let node01 = t.machine_token(team, "node01").await;
+    let gpu = |i: u32| json!({ "uuid": format!("GPU-{i}"), "index": i, "model": "RTX 3090", "memory_mb": 24576 });
+    t.post(
+        "/sync/v1/node",
+        &node01,
+        json!({ "hostname": "node01", "gpus": [gpu(0), gpu(1), gpu(2), gpu(3)] }),
+    )
+    .await
+    .is(204);
+    let nodes_url = format!("/api/v1/teams/{team}/nodes");
+    let nodes = t.get(&nodes_url, &alice).await.ok().body;
+    let node = nodes["nodes"][0]["id"].as_i64().unwrap();
+    let gpus: Vec<i64> = nodes["nodes"][0]["gpus"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["id"].as_i64().unwrap())
+        .collect();
+    // a new team turns down what is longer than the old default, and approves nothing alone
+    assert_eq!(nodes["rules"], json!({ "reject": { "days": 14 }, "accept": {} }));
+    assert_eq!(nodes["rule_items"]["reject"][1], "personal");
+    assert!(nodes["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["name"] == "shareable" && x["on"] == "plan" && x["set_by"] == "holder"));
+    // nobody's GPUs to begin with
+    let all = t.get(&format!("/api/v1/groups/{eg}/plans"), &tad).await.ok().body[0]["id"]
+        .as_i64()
+        .unwrap();
+    t.patch(&format!("/api/v1/plans/{all}"), &tad, json!({ "gpus": [] }))
+        .await
+        .ok();
+
+    // team admins tick the items; each in its own list
+    let rules_url = format!("/api/v1/teams/{team}/gpu-settings");
+    let rules = json!({
+        "reject": { "days": 28, "personal": 0, "unshared_conflicts": 0 },
+        "accept": { "days": 2, "gpus": 2, "requester_gpus": 2, "conflicts": 0, "review_gpus": 0 },
+    });
+    t.put(&rules_url, &alice, rules.clone()).await.is(403);
+    t.put(&rules_url, &tad, json!({ "reject": { "conflicts": 0 } }))
+        .await
+        .is(422);
+    t.put(&rules_url, &tad, json!({ "reject": { "weeks": 1 } }))
+        .await
+        .is(422);
+    assert_eq!(t.put(&rules_url, &tad, rules.clone()).await.ok().body, rules);
+
+    // and tag GPUs: GPU 2 always needs somebody to look
+    let g2 = format!("/api/v1/gpus/{}", gpus[2]);
+    t.patch(&g2, &alice, json!({ "tags": ["require-review"] }))
+        .await
+        .is(403);
+    t.patch(&g2, &tad, json!({ "tags": ["shareable"] })).await.is(422);
+    t.patch(&g2, &tad, json!({ "tags": ["require-review"] })).await.is(204);
+    let nodes = t.get(&nodes_url, &alice).await.ok().body;
+    assert_eq!(nodes["nodes"][0]["gpus"][2]["tags"], json!(["require-review"]));
+    assert_eq!(nodes["nodes"][0]["gpus"][2]["identity"], Value::Null);
+
+    let project = |name: &'static str, s: String| {
+        let t = &t;
+        async move {
+            t.post(&format!("/api/v1/teams/{team}/groups"), &s, json!({ "name": name }))
+                .await
+                .ok()
+                .id()
+        }
+    };
+    let speech_id = project("speech", alice.clone()).await;
+    let speech = format!("/api/v1/groups/{speech_id}/plans");
+    let vision = format!("/api/v1/groups/{}/plans", project("vision", bob.clone()).await);
+    let now = unix_now();
+    let body =
+        |ids: &[i64], until: Option<i64>| json!({ "servers": [node], "gpus": ids, "start_at": now, "end_at": until });
+    let check = |url: &str| format!("{url}/check");
+
+    // what sending would do is known before sending
+    let c = t
+        .post(&check(&speech), &alice, body(&[gpus[0]], Some(now + 86_400)))
+        .await
+        .ok()
+        .body;
+    assert_eq!(c, json!({ "outcome": "accept", "items": [] }));
+    let c = t
+        .post(&check(&speech), &alice, body(&[gpus[0]], Some(now + 30 * 86_400)))
+        .await
+        .ok()
+        .body;
+    assert_eq!(
+        (&c["outcome"], &c["items"][0]["measure"], &c["items"][0]["limit"]),
+        (&json!("reject"), &json!("days"), &json!(28))
+    );
+    t.post(&check(&speech), &carol, body(&[gpus[0]], None)).await.is(403);
+    assert_eq!(t.get(&speech, &alice).await.ok().body, json!([]));
+
+    // small and in nobody's way: through on its own
+    let r = t
+        .post(&speech, &alice, body(&[gpus[0]], Some(now + 86_400)))
+        .await
+        .is(201);
+    assert_eq!(r.body["status"], "approved");
+    let first = r.id();
+    // a GPU that requires review, more than two days, no end: somebody looks
+    for b in [
+        body(&[gpus[2]], Some(now + 86_400)),
+        body(&[gpus[1]], Some(now + 3 * 86_400)),
+        body(&[gpus[1]], None),
+    ] {
+        let r = t.post(&speech, &alice, b).await.is(201);
+        assert_eq!(r.body["status"], "pending");
+        t.post(&format!("/api/v1/plans/{}/withdraw", r.id()), &alice, json!({}))
+            .await
+            .is(204);
+    }
+    // too long, or for somebody's own group: turned down, nothing kept
+    let r = t
+        .post(&speech, &alice, body(&[gpus[1]], Some(now + 30 * 86_400)))
+        .await
+        .is(409);
+    assert_eq!(r.body["error"], "conflict: turned down by the team's rules: days > 28");
+    let mine = t.get(&format!("/api/v1/teams/{team}/groups"), &alice).await.ok().body;
+    let own = mine
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["kind"] == "user" && g["name"] == "alice")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let personal = format!("/api/v1/groups/{own}/plans");
+    let r = t
+        .post(&personal, &alice, body(&[gpus[1]], Some(now + 3600)))
+        .await
+        .is(409);
+    assert!(r.body["error"].as_str().unwrap().ends_with("rules: personal > 0"));
+    assert_eq!(t.get(&speech, &alice).await.ok().body.as_array().unwrap().len(), 4);
+
+    // the GPUs a requester has add up across plans: a second one still goes through, a third
+    // does not, however small each is
+    let r = t
+        .post(&speech, &alice, body(&[gpus[1]], Some(now + 86_400)))
+        .await
+        .is(201);
+    assert_eq!(r.body["status"], "approved");
+    let c = t
+        .post(&check(&speech), &alice, body(&[gpus[3]], Some(now + 3600)))
+        .await
+        .ok()
+        .body;
+    assert_eq!(
+        c,
+        json!({ "outcome": "review", "items": [{ "measure": "requester_gpus", "limit": 2, "value": 3.0 }] })
+    );
+    // somebody else may ask for the project: a member given the entitlement, by their own count
+    t.put(
+        &format!("/api/v1/groups/{speech_id}/planners"),
+        &alice,
+        json!({ "users": ["bob"] }),
+    )
+    .await
+    .is(422);
+    t.put(
+        &format!("/api/v1/groups/{speech_id}/members"),
+        &alice,
+        json!({ "users": ["alice", "bob", "carol"] }),
+    )
+    .await
+    .ok();
+    t.post(&speech, &bob, body(&[gpus[3]], Some(now + 3600))).await.is(403);
+    t.put(
+        &format!("/api/v1/groups/{speech_id}/planners"),
+        &bob,
+        json!({ "users": ["bob"] }),
+    )
+    .await
+    .is(403);
+    let d = t
+        .put(
+            &format!("/api/v1/groups/{speech_id}/planners"),
+            &alice,
+            json!({ "users": ["bob"] }),
+        )
+        .await
+        .ok()
+        .body;
+    assert_eq!(d["planners"], json!(["bob"]));
+    let me = t.get("/api/v1/me", &bob).await.ok().body;
+    assert!(me["plans_of"].as_array().unwrap().contains(&json!(speech_id)));
+    let r = t.post(&speech, &bob, body(&[gpus[3]], Some(now + 3600))).await.is(201);
+    assert_eq!(r.body["status"], "approved");
+    let bobs = r.id();
+    t.post(&speech, &carol, body(&[gpus[3]], Some(now + 3600)))
+        .await
+        .is(403);
+
+    // in the way of speech's plan, which does not share: turned down
+    let r = t.post(&vision, &bob, body(&[gpus[0]], Some(now + 3600))).await.is(409);
+    assert!(r.body["error"]
+        .as_str()
+        .unwrap()
+        .ends_with("rules: unshared_conflicts > 0"));
+    // once it shares (in force at once: it asks for nothing more), the overlap is looked at
+    let first_url = format!("/api/v1/plans/{first}");
+    let c = t
+        .post(&check(&first_url), &alice, json!({ "tags": ["shareable"] }))
+        .await
+        .ok()
+        .body;
+    assert_eq!(c["outcome"], "in_force");
+    let done = t
+        .patch(&first_url, &alice, json!({ "tags": ["shareable"] }))
+        .await
+        .ok()
+        .body;
+    assert_eq!((&done["status"], &done["change"]), (&json!("approved"), &Value::Null));
+    assert_eq!(
+        t.post(&check(&first_url), &alice, json!({ "tags": ["shareable"] }))
+            .await
+            .ok()
+            .body["outcome"],
+        "unchanged"
+    );
+    t.patch(&first_url, &alice, json!({ "tags": ["exclusive"] }))
+        .await
+        .is(422);
+    let c = t
+        .post(&check(&vision), &bob, body(&[gpus[0]], Some(now + 3600)))
+        .await
+        .ok()
+        .body;
+    assert_eq!(
+        c["items"],
+        json!([{ "measure": "conflicts", "limit": 0, "value": 1.0 }])
+    );
+    let r = t.post(&vision, &bob, body(&[gpus[0]], Some(now + 3600))).await.is(201);
+    assert_eq!(r.body["status"], "pending");
+    let listed = t.get(&speech, &alice).await.ok().body;
+    let first_seen = listed.as_array().unwrap().iter().find(|x| x["id"] == first).unwrap();
+    assert_eq!(first_seen["tags"], json!(["shareable"]));
+
+    // more than a plan has goes by the same rules: too long is turned down and the plan stays;
+    // within them it goes through on its own, counted for whoever asked for the plan
+    let r = t
+        .patch(&first_url, &alice, json!({ "end_at": now + 40 * 86_400 }))
+        .await
+        .is(409);
+    assert!(r.body["error"].as_str().unwrap().ends_with("rules: days > 28"));
+    let longer = json!({ "end_at": now + 2 * 86_400 });
+    assert_eq!(
+        t.post(&check(&first_url), &bob, longer.clone()).await.ok().body["outcome"],
+        "accept"
+    );
+    let r = t.patch(&first_url, &bob, longer).await.ok().body;
+    assert_eq!((&r["status"], &r["change"]), (&json!("approved"), &Value::Null));
+    let listed = t.get(&speech, &alice).await.ok().body;
+    let first_seen = listed.as_array().unwrap().iter().find(|x| x["id"] == first).unwrap();
+    assert_eq!(first_seen["end_at"], now + 2 * 86_400);
+    // a member who leaves loses it, and what they asked for stays the project's
+    t.put(
+        &format!("/api/v1/groups/{speech_id}/members"),
+        &alice,
+        json!({ "users": ["alice", "carol"] }),
+    )
+    .await
+    .ok();
+    let d = t.get(&format!("/api/v1/groups/{speech_id}"), &alice).await.ok().body;
+    assert_eq!(d["planners"], json!([]));
+    t.post(&format!("/api/v1/plans/{bobs}/end"), &bob, json!({}))
+        .await
+        .is(403);
+
+    // whoever approves is not held to the rules
+    let c = t
+        .post(&check(&personal), &tad, body(&[gpus[0], gpus[2]], None))
+        .await
+        .ok()
+        .body;
+    assert_eq!(c["outcome"], "in_force");
+    let r = t.post(&personal, &tad, body(&[gpus[0], gpus[2]], None)).await.is(201);
+    assert_eq!(r.body["status"], "approved");
+}
+
 /// Whoever approves gives at once, and may leave the end out: a service's GPUs belong to the
 /// project that runs it, once they are no longer everybody's. Anybody may ask for no end, and
 /// that always waits for whoever approves (§11.2).
@@ -6578,7 +6885,7 @@ async fn gpus_allocated_with_no_end() {
     t.put(
         &format!("/api/v1/teams/{team}/gpu-settings"),
         &tad,
-        json!({ "max_days": 14, "auto": { "gpus": 4, "days": 30 } }),
+        json!({ "reject": { "days": 14 }, "accept": { "days": 30, "gpus": 4, "conflicts": 0 } }),
     )
     .await
     .ok();

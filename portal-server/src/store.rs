@@ -7,8 +7,10 @@
 use std::collections::BTreeSet;
 
 use portal_core::entity::*;
+use portal_core::gpu_rules::GpuRules;
 use portal_core::ports::*;
 use portal_core::storage::{OtherMode, Rw, TemplateSpec};
+use portal_core::tag::Tags;
 use portal_core::vo::{CryptHash, Gid, GroupName, IdRange, RangeSet, Uid, Username};
 use portal_core::DomainError;
 use portal_types::storage::Visibility;
@@ -77,7 +79,7 @@ fn placeholders(n: usize) -> String {
 
 const TEAM: &str = "id, org_id, name, serial, home_pattern, default_shell, registration_mode, registration_code, \
                     max_owned_groups, max_groups_per_user, group_approval, home_nfs, home_skel, home_mode, \
-                    project_notes, gpu_max_days, gpu_auto_gpus, gpu_auto_days, everyone_group_id";
+                    project_notes, gpu_rules, everyone_group_id";
 
 fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
     let mode: String = r.get(6)?;
@@ -102,12 +104,8 @@ fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
         home_skel: r.get(12)?,
         project_notes: serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or_default(),
         home_mode: r.get(13)?,
-        gpu_max_days: r.get(15)?,
-        gpu_auto: match (r.get::<_, Option<u32>>(16)?, r.get::<_, Option<u32>>(17)?) {
-            (Some(g), Some(d)) => Some((g, d)),
-            _ => None,
-        },
-        everyone_group: r.get::<_, Option<i64>>(18)?.map(GroupId),
+        gpu_rules: GpuRules::from_json(&r.get::<_, String>(15)?).ok_or_else(|| corrupt("team gpu_rules"))?,
+        everyone_group: r.get::<_, Option<i64>>(16)?.map(GroupId),
     })
 }
 
@@ -588,8 +586,8 @@ impl Store for SqliteStore<'_> {
         self.exec_one(
             "UPDATE teams SET name = ?2, home_pattern = ?3, default_shell = ?4, registration_mode = ?5, \
              registration_code = ?6, max_owned_groups = ?7, max_groups_per_user = ?8, group_approval = ?9, \
-             home_nfs = ?10, home_skel = ?11, home_mode = ?12, project_notes = ?13, gpu_max_days = ?14, \
-             gpu_auto_gpus = ?15, gpu_auto_days = ?16 WHERE id = ?1",
+             home_nfs = ?10, home_skel = ?11, home_mode = ?12, project_notes = ?13, gpu_rules = ?14 \
+             WHERE id = ?1",
             params![
                 t.id.0,
                 t.name,
@@ -604,9 +602,7 @@ impl Store for SqliteStore<'_> {
                 t.home_skel,
                 t.home_mode,
                 serde_json::to_string(&t.project_notes).unwrap_or_else(|_| "{}".into()),
-                t.gpu_max_days,
-                t.gpu_auto.map(|a| a.0),
-                t.gpu_auto.map(|a| a.1)
+                t.gpu_rules.to_json().to_string()
             ],
             "team",
             t.id.0,
@@ -1035,6 +1031,27 @@ impl Store for SqliteStore<'_> {
         let ids: Vec<i64> = admins.iter().map(|u| u.0).collect();
         self.set_links("group_admins", "group_id", "user_id", id.0, &ids)
     }
+    fn group_entitled(&self, id: GroupId, entitlement: &str) -> Result<Vec<UserId>> {
+        let ids = self.ids(
+            "SELECT e.user_id FROM group_entitlements e JOIN users u ON u.id = e.user_id \
+             WHERE e.group_id = ?1 AND e.entitlement = ?2 ORDER BY u.username",
+            params![id.0, entitlement],
+        )?;
+        Ok(ids.into_iter().map(UserId).collect())
+    }
+    fn group_set_entitled(&mut self, id: GroupId, entitlement: &str, users: &[UserId]) -> Result<()> {
+        self.exec(
+            "DELETE FROM group_entitlements WHERE group_id = ?1 AND entitlement = ?2",
+            params![id.0, entitlement],
+        )?;
+        for u in users {
+            self.exec(
+                "INSERT OR IGNORE INTO group_entitlements (group_id, user_id, entitlement) VALUES (?1, ?2, ?3)",
+                params![id.0, u.0, entitlement],
+            )?;
+        }
+        Ok(())
+    }
     fn memberships_of_team(&self, team: TeamId) -> Result<Vec<(GroupId, UserId)>> {
         self.rows(
             "SELECT m.group_id, m.user_id FROM group_members m JOIN groups g ON g.id = m.group_id WHERE g.team_id = ?1",
@@ -1080,6 +1097,9 @@ impl Store for SqliteStore<'_> {
         Ok(GroupRoles {
             owner_of: set(format!("SELECT id FROM groups WHERE owner_user_id IN ({list})"))?,
             admin_of: set(format!("SELECT group_id FROM group_admins WHERE user_id IN ({list})"))?,
+            plans_of: set(format!(
+                "SELECT group_id FROM group_entitlements WHERE entitlement = 'plans' AND user_id IN ({list})"
+            ))?,
             member_of,
         })
     }
@@ -2575,11 +2595,19 @@ impl Store for SqliteStore<'_> {
             id.0,
         )
     }
+    fn gpu_set_tags(&mut self, id: GpuId, tags: &Tags) -> Result<()> {
+        self.exec_one(
+            "UPDATE gpus SET tags = ?2 WHERE id = ?1",
+            params![id.0, tags.to_json()],
+            "GPU",
+            id.0,
+        )
+    }
     fn gpu_request_insert(&mut self, r: &GpuRequest) -> Result<GpuRequestId> {
         self.insert(
             "INSERT INTO gpu_requests (team_id, group_id, nodes, gpus, start_at, end_at, purpose, status, change_of, \
-             requested_by, decided_by, reason, created_at, decided_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             requested_by, decided_by, reason, created_at, decided_at, tags) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 r.team_id.0,
                 r.group.0,
@@ -2594,7 +2622,8 @@ impl Store for SqliteStore<'_> {
                 r.decided_by.map(|a| a.0),
                 r.reason,
                 r.created_at,
-                r.decided_at
+                r.decided_at,
+                r.tags.to_json()
             ],
         )
         .map(GpuRequestId)
@@ -2610,7 +2639,7 @@ impl Store for SqliteStore<'_> {
     fn gpu_request_update(&mut self, r: &GpuRequest) -> Result<()> {
         self.exec_one(
             "UPDATE gpu_requests SET gpus = ?2, start_at = ?3, end_at = ?4, purpose = ?5, status = ?6, decided_by = ?7, \
-             reason = ?8, decided_at = ?9, released_at = ?10, told = ?11, nodes = ?12 WHERE id = ?1",
+             reason = ?8, decided_at = ?9, released_at = ?10, told = ?11, nodes = ?12, tags = ?13 WHERE id = ?1",
             params![
                 r.id.0,
                 gpu_ids(&r.gpus),
@@ -2623,7 +2652,8 @@ impl Store for SqliteStore<'_> {
                 r.decided_at,
                 r.released_at,
                 r.told,
-                node_ids(&r.nodes)
+                node_ids(&r.nodes),
+                r.tags.to_json()
             ],
             "GPU request",
             r.id.0,
@@ -2648,6 +2678,16 @@ impl Store for SqliteStore<'_> {
                  AND EXISTS (SELECT 1 FROM json_each(nodes) WHERE value = ?1) ORDER BY start_at, id"
             ),
             params![node_id.0, from],
+            gpu_request,
+        )
+    }
+    fn gpu_requests_of_requester(&self, account: AccountId, from: i64) -> Result<Vec<GpuRequest>> {
+        self.rows(
+            &format!(
+                "SELECT {GPU_REQUEST} FROM gpu_requests WHERE requested_by = ?1 AND status = 'approved' \
+                 AND change_of IS NULL AND end_at > ?2 ORDER BY start_at, id"
+            ),
+            params![account.0, from],
             gpu_request,
         )
     }
@@ -2782,7 +2822,7 @@ fn node(r: &Row<'_>) -> rusqlite::Result<Node> {
     })
 }
 
-const GPU: &str = "id, node_id, uuid, idx, model, memory_mb, present, identity_id";
+const GPU: &str = "id, node_id, uuid, idx, model, memory_mb, present, identity_id, tags";
 
 fn gpu(r: &Row<'_>) -> rusqlite::Result<Gpu> {
     Ok(Gpu {
@@ -2794,11 +2834,12 @@ fn gpu(r: &Row<'_>) -> rusqlite::Result<Gpu> {
         memory_mb: r.get::<_, i64>(5)?.max(0) as u64,
         present: r.get(6)?,
         identity: r.get::<_, Option<i64>>(7)?.map(IdentityId),
+        tags: Tags::from_json(&r.get::<_, String>(8)?).ok_or_else(|| corrupt("GPU tags"))?,
     })
 }
 
 const GPU_REQUEST: &str = "id, team_id, group_id, nodes, gpus, start_at, end_at, purpose, status, change_of, \
-                           requested_by, decided_by, reason, created_at, decided_at, released_at, told";
+                           requested_by, decided_by, reason, created_at, decided_at, released_at, told, tags";
 
 fn gpu_ids(ids: &[GpuId]) -> String {
     serde_json::to_string(&ids.iter().map(|g| g.0).collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into())
@@ -2829,5 +2870,6 @@ fn gpu_request(r: &Row<'_>) -> rusqlite::Result<GpuRequest> {
         decided_at: r.get(14)?,
         released_at: r.get(15)?,
         told: r.get(16)?,
+        tags: Tags::from_json(&r.get::<_, String>(17)?).ok_or_else(|| corrupt("GPU request tags"))?,
     })
 }

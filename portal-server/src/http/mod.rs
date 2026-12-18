@@ -374,7 +374,9 @@ fn management() -> Router<AppRef> {
             "/groups/{group}/plans",
             get(access::group_requests).post(access::group_request),
         )
+        .route("/groups/{group}/plans/check", post(access::group_request_check))
         .route("/plans/{plan}", axum::routing::patch(access::plan_update))
+        .route("/plans/{plan}/check", post(access::plan_update_check))
         .route("/plans/{plan}/approve", post(access::gpu_approve))
         .route("/plans/{plan}/reject", post(access::gpu_reject))
         .route("/plans/{plan}/withdraw", post(access::gpu_withdraw))
@@ -460,6 +462,7 @@ fn management() -> Router<AppRef> {
         .route("/teams/{team}/roles/{role}", put(roles::set))
         .route("/groups/{group}/members", put(people::group_members))
         .route("/groups/{group}/admins", put(people::group_admins))
+        .route("/groups/{group}/planners", put(people::group_planners))
         .route("/groups/{group}/owner", put(people::group_owner))
         // generic resources (§2.4 invariant 8): not started
         .route("/resources", any(todo))

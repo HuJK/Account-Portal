@@ -499,6 +499,7 @@ levels below within their scope.
 | Manage group members | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | Manage the group's volumes: create, change access, archive, restore (§10.6) | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | Hand a volume to another group | ✅ | ✅ | ✅ | ✅ (owner of both groups) | | |
+| Ask for, edit, withdraw and end the group's plans of servers and GPUs (§11.2) | ✅ | ✅ | ✅ | ✅ | ✅ | their own user group; members given "ask for plans" |
 | Change own password / ssh keys / profile | | | | | | ✅ |
 | Add or delete identities, appoint identity admins (§2.11) | ✅ | ✅ | | | | |
 | Give resources to an identity; change the settings of GPUs and nodes (§11.1) | ✅ | ✅ | ✅ (GPUs and nodes only, identities they hold) | | | |
@@ -508,6 +509,13 @@ Design decision: **ranges are set by the org admin** (at team creation/edit);
 the team admin only operates inside them — ranges are a resource the org
 allocates to the team, and letting the team admin change them would void the
 isolation.
+
+**A group's single entitlements** (v0.34, `group_entitlements`): besides owner, admin and member,
+whoever manages the members (the owner, admins, team admins) may give single entitlements to some
+members. There is one so far, "ask for plans" (`plans`): those given it ask for the project's plans
+of servers and GPUs, and edit, withdraw and end them, as the owner and admins do, but do not manage
+members or volumes. Only members get it, and leaving the group takes it away; the special groups (a
+user group, team-everyone) have fixed members and give none.
 
 **Identities are kept apart from team admins** (v0.27): a team admin gets nothing extra for
 identities; they see only the resources of their own identities and cannot give anybody an
@@ -2434,24 +2442,40 @@ A compute node has two kinds of resources: the **server** (logging in) and its *
 ### 11.2 Plans: asking, editing and allocating (v0.33)
 
 - **A plan** is "this holder, what it is for, a start (now by default), an end (two days on by default, or none), these servers, these of their GPUs". Ticking a GPU brings its server; a server with none of its GPUs ticked is for logging in only. A holder may have several plans, and **what it has now is all of its active plans together**.
-- **A holder** is a group, all by the same rules: its managers (owner, admins, team admins) add, edit, withdraw and end plans, and so does whoever approves, in force at once. Three kinds are usual:
+- **A holder** is a group, all by the same rules: its managers (owner, admins, team admins) and members given "ask for plans" (§3) add, edit, withdraw and end plans, and so does whoever approves, in force at once. Three kinds are usual:
   - **A project group**.
   - **A person's own user group**: for one person alone. The person may ask; whoever approves allocates on the user's page or their group's page.
   - **team-everyone** (invariant 10): the special group made with the team, with everybody of the team in it. Its plans are what everybody shares; to give a GPU to some project alone, edit team-everyone's plan to take it out first. Its owner is root and it has no admins, so team admins and whoever approves look after it.
-- **Adding**: the person asking must fit the identity of those GPUs (for a server for logging in only: the node's). It can start now or later; a start up to 10 minutes in the past counts as now. With an end, the longest is set per team (`gpu_max_days`, 14 days by default). **Anybody may ask for no end, and that always needs approval**: it never goes through on its own, and the day limit does not apply.
-- **Whoever approves is in force at once**: with `gpus.approve`, adding or editing any plan takes effect on the spot, with no day limit.
+- **Adding**: the person asking must fit the identity of those GPUs (for a server for logging in only: the node's). It can start now or later; a start up to 10 minutes in the past counts as now. Sending it goes by the team's **request rules** (below). **Anybody may ask for no end**: the days item counts it on neither side, so it is never turned down for being too long and never goes through on its own.
+  - A plan keeps its **requester** (`requested_by`, the account that sent it). Plans of one project may have different requesters; who may use it follows the holder, and the requester only matters to the rules' "GPUs in the requester's name".
+- **Whoever approves is in force at once**: with `gpus.approve`, adding or editing any plan takes effect on the spot, whatever the request rules say.
   - That is how a service gets its GPUs: a service running on the node (an ASR or a TTS in docker, say) belongs to a project (lab-admin, say); its GPUs are taken out of team-everyone's plan, and the project gets a plan with them and no end.
   - No end is stored as 9999-12-31 23:59:59 UTC (`end_at` = 253402300799): overlap checks, reminders and agents of any version take it as an end that never comes; the API says `null`.
 - **Editing**: a plan changes in place.
-  - One that waits for approval just changes, and is looked at again for approving on its own.
-  - One that is approved: **taking away is in force at once** (an earlier end, fewer servers or GPUs, a later start); **more waits for approval** (more servers or GPUs, a later end, an earlier start). More is stored as a pending change (`change_of` points at the plan, and it holds the whole plan as asked for), and **the plan goes on as it is until then**; approving puts the change in the plan's place, rejecting leaves the plan as it is. Editing again replaces a change that still waits.
+  - One that waits for approval just changes, and goes by the request rules again.
+  - One that is approved: **taking away is in force at once** (an earlier end, fewer servers or GPUs, a later start, and its tags); **more goes by the request rules** (more servers or GPUs, a later end, an earlier start): turned down, nothing is kept and the plan stays; otherwise it is stored as a change (`change_of` points at the plan, and it holds the whole plan as asked for), which takes the plan's place at once when approved on its own, and **the plan goes on as it is** while it waits; approving puts the change in the plan's place, rejecting leaves the plan as it is. Editing again replaces a change that still waits.
+  - Whoever edits it, a plan stays its requester's.
   - A plan that has started keeps its start. What the editor does not see of it (servers or GPUs of an identity they lack) stays as it is.
   - What it is for can change any time, at once.
 - **Overlaps**: only on GPUs; everybody logs into a server together anyway. A GPU may have several holders at overlapping times: technically a GPU is not exclusive, but usually it needs to be, so whoever approves decides.
   - The plan dialog lists the plans it would overlap as it is filled in (which holder, which GPUs, when); the to-do list shows them for every plan and change too, with how many people each holder is.
   - Approving lets them share; it takes nothing from anybody.
-  - **Approving on its own only without overlaps**: otherwise, while a project has GPU 3, a short request for GPU 3 within the threshold would go through by itself and get in that project's way. Overlapping team-everyone counts too.
-- **Approving on its own**: a team can set a threshold (at most so many GPUs for so many days); it is off by default. New plans and changes go by it alike, the days counted from now (a later end of a plan that has started counts what is left). One with no end never goes through on its own.
+  - **How the request rules count overlaps**: approved plans of other holders only (pending ones do not count), team-everyone's too. Otherwise, while a project has GPU 3, a short request for GPU 3 within the threshold would go through by itself and get in that project's way.
+- **Request rules** (v0.34, `teams.gpu_rules`): team admins tick them on the Servers & GPUs tab. Each item is a number about what is asked for against a limit; some are only ticked or not (limit 0).
+  - In this order:
+    1. Over the limit of any ticked **reject item**: turned down on the spot, nothing is kept.
+    2. Else within the limit of every ticked **accept item** (at least one ticked): approved on its own.
+    3. Else it waits for approval.
+  - Reject items: longer than N days; for somebody's own group (user group); overlaps a plan of others that does not share; more than N GPUs; more than N GPUs in the requester's name.
+  - Accept items: at most N days; at most N GPUs; at most N GPUs in the requester's name; overlaps no approved plan of others; no GPU that requires review.
+  - **Days** count from now (a later end of a plan that has started counts what is left). A plan with no end is on neither side: never turned down for it, never approved on its own.
+  - **GPUs in the requester's name**: the GPUs asked for, and those of the requester's other approved plans at the same time (overlapping it), each GPU once. It stops "many small plans, each just within approving on its own": what one person gets without review has a ceiling. Different requesters of one project count separately.
+  - New plans, edits of a waiting plan, and more for an approved one go by the rules; taking away and whatever whoever approves does do not.
+  - **Known before sending**: as the plan dialog is filled in, the server runs the same judgement without keeping anything (`POST …/check`), and the bottom of the dialog says whether it would go through on its own, wait (missing which items) or be turned down (over which items); the send button is off while it would be turned down. Sending judges again; turned down, the answer is 409 with the items it is over.
+  - Migration 0032 turns each team's settings into the items that do the same: "longest plan" into "longer than N days", a threshold for approving on its own into "at most N days, at most N GPUs, overlaps no approved plan of others". A new team turns down longer than 14 days and approves nothing on its own.
+- **Tags** (v0.34): what the request rules count may carry tags. The tags are a list in the program (`tag::TAGS` in `portal-core`), each saying what it goes on, who puts it there and what it means; the data keeps a JSON array per thing (`gpus.tags`, `gpu_requests.tags`). The pages show the list the server gives, so a new tag is one more entry (and one more item for the rules to use it). There are two so far:
+  - **Shareable** (`shareable`, on plans): the holder's managers tick it in the plan dialog; unticked by default. When others ask for the same GPU at the same time, "overlaps a plan of others that does not share" leaves it out, so the other items decide (usually: it waits) instead of turning them down. It only matters when others ask; plans whoever approves adds are not held to the rules. Changing it is in force at once.
+  - **Review required** (`require-review`, on GPUs): whoever may change a GPU's settings ticks it in the server's "identities and tags" dialog. Asking for that GPU, "no GPU that requires review" does not hold, so somebody always looks.
 - **States**: pending → approved (not started, "scheduled" on the pages) → active → ended; also rejected, withdrawn (while pending) and ended early (by the holder's managers or whoever approves). Starting and ending happen when the time comes; the database only stores "approved", active and ended follow from the time. A change has its own pending / rejected.
 - **Logging in follows the time**: when a plan starts or ends, who may log in changes. Once a minute the server notes plans that just started or ended (`started_seen`, `ended_seen`), which moves the team's serial, and the nodes lock and unlock accounts at their next sync.
 - **Approval**: the permission `gpus.approve` (§3.1). Team admins have it; it can be bound to reviewers or a role of its own. Deciding takes seeing the whole plan or change (fitting the identity of all its servers and GPUs).
@@ -2524,41 +2548,49 @@ Whether u may log in to node n (machines[n].only in the account snapshot, worked
 - **Servers & GPUs tab** (under each team in the sidebar, and a tab of the team page; cards since v0.29):
   - **A block per server one may see** (by identity): its own identity (the default one is not marked), **whether you may log in**, the GPU models and counts, the last report.
   - **GPU cards, two a row**: each shows the project that has it now (and until when), "shared: everybody's" (team-everyone) or that nobody holds it; those in your containers now are marked "yours now"; the next plan (pending ones too) is shown. A project the viewer may not see is "another project".
-  - **Clicking a card** (v0.33): a dialog lists the plans that have it now and next (who, when, what for), and below, "Ask for it": pick yourself (your own user group) or a project you own or are an admin of, and a new plan opens with that server and GPU picked. Projects one is only a member of say to ask the owner or an admin. Whoever approves may pick any project or team-everyone, and allocates.
+  - **Clicking a card** (v0.33): a dialog lists the plans that have it now and next (who, when, what for), and below, "Ask for it": pick yourself (your own user group), a project you own or are an admin of, or one you may ask for plans of, and a new plan opens with that server and GPU picked. Projects one is only a member of say to ask the owner or an admin. Whoever approves may pick any project or team-everyone, and allocates.
   - **A fold, "the next 14 days and every plan"**: the timeline (a row per GPU, overlapping plans stacked, solid approved, dashed pending, light team-everyone) and every plan with the server; whoever approves edits, ends, approves or rejects there.
-  - The server's "Identity" dialog sets the identity of the server and of each GPU at once (the org admin and team admins whose identities fit).
-  - Team admins set the request rules (longest request, threshold for approving on its own).
+  - The server's "identities and tags" dialog sets the identity of the server and of each GPU, and the GPUs' tags, at once (the org admin and team admins whose identities fit); a GPU's card shows its tags.
+  - Team admins tick the request rules there (v0.34): two columns, reject items and accept items, with the limit beside those that have one.
 - **team-everyone**: the group list and its group page mark it "team-everyone: everybody", with owner root; its members panel says everybody of the team, with nobody added or taken out by hand (the names show when unfolded); there is nothing for admins or the owner, and no delete. Team admins may change its display name, gid, visibility, quota and description (v0.32; in v0.31 the team's settings named it).
 - **User groups**: the members panel says only that person, with nobody to add (v0.32).
-- **The project page**, and **a person's own**, "Servers and GPUs" (v0.33): on top what it **has now** (all of its active plans together, each server with its GPUs), then every plan: what it is for, servers and GPUs, time, state, overlaps, and a change that waits (what it asks for and who asked; whoever approves approves or rejects it there, the managers may withdraw it). The owner and admins add, edit, withdraw and end plans; so does whoever approves, in force at once. Past plans fold away below. The user's page (for team admins) has one too, for the user's own group.
-  - **The plan dialog** (the same for adding and editing): what it is for, the start (now by default; fixed once started), the end (two days on by default; empty for no end), then every server, ticked for logging in; a ticked server unfolds its GPUs (and folds again), of which none (logging in only) or some may be ticked, each marked with who has it now, and the server's line says what is picked. Unticking a server unticks its GPUs. The plans it would overlap show as it is filled in, and the top says whether saving is in force at once or waits for approval.
+- **The project page**, and **a person's own**, "Servers and GPUs" (v0.33): on top what it **has now** (all of its active plans together, each server with its GPUs), then every plan: what it is for, servers and GPUs, time, state, overlaps, and a change that waits (what it asks for and who asked; whoever approves approves or rejects it there, the managers may withdraw it). The owner and admins add, edit, withdraw and end plans; so does whoever approves, in force at once. Past plans fold away below. Each plan names its requester. The user's page (for team admins) has one too, for the user's own group.
+  - The project page has a "may ask for plans" panel too (v0.34): whoever manages the members gives members "ask for plans" there (§3).
+  - **The plan dialog** (the same for adding and editing): what it is for, the start (now by default; fixed once started), the end (two days on by default; empty for no end), then every server, ticked for logging in; a ticked server unfolds its GPUs (and folds again), of which none (logging in only) or some may be ticked, each marked with who has it now, and the server's line says what is picked. Unticking a server unticks its GPUs. The plans it would overlap show as it is filled in.
+    - v0.34: each GPU is coloured for the chosen time: dark red (light red in dark mode) held by a plan of others that **does not share**, dark orange (light orange in dark mode) by one that **shares**, with who; one the project has already says so. "Shareable" may be ticked. The bottom of the dialog says what sending would do (§11.2 request rules), and the send button is off while it would be turned down.
 - **To do** (§2.10): people with `gpus.approve` see pending plans and changes with their overlaps (only those they see whole), a change with the plan as it is now; identity admins see identity requests.
 - **Notifications** (to whoever asked and the holder's owner, for a person's own group the person; never to whoever did it): a plan or a change approved or rejected; an allocation; a plan edited (`gpu.changed`) or ended early by somebody else; a day and an hour before the end (the server looks every minute); ended; the outcome of an identity request; an identity about to end (to the person and the identity's admins). They list each server with its GPUs.
 - **Limits**: GPUs go by the plans inside containers, and on the host too, where the agent sets them (v0.33, §11.3); the docker group (§2.8) is root anyway and is not bound. Logging in itself is limited by plans (accounts are locked on nodes they may not log into).
 
 ```
 GET    /teams/{team}/nodes                       # the nodes one may see: {nodes: [{id, hostname, seen_at, identity, may_edit,
-                                                 #   gpus: [{id, uuid, index, model, memory_mb, present, identity, own_identity, may_edit}]}],
-                                                 #   max_days, auto: {gpus, days} | null}
+                                                 #   gpus: [{id, uuid, index, model, memory_mb, present, identity, own_identity, may_edit, tags}]}],
+                                                 #   rules: {reject: {item: limit}, accept: {…}}, rule_items: {reject: [item], accept: [item]},
+                                                 #   tags: [{name, on: plan|gpu, set_by: holder|admin, label: {zh, en}, about: {zh, en}}]} (v0.34)
 PATCH  /nodes/{n}                                # {identity}: org admin, or a team admin who sees the whole node (§11.1)
-PATCH  /gpus/{g}                                 # {identity}: org admin, or a team admin who holds the GPU's identity; null = follow the node
+PATCH  /gpus/{g}                                 # {identity?, tags?}: org admin, or a team admin who holds the GPU's identity; identity null = follow the node
 GET    /nodes/{n}/schedule?from=&to=             # {from, to, plans: [...], now: {username: [uuid]}, you: {username, login, gpus: [uuid]} | null}:
                                                  #   now and 14 days on by default; what one may see. you: whether the viewer's own user in the team
                                                  #   may log in now and which GPUs it has; null without a user there
-PUT    /teams/{team}/gpu-settings                # {max_days?, auto?: {gpus, days} | null}: team admin
+PUT    /teams/{team}/gpu-settings                # the request rules (v0.34): {reject: {days: 28, personal: 0, unshared_conflicts: 0, gpus, requester_gpus},
+                                                 #   accept: {days, gpus, requester_gpus, conflicts: 0, review_gpus: 0}}, the ticked ones only: team admin
 GET    /groups/{g}/plans                         # a project's or a person's plans (v0.33): [{id, holder, servers: [{id, hostname}],
                                                  #   gpus: [{id, node, hostname, index}] (those one sees; a server without GPUs = log in only),
-                                                 #   start_at, end_at (null: no end), purpose, status, reason, requested_by,
+                                                 #   start_at, end_at (null: no end), purpose, tags, status, reason, requested_by,
                                                  #   state: pending|scheduled|active|ended|rejected|withdrawn|released,
                                                  #   change: the change that waits (the same shape) | null,
                                                  #   overlaps: [{id, holder, gpus: [{hostname, index}], people, start_at, end_at, state}]}]
                                                  #   holder: {kind: group, id, label, personal, everyone} | {kind: hidden} (everyone: the team's team-everyone, for display only)
                                                  #   a change has change_of (the plan's id); on the to-do list also plan (the plan as it is now)
-POST   /groups/{g}/plans                         # {servers: [id], gpus: [id], start_at, end_at?, purpose}: a GPU's server comes along;
-                                                 #   the project's owner, admins, or the person for their own: waits or goes through on its own;
-                                                 #   whoever approves: in force at once. Answers {id, status, start_at, end_at}
-PATCH  /plans/{p}                                # {servers?, gpus?, start_at?, end_at? (null: no end), purpose?}:
+POST   /groups/{g}/plans                         # {servers: [id], gpus: [id], start_at, end_at?, purpose, tags?}: a GPU's server comes along;
+                                                 #   the project's owner, admins, members given "ask for plans", or the person for their own: by the
+                                                 #   request rules turned down (409), through on its own, or waiting; whoever approves: in force at once.
+                                                 #   Answers {id, status, start_at, end_at}
+POST   /groups/{g}/plans/check                   # the same body, nothing kept: {outcome: in_force|accept|review|reject, items: [{measure, limit, value}]} (v0.34)
+PATCH  /plans/{p}                                # {servers?, gpus?, start_at?, end_at? (null: no end), purpose?, tags?}:
                                                  #   answers {id, status, change: {id, status} | null}; change: more than it had, waiting for approval
+POST   /plans/{p}/check                          # the same body, nothing kept: outcome may also be unchanged (v0.34)
+PUT    /groups/{g}/planners                      # {users: [username]}: the members given "ask for plans" (v0.34); a group's JSON has planners, /me plans_of
 POST   /plans/{p}/approve                        # gpus.approve; a plan or a change
 POST   /plans/{p}/reject                         # {reason?}
 POST   /plans/{p}/withdraw                       # a pending plan or change: whoever asked, the holder's managers
@@ -2598,9 +2630,12 @@ CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,     -- plans (v0.33; claims b
                            started_seen INTEGER, ended_seen INTEGER,   -- when the server noted the start / end (moves the serial)
                            CHECK (end_at > start_at)) STRICT;
 -- an approved plan added, changed (servers, GPUs, time) or deleted, or noted as started / ended, moves the team's serial (logging in is in the account snapshot)
-ALTER TABLE teams ADD COLUMN gpu_max_days INTEGER NOT NULL DEFAULT 14;
-ALTER TABLE teams ADD COLUMN gpu_auto_gpus INTEGER;   -- threshold for approving on its own; NULL: every request needs somebody
-ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
+ALTER TABLE teams ADD COLUMN gpu_rules TEXT NOT NULL DEFAULT '{"reject":{"days":14},"accept":{}}';   -- request rules (v0.34; for gpu_max_days, gpu_auto_*)
+ALTER TABLE gpus ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';            -- tags (v0.34)
+ALTER TABLE gpu_requests ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+CREATE TABLE group_entitlements (group_id, user_id, entitlement CHECK (entitlement IN ('plans')),   -- v0.34
+                                 PRIMARY KEY (group_id, user_id, entitlement),
+                                 FOREIGN KEY (group_id, user_id) REFERENCES group_members ON DELETE CASCADE) STRICT;
 ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL;   -- team-everyone (v0.31, invariant 10)
 ```
 
@@ -2614,6 +2649,7 @@ ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON 
 6. **team-everyone a group** (v0.31, §2.4 invariant 10): done. The claims that had `group_id` NULL are pointed at a new team-everyone group by hand when deploying; there is no migration for it. v0.32 makes it a special group (as a user group: members, admins and owner locked, never deleted), made with the team; migration 0029 only adds triggers, and an existing team keeps the one named by hand in v0.31. Nobody is added to a user group any more either: prod has one such row (somebody added themselves to their own user group), deleted by hand when deploying.
 7. **Plans instead of claims** (v0.33, §11.2, §11.4): done. A plan may have several servers and is edited; taking away is at once, more waits for approval; anybody may ask for no end, which always waits. Migration 0030 makes each claim a plan.
 8. **Limiting direct GPU use on hosts** (v0.33, §11.3): done; the host goes by the plans too, and five minutes after a GPU is taken away what still uses it there is stopped.
+9. **Request rules, tags and "ask for plans"** (v0.34, §3, §11.2, §11.4): done. The longest plan and the threshold for approving on its own become ticked reject and accept items, with "GPUs in the requester's name" added; plans may be tagged shareable and GPUs review required; the plan dialog shows what sending would do before it is sent; owners and admins may give members "ask for plans". Migration 0032 turns each team's settings into the items that do the same.
 
 ---
 

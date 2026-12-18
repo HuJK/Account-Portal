@@ -16,6 +16,9 @@
   --warn-soft: #fdf1d8;
   --ok: #1f6f3a;
   --ok-soft: #e3f3e7;
+  /* GPUs held by others in the plan dialog: by a plan that does not share, by one that does */
+  --gpu-hard: #9b1c1c;
+  --gpu-soft: #a44a06;
   --shadow: 0 1px 2px rgb(20 30 25 / 6%), 0 4px 16px rgb(20 30 25 / 6%);
   --radius: 8px;
   --sans: system-ui, -apple-system, "Segoe UI", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
@@ -42,6 +45,8 @@
     --warn-soft: #3a2f17;
     --ok: #7dcf96;
     --ok-soft: #1c3324;
+    --gpu-hard: #f4a3a3;
+    --gpu-soft: #f7c27e;
     --shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 6px 20px rgb(0 0 0 / 25%);
     color-scheme: dark;
   }
@@ -425,3 +430,25 @@ details.more { border-top: 1px solid var(--line); }
 details.more > summary { cursor: pointer; padding: 10px 0 4px; color: var(--muted); font-size: 13px; }
 details.more .timeline { border-top: 0; padding: 6px 0 12px; }
 @media (max-width: 640px) { .gpu-grid { grid-template-columns: 1fr; } }
+
+/* The plan dialog: GPUs others hold in the chosen time, and what sending would do (DESIGN §11.2). */
+.plan-gpus label.taken-hard,
+.plan-gpus label.taken-hard small,
+.plan-gpus label.taken-hard .muted { color: var(--gpu-hard); }
+.plan-gpus label.taken-soft,
+.plan-gpus label.taken-soft small,
+.plan-gpus label.taken-soft .muted { color: var(--gpu-soft); }
+.plan-gpus label.taken-hard > span { font-weight: 600; }
+.plan-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+.swatch.hard { background: var(--gpu-hard); }
+.swatch.soft { background: var(--gpu-soft); margin-left: 8px; }
+.plan-verdict:empty { display: none; }
+.plan-verdict { padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--sunken); }
+
+/* The request rules: items to tick, some with a limit. */
+.rule-list { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 12px 10px; margin: 0; min-width: 0; }
+.rule-list legend { padding: 0 4px; font-weight: 600; }
+.rule-item { display: flex; margin: 6px 0; }
+.rule-item small { display: block; }
+input.rule-n { width: 4.5em; margin: 0 4px; padding: 2px 4px; }

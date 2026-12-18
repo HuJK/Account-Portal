@@ -90,7 +90,12 @@ pub struct GroupDetail {
     pub owner: Option<String>,
     pub admins: Vec<String>,
     pub members: Vec<String>,
+    /// Members given the entitlement `plans` (DESIGN §11.2); the owner and admins have it anyway.
+    pub planners: Vec<String>,
 }
+
+/// The entitlement to ask for a group's plans and look after them (DESIGN §11.2).
+pub const PLANS: &str = "plans";
 
 pub struct GroupService;
 
@@ -181,6 +186,7 @@ impl GroupService {
             owner,
             admins: names(cx.store.group_admins(id)?)?,
             members: names(cx.store.group_members(id)?)?,
+            planners: names(cx.store.group_entitled(id, PLANS)?)?,
             group,
         })
     }
@@ -455,6 +461,35 @@ impl GroupService {
             "group.set_admins",
             Self::target(&team, group.name.as_str()),
             json!({ "admins": users.iter().map(|u| u.username.as_str()).collect::<Vec<_>>() }),
+        )?;
+        Self::get(cx, actor, id)
+    }
+
+    /// Which members may ask for the group's plans and look after them besides its owner and
+    /// admins (the entitlement `plans`, DESIGN §11.2): whoever edits the members. Only members;
+    /// leaving the group takes it away. Not for the special groups, whose members are fixed.
+    pub fn set_planners(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, usernames: &[String]) -> Result<GroupDetail> {
+        let (group, team, scope) = Self::load(cx, id)?;
+        authorize(actor, Action::EditMembers { scope, group: id })?;
+        Self::check_not_special(&group)?;
+        let users = Self::resolve(cx, team.id, usernames)?;
+        let members = cx.store.group_members(id)?;
+        let outside: Vec<&str> = users
+            .iter()
+            .filter(|u| !members.contains(&u.id))
+            .map(|u| u.username.as_str())
+            .collect();
+        if !outside.is_empty() {
+            return invalid(format!("only members may be given it: {outside:?}"));
+        }
+        cx.store
+            .group_set_entitled(id, PLANS, &users.iter().map(|u| u.id).collect::<Vec<_>>())?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "group.set_planners",
+            Self::target(&team, group.name.as_str()),
+            json!({ "planners": users.iter().map(|u| u.username.as_str()).collect::<Vec<_>>() }),
         )?;
         Self::get(cx, actor, id)
     }

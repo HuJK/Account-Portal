@@ -18,7 +18,9 @@ use serde_json::json;
 use crate::authz::{authorize, Action, Actor, TeamScope};
 use crate::entity::*;
 use crate::error::{conflict, invalid, DomainError, Result};
+use crate::gpu_rules::{Facts, GpuRules, Hit, Measure, Screen};
 use crate::ports::Store;
+use crate::tag::{self, SetBy, TagOn, Tags};
 use crate::vo::check_text;
 
 use super::group::GroupService;
@@ -58,6 +60,8 @@ pub struct PlanSpec {
     /// None: no end, which whoever approves has to say yes to.
     pub end_at: Option<i64>,
     pub purpose: String,
+    /// Its tags (DESIGN §11.2); none: not shareable.
+    pub tags: Vec<String>,
 }
 
 /// What to change of a plan; left out, it stays.
@@ -69,6 +73,52 @@ pub struct PlanPatch {
     /// `Some(None)`: no end.
     pub end_at: Option<Option<i64>>,
     pub purpose: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+/// What sending a plan or an edit would do (DESIGN §11.2): what the plan dialog shows as it
+/// is filled in.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// Nothing would change.
+    Unchanged,
+    /// In force at once: whoever approves did it, or it takes away from an approved plan.
+    InForce,
+    Accept,
+    /// The accept items it misses; none when the team approves nothing on its own.
+    Review(Vec<Hit>),
+    /// The reject items it is over.
+    Reject(Vec<Hit>),
+}
+
+/// A new plan, checked and not yet kept.
+struct Asked {
+    scope: TeamScope,
+    team: Team,
+    approver: bool,
+    r: GpuRequest,
+}
+
+/// Which way an edit goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Same,
+    /// A plan that waits for approval.
+    Pending,
+    /// Of an approved plan: in force at once.
+    Within,
+    /// More than an approved plan has: a change.
+    Grow,
+}
+
+/// An edit, checked and not yet kept.
+struct Editing {
+    r: GpuRequest,
+    new: GpuRequest,
+    scope: TeamScope,
+    approver: bool,
+    team: Team,
+    way: Way,
 }
 
 /// What became of an edit.
@@ -218,6 +268,7 @@ impl GpuService {
                 decided_at: Some(cx.now),
                 released_at: None,
                 told: 0,
+                tags: Tags::default(),
             })?;
         }
         Ok(node)
@@ -426,9 +477,15 @@ impl GpuService {
         Self::node(cx, actor, id)
     }
 
-    /// The identity of one GPU (`None`: follow the node): the org admin, or a team admin
-    /// whose identities fit the GPU.
-    pub fn set_gpu(cx: &mut Cx<'_>, actor: &Actor, id: GpuId, identity: Option<IdentityId>) -> Result<()> {
+    /// The identity of one GPU (`Some(None)`: follow the node) and its tags (DESIGN §11.2): the
+    /// org admin, or a team admin whose identities fit the GPU.
+    pub fn set_gpu(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        id: GpuId,
+        identity: Option<Option<IdentityId>>,
+        tags: Option<Vec<String>>,
+    ) -> Result<()> {
         let gpu = cx.store.gpu_get(id)?;
         let view = Self::node(cx, actor, gpu.node)?;
         let Some(g) = view.gpus.iter().find(|g| g.gpu.id == id) else {
@@ -438,14 +495,23 @@ impl GpuService {
             return Err(DomainError::Forbidden);
         }
         let scope = Self::scope_of(cx, &view.node)?;
-        Self::check_target(cx, actor, scope, identity)?;
-        cx.store.gpu_set_identity(id, identity)?;
+        let mut detail = json!({ "uuid": gpu.uuid });
+        if let Some(identity) = identity {
+            Self::check_target(cx, actor, scope, identity)?;
+            cx.store.gpu_set_identity(id, identity)?;
+            detail["identity"] = json!(identity.map(|i| i.0));
+        }
+        if let Some(tags) = tags {
+            let tags = Tags::new(TagOn::Gpu, &tags)?;
+            cx.store.gpu_set_tags(id, &tags)?;
+            detail["tags"] = json!(tags.names().collect::<Vec<_>>());
+        }
         cx.audit(
             actor,
             AuditScope::Team(scope),
             "gpu.update",
             format!("node:{}/gpu:{}", view.node.hostname, gpu.index),
-            json!({ "uuid": gpu.uuid, "identity": identity.map(|i| i.0) }),
+            detail,
         )
     }
 
@@ -459,10 +525,10 @@ impl GpuService {
         Ok((g, scope))
     }
 
-    /// The project's owner and admins (and team admins) ask, change, withdraw and end; a user so
-    /// for their own group.
+    /// The project's owner and admins (and team admins), and members given the entitlement
+    /// `plans`, ask, change, withdraw and end; a user so for their own group.
     fn manage(actor: &Actor, scope: TeamScope, group: GroupId) -> Result<()> {
-        authorize(actor, Action::ManageVolumes { scope, group })
+        authorize(actor, Action::ManagePlans { scope, group })
     }
 
     fn approver(actor: &Actor, scope: TeamScope) -> bool {
@@ -558,13 +624,90 @@ impl GpuService {
         Ok((ns.into_iter().collect(), gs.into_keys().collect()))
     }
 
-    /// Longer than the team lets anybody ask for, counted from now for one that has started
-    /// (DESIGN §11.2). No end is never too long: it always waits for whoever approves.
-    fn too_long(cx: &Cx<'_>, team: &Team, r: &GpuRequest) -> Result<()> {
-        if !r.forever() && r.end_at - r.start_at.max(cx.now) > i64::from(team.gpu_max_days) * DAY {
-            return invalid(format!("a plan is at most {} days long", team.gpu_max_days));
+    /// What the request rules count (DESIGN §11.2): how long, counted from now for one that has
+    /// started (none for no end); its GPUs, and those that require review; the GPUs its requester
+    /// has at that time with it (a plan stays its requester's whoever changes it); the approved
+    /// plans of other holders in its way, and those that do not share; whether it is personal.
+    fn facts(cx: &Cx<'_>, r: &GpuRequest) -> Result<Facts> {
+        let g = cx.store.group_get(r.group)?;
+        let mut review_gpus = 0;
+        for id in &r.gpus {
+            if cx.store.gpu_get(*id)?.tags.has(tag::REQUIRE_REVIEW) {
+                review_gpus += 1;
+            }
         }
-        Ok(())
+        let conflicts: Vec<GpuRequest> = Self::overlapping(cx, r)?
+            .into_iter()
+            .filter(|x| x.status == GpuRequestStatus::Approved)
+            .collect();
+        let mut mine: BTreeSet<GpuId> = r.gpus.iter().copied().collect();
+        if let Some(a) = r.requested_by {
+            for x in cx.store.gpu_requests_of_requester(a, r.start_at.max(cx.now))? {
+                if x.id != r.id && x.start_at < r.end_at && r.start_at < x.end_at {
+                    mine.extend(x.gpus);
+                }
+            }
+        }
+        Ok(Facts {
+            days: (!r.forever()).then(|| (r.end_at - r.start_at.max(cx.now)) as f64 / DAY as f64),
+            gpus: r.gpus.len(),
+            requester_gpus: mine.len(),
+            conflicts: conflicts.len(),
+            unshared: conflicts.iter().filter(|x| !x.tags.has(tag::SHAREABLE)).count(),
+            review_gpus,
+            personal: matches!(g.kind, GroupKind::User { .. }),
+        })
+    }
+
+    /// What the team's rules make of something asked for (a new plan, a plan that waits, more
+    /// than a plan has).
+    fn outcome(cx: &Cx<'_>, team: &Team, r: &GpuRequest) -> Result<Outcome> {
+        Ok(match team.gpu_rules.screen(&Self::facts(cx, r)?) {
+            Screen::Reject(hits) => Outcome::Reject(hits),
+            Screen::Accept => Outcome::Accept,
+            Screen::Review(unmet) => Outcome::Review(unmet),
+        })
+    }
+
+    /// Sent anyway, what the rules turn down is refused with the items it is over, and nothing
+    /// is kept; else whether it goes through on its own.
+    fn screened(cx: &Cx<'_>, team: &Team, r: &GpuRequest) -> Result<bool> {
+        match Self::outcome(cx, team, r)? {
+            Outcome::Reject(hits) => conflict(format!(
+                "turned down by the team's rules: {}",
+                hits.iter()
+                    .map(|h| format!("{} > {}", h.measure.as_str(), h.limit))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )),
+            Outcome::Accept => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
+    /// Approved on the spot, by nobody in particular, when the rules let it through.
+    fn auto(cx: &mut Cx<'_>, accept: bool, r: GpuRequest) -> Result<GpuRequest> {
+        if !accept {
+            return Ok(r);
+        }
+        let system = Actor {
+            is_system_admin: true,
+            ..Default::default()
+        };
+        Self::approve(cx, &system, r.id)
+    }
+
+    /// The tags a plan is to have: each one there for plans, and one that only those who
+    /// approve put on or take off left as it was by anybody else.
+    fn plan_tags(approver: bool, was: &Tags, want: &[String]) -> Result<Tags> {
+        let tags = Tags::new(TagOn::Plan, want)?;
+        for name in tags.changed(was) {
+            let admin = tag::def(TagOn::Plan, name).is_none_or(|d| d.set_by == SetBy::Admin);
+            if admin && !approver {
+                return Err(DomainError::Forbidden);
+            }
+        }
+        Ok(tags)
     }
 
     /// A start in the future, or now.
@@ -583,9 +726,8 @@ impl GpuService {
         }
     }
 
-    /// A new plan of a group. Its managers ask, and it waits for approval unless the team lets
-    /// it through on its own; whoever approves gives it at once (§11.2).
-    pub fn request(cx: &mut Cx<'_>, actor: &Actor, group: GroupId, new: PlanSpec) -> Result<GpuRequest> {
+    /// A new plan as asked for, checked, not kept yet.
+    fn ask(cx: &Cx<'_>, actor: &Actor, group: GroupId, new: PlanSpec) -> Result<Asked> {
         let (g, scope) = Self::group(cx, actor, group)?;
         let approver = Self::approver(actor, scope);
         if !approver {
@@ -600,13 +742,14 @@ impl GpuService {
         }
         let (nodes, gpus) = Self::resolve(cx, actor, scope, &new.nodes, &new.gpus)?;
         check_text("purpose", &new.purpose, 1000)?;
-        let t = cx.store.team_get(g.team_id)?;
+        let team = cx.store.team_get(g.team_id)?;
         let start = Self::start(cx, new.start_at)?;
         let end = Self::end(new.end_at)?;
         if end <= start {
             return invalid("the end has to be after the start");
         }
-        let mut r = GpuRequest {
+        let tags = Self::plan_tags(approver, &Tags::default(), &new.tags)?;
+        let r = GpuRequest {
             id: GpuRequestId(0),
             team_id: g.team_id,
             group,
@@ -628,10 +771,37 @@ impl GpuService {
             decided_at: approver.then_some(cx.now),
             released_at: None,
             told: 0,
+            tags,
         };
-        if !approver {
-            Self::too_long(cx, &t, &r)?;
+        Ok(Asked {
+            scope,
+            team,
+            approver,
+            r,
+        })
+    }
+
+    /// What sending this new plan would do, without sending it (the plan dialog, as it is
+    /// filled in).
+    pub fn check_request(cx: &Cx<'_>, actor: &Actor, group: GroupId, new: PlanSpec) -> Result<Outcome> {
+        let a = Self::ask(cx, actor, group, new)?;
+        if a.approver {
+            return Ok(Outcome::InForce);
         }
+        Self::outcome(cx, &a.team, &a.r)
+    }
+
+    /// A new plan of a group. Those who look after its plans ask: the team's rules turn it
+    /// down, let it through, or leave it for whoever approves; whoever approves gives it at
+    /// once (§11.2).
+    pub fn request(cx: &mut Cx<'_>, actor: &Actor, group: GroupId, new: PlanSpec) -> Result<GpuRequest> {
+        let Asked {
+            scope,
+            team,
+            approver,
+            mut r,
+        } = Self::ask(cx, actor, group, new)?;
+        let accept = !approver && Self::screened(cx, &team, &r)?;
         r.id = cx.store.gpu_request_insert(&r)?;
         cx.audit(
             actor,
@@ -645,7 +815,7 @@ impl GpuService {
             Self::tell(cx, Some(actor), &r, "gpu.allocated", json!({ "by": by }))?;
             return Ok(r);
         }
-        let r = Self::maybe_auto(cx, &t, r)?;
+        let r = Self::auto(cx, accept, r)?;
         Self::tell_deciders(cx, actor, &r)?;
         Ok(r)
     }
@@ -654,7 +824,8 @@ impl GpuService {
         json!({ "plan": r.change_of.unwrap_or(r.id).0, "change": r.change_of.map(|_| r.id.0),
                 "nodes": r.nodes.iter().map(|n| n.0).collect::<Vec<_>>(),
                 "gpus": r.gpus.iter().map(|g| g.0).collect::<Vec<_>>(),
-                "start_at": r.start_at, "end_at": (!r.forever()).then_some(r.end_at) })
+                "start_at": r.start_at, "end_at": (!r.forever()).then_some(r.end_at),
+                "tags": r.tags.names().collect::<Vec<_>>() })
     }
 
     fn login(cx: &Cx<'_>, actor: &Actor) -> Result<Option<String>> {
@@ -664,11 +835,9 @@ impl GpuService {
             .transpose()
     }
 
-    /// Changes a plan. One that waits for approval just changes, and is looked at again. Of one
-    /// that is approved, taking away (fewer servers or GPUs, a shorter time) and anything whoever
-    /// approves does are in force at once; more than it has is a change that waits for approval,
-    /// and the plan goes on as it is meanwhile (§11.2). What the actor does not see of it stays.
-    pub fn edit(cx: &mut Cx<'_>, actor: &Actor, id: GpuRequestId, patch: PlanPatch) -> Result<Edited> {
+    /// An edit as asked for, checked, not kept yet: the plan as it is and as it would be, and
+    /// which way it goes.
+    fn prepare_edit(cx: &Cx<'_>, actor: &Actor, id: GpuRequestId, patch: PlanPatch) -> Result<Editing> {
         let r = cx.store.gpu_request_get(id)?;
         if r.change_of.is_some() {
             return conflict("that is a change asked for: change the plan itself");
@@ -709,33 +878,85 @@ impl GpuService {
             }
             None => r.purpose.clone(),
         };
+        let tags = match &patch.tags {
+            Some(t) => Self::plan_tags(approver, &r.tags, t)?,
+            None => r.tags.clone(),
+        };
         let new = GpuRequest {
             nodes,
             gpus,
             start_at: start,
             end_at: end,
             purpose,
+            tags,
             ..r.clone()
         };
         let same = new.nodes == r.nodes
             && new.gpus == r.gpus
             && new.start_at == r.start_at
             && new.end_at == r.end_at
-            && new.purpose == r.purpose;
-        if same {
+            && new.purpose == r.purpose
+            && new.tags == r.tags;
+        let way = if same {
+            Way::Same
+        } else if pending {
+            Way::Pending
+        } else if approver || new.within(&r) {
+            Way::Within
+        } else {
+            Way::Grow
+        };
+        Ok(Editing {
+            team: cx.store.team_get(r.team_id)?,
+            r,
+            new,
+            scope,
+            approver,
+            way,
+        })
+    }
+
+    /// What saving this edit would do, without saving it.
+    pub fn check_edit(cx: &Cx<'_>, actor: &Actor, id: GpuRequestId, patch: PlanPatch) -> Result<Outcome> {
+        let e = Self::prepare_edit(cx, actor, id, patch)?;
+        Ok(match e.way {
+            Way::Same => Outcome::Unchanged,
+            Way::Within => Outcome::InForce,
+            Way::Pending if e.approver => Outcome::InForce,
+            Way::Pending | Way::Grow => Self::outcome(cx, &e.team, &e.new)?,
+        })
+    }
+
+    /// Changes a plan. One that waits for approval just changes, and is held against the rules
+    /// again. Of one that is approved, taking away (fewer servers or GPUs, a shorter time) and
+    /// anything whoever approves does are in force at once; more than it has is a change held
+    /// against the rules, which waits for approval unless they let it through, while the plan
+    /// goes on as it is (§11.2). What the actor does not see of it stays.
+    pub fn edit(cx: &mut Cx<'_>, actor: &Actor, id: GpuRequestId, patch: PlanPatch) -> Result<Edited> {
+        let Editing {
+            r,
+            new,
+            scope,
+            approver,
+            team,
+            way,
+        } = Self::prepare_edit(cx, actor, id, patch)?;
+        if way == Way::Same {
             return Ok(Edited::Applied(r));
         }
-        let team = cx.store.team_get(r.team_id)?;
+        let accept = match way {
+            Way::Pending if !approver => Self::screened(cx, &team, &new)?,
+            Way::Grow => Self::screened(cx, &team, &new)?,
+            _ => false,
+        };
         // This edit takes the place of a change asked for before.
         Self::drop_changes(cx, &r)?;
-        if pending {
+        if way == Way::Pending {
             let mut x = new;
             if approver {
                 x.status = GpuRequestStatus::Approved;
                 x.decided_by = actor.account_id;
                 x.decided_at = Some(cx.now);
-            } else {
-                Self::too_long(cx, &team, &x)?;
             }
             cx.store.gpu_request_update(&x)?;
             cx.audit(
@@ -750,11 +971,11 @@ impl GpuService {
                 Self::tell(cx, Some(actor), &x, "gpu.allocated", json!({ "by": by }))?;
                 return Ok(Edited::Applied(x));
             }
-            let x = Self::maybe_auto(cx, &team, x)?;
+            let x = Self::auto(cx, accept, x)?;
             Self::tell_deciders(cx, actor, &x)?;
             return Ok(Edited::Applied(x));
         }
-        if approver || new.within(&r) {
+        if way == Way::Within {
             let mut x = new;
             if x.end_at != r.end_at {
                 x.told = 0;
@@ -771,7 +992,6 @@ impl GpuService {
             Self::tell(cx, Some(actor), &x, "gpu.changed", json!({ "by": by }))?;
             return Ok(Edited::Applied(x));
         }
-        Self::too_long(cx, &team, &new)?;
         let mut c = GpuRequest {
             id: GpuRequestId(0),
             status: GpuRequestStatus::Pending,
@@ -793,33 +1013,9 @@ impl GpuService {
             Self::target(cx, c.group)?,
             Self::audit_detail(&c),
         )?;
-        let c = Self::maybe_auto(cx, &team, c)?;
+        let c = Self::auto(cx, accept, c)?;
         Self::tell_deciders(cx, actor, &c)?;
         Ok(Edited::Asked(c))
-    }
-
-    /// Approves on the spot what the team lets through without anybody looking, as long as it
-    /// takes nothing anybody else holds: a short plan on GPUs a project has would otherwise go
-    /// through on its own and get in that project's way (§11.2). Counted from now for a change
-    /// of a plan that has started; one with no end always waits.
-    fn maybe_auto(cx: &mut Cx<'_>, team: &Team, r: GpuRequest) -> Result<GpuRequest> {
-        let Some((gpus, days)) = team.gpu_auto else {
-            return Ok(r);
-        };
-        if r.forever() || r.gpus.len() as u32 > gpus || r.end_at - r.start_at.max(cx.now) > i64::from(days) * DAY {
-            return Ok(r);
-        }
-        if Self::overlapping(cx, &r)?
-            .iter()
-            .any(|x| x.status == GpuRequestStatus::Approved)
-        {
-            return Ok(r);
-        }
-        let system = Actor {
-            is_system_admin: true,
-            ..Default::default()
-        };
-        Self::approve(cx, &system, r.id)
     }
 
     /// `(servers, GPUs)` of the plan the viewer may see; NotFound when that is nothing. A server
@@ -900,6 +1096,7 @@ impl GpuService {
                 }
                 o.end_at = r.end_at;
                 o.purpose = r.purpose.clone();
+                o.tags = r.tags.clone();
                 cx.store.gpu_request_update(&o)?;
                 cx.store.gpu_request_delete(r.id)?;
                 o
@@ -1205,36 +1402,25 @@ impl GpuService {
         )))
     }
 
-    /// How long requests may be, and what is approved without anybody looking: team admins.
-    pub fn set_team(
+    /// The request rules (DESIGN §11.2): team admins tick the items and give their limits.
+    pub fn set_rules(
         cx: &mut Cx<'_>,
         actor: &Actor,
         team: TeamId,
-        max_days: Option<u32>,
-        auto: Option<Option<(u32, u32)>>,
+        reject: BTreeMap<Measure, u32>,
+        accept: BTreeMap<Measure, u32>,
     ) -> Result<Team> {
         let scope = cx.scope(team)?;
         authorize(actor, Action::ManageNodes(scope))?;
         let mut t = cx.store.team_get(team)?;
-        if let Some(d) = max_days {
-            if !(1..=365).contains(&d) {
-                return invalid("a request is at most 1 to 365 days long");
-            }
-            t.gpu_max_days = d;
-        }
-        if let Some(a) = auto {
-            if a.is_some_and(|(_, d)| d == 0) {
-                return invalid("approving without review needs at least 1 day");
-            }
-            t.gpu_auto = a;
-        }
+        t.gpu_rules = GpuRules::new(reject, accept)?;
         cx.store.team_update(&t)?;
         cx.audit(
             actor,
             AuditScope::Team(scope),
-            "team.gpu_settings",
+            "team.gpu_rules",
             format!("team:{}", t.name),
-            json!({ "max_days": t.gpu_max_days, "auto": t.gpu_auto.map(|(g, d)| [g, d]) }),
+            t.gpu_rules.to_json(),
         )?;
         Ok(t)
     }

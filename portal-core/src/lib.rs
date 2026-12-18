@@ -4,11 +4,13 @@
 pub mod authz;
 pub mod entity;
 pub mod error;
+pub mod gpu_rules;
 pub mod import;
 pub mod password;
 pub mod ports;
 pub mod service;
 pub mod storage;
+pub mod tag;
 pub mod vo;
 
 pub use error::DomainError;

@@ -527,6 +527,24 @@ pub async fn group_members(
     .await
 }
 
+/// Members who may ask for the group's plans besides its owner and admins (§11.2).
+pub async fn group_planners(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<UsersReq>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        Ok(Json(views::group_detail(&GroupService::set_planners(
+            cx,
+            &who.actor,
+            GroupId(id),
+            &req.users,
+        )?)))
+    })
+    .await
+}
+
 pub async fn group_admins(
     State(app): State<AppRef>,
     headers: HeaderMap,

@@ -446,6 +446,7 @@ CREATE UNIQUE INDEX identity_requests_pending ON identity_requests(identity_id, 
 | 管理 group members | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | 管理 group 的存放區：建立、改權限、封存、解除封存（§10.6） | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | 把存放區轉給別的 group | ✅ | ✅ | ✅ | ✅（兩邊都是 owner） | | |
+| 代表 group 申請、編輯、撤回、結束伺服器與 GPU 的計畫（§11.2） | ✅ | ✅ | ✅ | ✅ | ✅ | 自己的 user group；被給「申請計畫」的成員 |
 | 改自己密碼 / ssh keys / 基本資料 | | | | | | ✅ |
 | 新增或刪除身分、指派身分 admin（§2.11） | ✅ | ✅ | | | | |
 | 把資源歸給身分；改 GPU 與節點的設定（§11.1） | ✅ | ✅ | ✅（只限 GPU 與節點，自己有的身分） | | | |
@@ -453,6 +454,8 @@ CREATE UNIQUE INDEX identity_requests_pending ON identity_requests(identity_id, 
 
 設計決策：**ranges 由 org admin 設定**（team 建立/編輯時），team admin 只能在範圍內操作——
 range 是 org 分配給 team 的資源，讓 team admin 自己改等於沒有隔離。
+
+**group 的單項權限**（v0.34，`group_entitlements`）：owner、admin、member 之外，管理成員的人（owner、admin、team admin）可以把單項權限給某些成員。目前只有「申請計畫」（`plans`）：拿到的成員和 owner、admin 一樣能代表專案申請、編輯、撤回、結束伺服器與 GPU 的計畫，但不能管成員或存放區。只能給成員，離開 group 就失去；特殊群組（user group、team-everyone）的成員固定，不能給。
 
 **身分和 team admin 分開**（v0.27）：team admin 對身分沒有特權，只看得到自己身分的資源，也不能給人身分；身分的成員由各身分的 admin 管（§2.11）。他有某個身分時，可以改屬於那個身分的 GPU 與節點的設定（§11.1）。
 
@@ -2138,24 +2141,40 @@ POST   /sync/v1/quotas/{m}                       # 機器回報：{rows: [{kind,
 ### 11.2 計畫：申請、編輯與分配（v0.33）
 
 - **一個計畫**：「持有者、名稱／用途、開始（預設現在）、結束（預設兩天後，可以不設結束）、哪幾台伺服器、上面哪幾張 GPU」。勾 GPU 就一併有它的伺服器；伺服器沒勾任何 GPU 就是只登入。一個持有者可以有好幾個計畫，**它現在有的就是所有進行中的計畫合起來**。
-- **持有者**是一個 group，規則都一樣：它的管理者（owner、admin、team admin）新增、編輯、撤回、結束，審核的人也可以，而且直接生效。常見的有三種：
+- **持有者**是一個 group，規則都一樣：它的管理者（owner、admin、team admin）與被給了「申請計畫」的成員（§3）新增、編輯、撤回、結束，審核的人也可以，而且直接生效。常見的有三種：
   - **專案群組**。
   - **個人的 user group**：給單一使用者自己用。本人可以申請；審核的人在使用者頁或他的 user group 頁分配。
   - **team-everyone**（不變量 10）：建 team 時一起建立的特殊群組，team 裡每個人都在裡面。它的計畫就是大家共用的資源；要讓某張 GPU 只給特定專案，先編輯 team-everyone 的計畫拿掉那張。owner 是 root、沒有 admin，所以是 team admin 與審核的人在管。
-- **新增**：申請人必須符合那些 GPU（只登入的伺服器：節點）的身分。可以從現在開始，也可以排在之後；開始時間早於現在 10 分鐘以內當作現在。有結束時間的，長度上限由 team 設定（`gpu_max_days`，預設 14 天）。**不設結束任何人都可以申請，但一定要審核**，不會自動核准，也不受天數上限限制。
-- **審核的人直接生效**：有 `gpus.approve` 的人新增或編輯任何計畫都當場生效，不受天數上限限制。
+- **新增**：申請人必須符合那些 GPU（只登入的伺服器：節點）的身分。可以從現在開始，也可以排在之後；開始時間早於現在 10 分鐘以內當作現在。送出時照 team 的**申請規則**判斷（下面）。**不設結束任何人都可以申請**：天數那一項兩邊都不算，所以不會因為太長被拒絕，也不會自動核准。
+  - 計畫記下**申請人**（`requested_by`，送出的帳號）。同一個專案的計畫可以有不同的申請人；誰能用照持有者，申請人只用在申請規則的「申請人名下 GPU」。
+- **審核的人直接生效**：有 `gpus.approve` 的人新增或編輯任何計畫都當場生效，不受申請規則限制。
   - 服務用的 GPU 就這樣給：在節點上跑的服務（例如用 docker 跑的 ASR、TTS）歸一個專案（例如 lab-admin），先從 team-everyone 的計畫拿掉那幾張，再給那個專案一個不設結束的計畫。
   - 不設結束在資料庫裡存成 9999-12-31 23:59:59 UTC（`end_at` = 253402300799）：重疊檢查、提醒、各版 agent 都把它當成不會到的結束時間；API 上是 `null`。
 - **編輯**：計畫在原地修改。
-  - 還在等審核的：直接改，改完重新看要不要自動核准。
-  - 已核准的：**縮小立即生效**（提早結束、拿掉伺服器或 GPU、延後開始）；**放大要審核**（加伺服器或 GPU、延後結束、提早開始）。放大的編輯存成一筆待審的變更（`change_of` 指向計畫，內容是改完的整個計畫），**審核前照原本的計畫**；核准時變更取代計畫的內容，退回時計畫不變。再編輯一次會取代還在等的變更。
+  - 還在等審核的：直接改，改完重新照申請規則判斷。
+  - 已核准的：**縮小立即生效**（提早結束、拿掉伺服器或 GPU、延後開始，以及改標籤）；**放大照申請規則判斷**（加伺服器或 GPU、延後結束、提早開始）：被拒絕就什麼都不存，計畫不變；否則存成一筆變更（`change_of` 指向計畫，內容是改完的整個計畫），自動核准的當場取代計畫，要審核的**審核前照原本的計畫**；核准時變更取代計畫的內容，退回時計畫不變。再編輯一次會取代還在等的變更。
+  - 不管誰改，計畫都算在原本的申請人名下。
   - 已經開始的計畫，開始時間不能改。看不到的部分（不符合身分的伺服器或 GPU）編輯時保留原樣。
   - 名稱／用途隨時可以改，直接生效。
 - **重疊**：只看 GPU；伺服器大家本來就一起登入，不算。同一張 GPU 在重疊的時段可以有好幾個持有者：GPU 技術上沒有排他性，但通常會需要，所以交給審核的人決定。
   - 編輯視窗即時列出會重疊的計畫（哪個持有者、哪幾張、哪段時間）；待辦裡每筆計畫與變更也列出重疊與持有者的人數。
   - 核准就是讓它們一起用，不會拿走別人的。
-  - **自動核准只限沒有重疊的**：不然專案有 GPU 3 時，有人申請短期的 GPU 3 剛好符合門檻，就會自己通過、干擾原本的專案。和 team-everyone 重疊也算。
-- **自動核准**：team 可以設定門檻（最多幾張、最多幾天），預設關閉。新計畫與變更都照這個門檻；天數從現在算起（已經開始的計畫延後結束，看的是剩下的時間）。不設結束的一律不自動核准。
+  - **申請規則怎麼看重疊**：只看別的持有者已核准的計畫（等審核的不算），和 team-everyone 重疊也算。不然專案有 GPU 3 時，有人申請短期的 GPU 3 剛好符合門檻，就會自己通過、干擾原本的專案。
+- **申請規則**（v0.34，`teams.gpu_rules`）：team admin 在「伺服器與 GPU」分頁勾選。每一項是這次申請的某個數字對一個上限；有些項目只有勾或不勾（上限 0）。
+  - 判斷的順序：
+    1. 任一項勾選的**拒絕條件**超過上限：直接拒絕，什麼都不存。
+    2. 否則勾選的**自動核准條件**全部在上限內（至少勾一項）：自動核准。
+    3. 否則等審核。
+  - 拒絕條件：天數超過 N 天；申請給個人（user group）；和別人不可共用的計畫重疊；GPU 超過 N 張；申請人名下 GPU 超過 N 張。
+  - 自動核准條件：天數不超過 N 天；GPU 不超過 N 張；申請人名下 GPU 不超過 N 張；不和別人已核准的計畫重疊；不含需審核的 GPU。
+  - **天數**從現在算起（已經開始的計畫延後結束，看的是剩下的時間）。不設結束的天數兩邊都不算：不會因此被拒絕，也不會自動核准。
+  - **申請人名下 GPU**：這次的 GPU，加上申請人在同一段時間（和這次重疊）其他已核准的計畫的 GPU，同一張只算一次。這是為了擋「開很多個小計畫、每個都剛好符合自動核准」：每個人不經審核能拿到的總數有上限。同一個專案的不同申請人各自計算。
+  - 新的計畫、等審核的計畫被修改、已核准的計畫放大，都照申請規則判斷；縮小與審核的人做的不判斷。
+  - **送出前就知道**：計畫視窗填的時候，server 用同一段判斷試算（`POST …/check`，不存任何東西），視窗最下面即時寫出會自動核准、要等審核（缺哪一項），還是會被拒絕（超過哪一項）；會被拒絕時送出鈕不能按。真的送出時再判斷一次，被拒絕的回 409 並列出超過的項目。
+  - 遷移 0032 照原本的設定換成等價的項目：「最長幾天」變成「天數超過 N 天」，有自動核准門檻的變成「天數不超過、GPU 不超過、不和別人已核准的計畫重疊」。新 team 預設是天數超過 14 天、不自動核准。
+- **標籤**（v0.34）：申請規則數的東西可以帶標籤。標籤是寫在程式裡的一份清單（`portal-core` 的 `tag::TAGS`），每個標籤寫明貼在什麼上、誰能貼、是什麼意思；資料上是各自的 JSON 陣列（`gpus.tags`、`gpu_requests.tags`）。網頁照 server 給的清單顯示，之後加標籤只要在清單加一筆（要讓規則用，再加一個項目）。目前有兩個：
+  - **可共用**（`shareable`，計畫）：持有者的管理者在計畫視窗勾選，預設不勾。別人申請和它同時段、同一張 GPU 時，「和別人不可共用的計畫重疊」不算它，所以照其他條件判斷（通常是等審核），而不是直接拒絕。只在別人申請時有用；審核的人直接新增的計畫不受申請規則限制。改這個標籤當場生效。
+  - **需審核**（`require-review`，GPU）：能改 GPU 設定的人在伺服器的「身分與標籤」視窗勾選。申請含這張 GPU 時「不含需審核的 GPU」不成立，一定要有人審核。
 - **狀態**：待審 → 已核准（還沒開始，網頁上叫「已排定」）→ 進行中 → 已結束；另外有退回、撤回（待審時）、提前結束（由持有者的管理者或審核的人）。開始與結束是時間到了自動發生，不用有人操作；資料庫只存「已核准」，進行中、已結束由時間算出。變更另外有自己的待審／退回。
 - **登入跟著時間變**：計畫開始或結束時，誰能登入跟著變。server 每分鐘把剛開始或剛結束的計畫記下（`started_seen`、`ended_seen`），帶動 team 的 serial，節點下一次同步就更新鎖定狀態。
 - **審核**：權限 `gpus.approve`（§3.1）。team admin 預設有，也可以綁給審核員或另外建的角色。審核的人要看得到整個計畫或變更（符合所有伺服器與 GPU 的身分）才能決定。
@@ -2228,39 +2247,47 @@ portal 給節點的不是「現在每個人有什麼」，而是**規則與資�
 - **伺服器與 GPU 分頁**（側邊欄 team 底下、team 頁的分頁；v0.29 改成卡片）：
   - **每台看得到的伺服器一塊**（照身分）：自己的身分（預設身分不標）、**你能不能登入**、GPU 型號與張數、最後回報。
   - **GPU 卡片兩欄排列**：每張標出現在有它的專案（到何時）、「共用：大家都能用」（team-everyone）或沒有人佔用；你的容器現在看得到的標「你拿得到」；接下來的計畫（含待審）也標出來。專案看不到時寫「其他專案」。
-  - **點卡片**（v0.33）：開一個視窗，列出現在使用中與接下來的計畫（誰、什麼時候、用途），下面「申請使用」：選你自己（個人的 user group）或你是 owner／admin 的專案，開一個已選好那台伺服器與那張 GPU 的新計畫。只是成員的專案標明要請 owner 或 admin 申請。審核的人可以選任何專案或 team-everyone，按下去就是分配。
+  - **點卡片**（v0.33）：開一個視窗，列出現在使用中與接下來的計畫（誰、什麼時候、用途），下面「申請使用」：選你自己（個人的 user group）、你是 owner／admin 的專案，或你可以申請計畫的專案，開一個已選好那台伺服器與那張 GPU 的新計畫。只是成員的專案標明要請 owner 或 admin 申請。審核的人可以選任何專案或 team-everyone，按下去就是分配。
   - **收合的「未來 14 天與所有計畫」**：時間軸（每張 GPU 一列，重疊的計畫疊成好幾條，實線已核准、虛線待審、淺色是 team-everyone）與有這台的所有計畫；審核的人在這裡編輯、結束、核准或退回。
-  - 伺服器的「身分」視窗一次改伺服器與各張 GPU 的身分（org admin 與符合身分的 team admin）。
-  - team admin 設定申請規則（最長天數、自動核准門檻）。
+  - 伺服器的「身分與標籤」視窗一次改伺服器與各張 GPU 的身分，以及 GPU 的標籤（org admin 與符合身分的 team admin）；GPU 卡片標出它的標籤。
+  - team admin 在這一頁勾選申請規則（v0.34）：兩欄，拒絕條件與自動核准條件，有上限的項目旁邊填數字。
 - **team-everyone**：群組列表與群組頁標「team-everyone：所有人」，owner 寫 root；成員一欄寫 team 裡每個人、不能加減（展開才列出名單）；沒有 admin 與 owner 的設定，也沒有刪除。team admin 可以改顯示名稱、gid、可見度、容量上限與說明（v0.32；v0.31 是在 team 設定裡指定）。
 - **user group**：成員一欄寫「只有本人」，不能加人（v0.32）。
-- **專案頁**與**個人**的「伺服器與 GPU」（v0.33）：最上面是**現在有**的（所有進行中的計畫合起來，每台伺服器與它的 GPU），下面是每個計畫：名稱／用途、伺服器與 GPU、時段、狀態、重疊，以及還在等的變更（變更的內容、提出的人；審核的人在這裡核准或退回，管理者可以撤回變更）。owner 與 admin 可以新增、編輯、撤回、結束；審核的人也可以，而且直接生效。已結束的計畫收在下面。使用者頁（team admin 看）也有一塊，是他個人的 user group 的。
-  - **計畫視窗**（新增與編輯同一個）：名稱／用途、開始（預設現在；已開始的不能改）、結束（預設兩天後；留空是不設結束），下面列出所有伺服器，勾選 = 能登入；勾了的伺服器展開它的 GPU（也可以收合回去），GPU 可以一張都不勾（只登入）或勾幾張，每張標出現在誰在用；伺服器那一列寫目前選了什麼。取消伺服器會一併取消它的 GPU。填的時候即時列出會重疊的計畫，視窗上方說明這次會直接生效還是要審核。
+- **專案頁**與**個人**的「伺服器與 GPU」（v0.33）：最上面是**現在有**的（所有進行中的計畫合起來，每台伺服器與它的 GPU），下面是每個計畫：名稱／用途、伺服器與 GPU、時段、狀態、重疊，以及還在等的變更（變更的內容、提出的人；審核的人在這裡核准或退回，管理者可以撤回變更）。owner 與 admin 可以新增、編輯、撤回、結束；審核的人也可以，而且直接生效。已結束的計畫收在下面。每個計畫寫出申請人。使用者頁（team admin 看）也有一塊，是他個人的 user group 的。
+  - 專案頁另有「可以申請計畫」一欄（v0.34）：管理成員的人在這裡把「申請計畫」給成員（§3）。
+  - **計畫視窗**（新增與編輯同一個）：名稱／用途、開始（預設現在；已開始的不能改）、結束（預設兩天後；留空是不設結束），下面列出所有伺服器，勾選 = 能登入；勾了的伺服器展開它的 GPU（也可以收合回去），GPU 可以一張都不勾（只登入）或勾幾張，每張標出現在誰在用；伺服器那一列寫目前選了什麼。取消伺服器會一併取消它的 GPU。填的時候即時列出會重疊的計畫。
+    - v0.34：每張 GPU 照選的時段上色，被別人**不可共用**的計畫佔用是深紅（深色模式淺紅），被**可共用**的計畫佔用是深橘（深色模式淺橘），並寫出是誰；自己專案已經有的另外註明。可以勾「可共用」。視窗最下面即時寫出送出後的結果（§11.2 申請規則），會被拒絕時送出鈕不能按。
 - **待辦**（§2.10）：有 `gpus.approve` 的人看到待審的計畫與變更，各自列出重疊（只限自己看得到整個的）；變更另外列出計畫現在的內容。身分 admin 看到身分申請。
 - **通知**（給申請人與持有者的 owner，個人的就是本人；自己做的不通知自己）：計畫或變更被核准、退回；被分配；被別人編輯（`gpu.changed`）或提前結束；結束前一天與一小時（server 每分鐘檢查一次）；已結束；身分申請的結果；身分即將到期（給本人與身分 admin）。通知內容列出每台伺服器與它的 GPU。
 - **限制**：GPU 在容器裡照計畫給，主機上也由 agent 照計畫限制（v0.33，§11.3）；docker 群組（§2.8）等於 root，擋不住。登入本身由計畫限制（帳號在不能登入的節點上被鎖住）。
 
 ```
 GET    /teams/{team}/nodes                       # 看得到的節點：{nodes: [{id, hostname, seen_at, identity, may_edit,
-                                                 #   gpus: [{id, uuid, index, model, memory_mb, present, identity, own_identity, may_edit}]}],
-                                                 #   max_days, auto: {gpus, days} | null}
+                                                 #   gpus: [{id, uuid, index, model, memory_mb, present, identity, own_identity, may_edit, tags}]}],
+                                                 #   rules: {reject: {項目: 上限}, accept: {…}}, rule_items: {reject: [項目], accept: [項目]},
+                                                 #   tags: [{name, on: plan|gpu, set_by: holder|admin, label: {zh, en}, about: {zh, en}}]}（v0.34）
 PATCH  /nodes/{n}                                # {identity}：org admin，或看得到整台節點的 team admin（§11.1）
-PATCH  /gpus/{g}                                 # {identity}：org admin，或有這張 GPU 身分的 team admin；null = 跟著節點
+PATCH  /gpus/{g}                                 # {identity?, tags?}：org admin，或有這張 GPU 身分的 team admin；identity null = 跟著節點
 GET    /nodes/{n}/schedule?from=&to=             # {from, to, plans: [...], now: {username: [uuid]}, you: {username, login, gpus: [uuid]} | null}：
                                                  #   預設現在起 14 天；看得到的。you 是看的人自己在這個 team 的 user 現在能不能登入、拿到哪些 GPU，沒有 user 是 null
-PUT    /teams/{team}/gpu-settings                # {max_days?, auto?: {gpus, days} | null}：team admin
+PUT    /teams/{team}/gpu-settings                # 申請規則（v0.34）：{reject: {days: 28, personal: 0, unshared_conflicts: 0, gpus, requester_gpus},
+                                                 #   accept: {days, gpus, requester_gpus, conflicts: 0, review_gpus: 0}}，只列勾選的：team admin
 GET    /groups/{g}/plans                         # 專案或個人的計畫（v0.33）：[{id, holder, servers: [{id, hostname}],
                                                  #   gpus: [{id, node, hostname, index}]（只列看得到的；伺服器沒有 GPU = 只登入）,
-                                                 #   start_at, end_at（null：不設結束）, purpose, status, reason, requested_by,
+                                                 #   start_at, end_at（null：不設結束）, purpose, tags, status, reason, requested_by,
                                                  #   state: pending|scheduled|active|ended|rejected|withdrawn|released,
                                                  #   change: 還在等的變更（同樣的格式）| null,
                                                  #   overlaps: [{id, holder, gpus: [{hostname, index}], people, start_at, end_at, state}]}]
                                                  #   holder: {kind: group, id, label, personal, everyone} | {kind: hidden}（everyone：team 的 team-everyone，只影響顯示）
                                                  #   變更本身多了 change_of（計畫的 id），待辦裡另附 plan（計畫現在的內容）
-POST   /groups/{g}/plans                         # {servers: [id], gpus: [id], start_at, end_at?, purpose}：GPU 的伺服器自動帶入；
-                                                 #   專案的 owner、admin，個人的本人：等審核或自動核准；審核的人：直接生效。回傳 {id, status, start_at, end_at}
-PATCH  /plans/{p}                                # {servers?, gpus?, start_at?, end_at?（null：不設結束）, purpose?}：
+POST   /groups/{g}/plans                         # {servers: [id], gpus: [id], start_at, end_at?, purpose, tags?}：GPU 的伺服器自動帶入；
+                                                 #   專案的 owner、admin、有「申請計畫」的成員，個人的本人：照申請規則拒絕（409）、自動核准或等審核；
+                                                 #   審核的人：直接生效。回傳 {id, status, start_at, end_at}
+POST   /groups/{g}/plans/check                   # 同上的 body，不存：{outcome: in_force|accept|review|reject, items: [{measure, limit, value}]}（v0.34）
+PATCH  /plans/{p}                                # {servers?, gpus?, start_at?, end_at?（null：不設結束）, purpose?, tags?}：
                                                  #   回傳 {id, status, change: {id, status} | null}；change 是放大後等審核的變更
+POST   /plans/{p}/check                          # 同上的 body，不存：outcome 多了 unchanged（v0.34）
+PUT    /groups/{g}/planners                      # {users: [username]}：「申請計畫」給哪些成員（v0.34）；group 的 JSON 有 planners，/me 有 plans_of
 POST   /plans/{p}/approve                        # gpus.approve；計畫或變更
 POST   /plans/{p}/reject                         # {reason?}
 POST   /plans/{p}/withdraw                       # 待審的計畫或變更：申請人、持有者的管理者
@@ -2300,9 +2327,12 @@ CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,     -- 計畫（v0.33；以�
                            started_seen INTEGER, ended_seen INTEGER,   -- server 記下已開始／已結束的時間（帶動 serial）
                            CHECK (end_at > start_at)) STRICT;
 -- 已核准的計畫新增、改變（伺服器、GPU、時段）、刪除，或記下開始／結束時，team 的 serial 加一（誰能登入在帳號快照裡）
-ALTER TABLE teams ADD COLUMN gpu_max_days INTEGER NOT NULL DEFAULT 14;
-ALTER TABLE teams ADD COLUMN gpu_auto_gpus INTEGER;   -- 自動核准門檻；NULL：每筆都要人核准
-ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
+ALTER TABLE teams ADD COLUMN gpu_rules TEXT NOT NULL DEFAULT '{"reject":{"days":14},"accept":{}}';   -- 申請規則（v0.34；取代 gpu_max_days、gpu_auto_*）
+ALTER TABLE gpus ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';            -- 標籤（v0.34）
+ALTER TABLE gpu_requests ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+CREATE TABLE group_entitlements (group_id, user_id, entitlement CHECK (entitlement IN ('plans')),   -- v0.34
+                                 PRIMARY KEY (group_id, user_id, entitlement),
+                                 FOREIGN KEY (group_id, user_id) REFERENCES group_members ON DELETE CASCADE) STRICT;
 ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL;   -- team-everyone（v0.31，不變量 10）
 ```
 
@@ -2316,6 +2346,7 @@ ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON 
 6. **team-everyone 改成群組**（v0.31，§2.4 不變量 10）：已完成。原本 `group_id` 是 NULL 的佔用，部署時手動改成指向新建的 team-everyone 群組，沒有寫成遷移。 v0.32 改成特殊 group（和 user group 一樣：成員、admin、owner 鎖住，不能刪），建 team 時自動建立；遷移 0029 只加 trigger，既有 team 用 v0.31 手動指定的那個。user group 也不能再加成員：prod 上有一筆（使用者把自己加進自己的 user group），部署時手動刪掉。
 7. **計畫取代佔用**（v0.33，§11.2、§11.4）：已完成。一個計畫可以有好幾台伺服器、可以編輯；縮小立即生效、放大要審核；不設結束任何人都能申請、一律審核。遷移 0030 一筆佔用轉成一個計畫。
 8. **限制主機上直接用 GPU**（v0.33，§11.3）：已完成，主機上也照計畫給，收回時寬限 5 分鐘後停掉還在用的程序。
+9. **申請規則、標籤與「申請計畫」**（v0.34，§3、§11.2、§11.4）：已完成。最長天數與自動核准門檻換成勾選式的拒絕／自動核准條件，多了「申請人名下 GPU」；計畫可以標「可共用」、GPU 可以標「需審核」；計畫視窗送出前就顯示結果；owner 與 admin 可以把「申請計畫」給成員。遷移 0032 照原本的設定換成等價的條件。
 
 ---
 

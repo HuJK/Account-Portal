@@ -83,6 +83,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
     ("0030_plans", include_str!("../migrations/0030_plans.sql")),
     ("0031_web_push", include_str!("../migrations/0031_web_push.sql")),
+    ("0032_gpu_rules", include_str!("../migrations/0032_gpu_rules.sql")),
 ];
 
 /// Read connections kept around; more are opened on demand and dropped afterwards.
@@ -374,6 +375,58 @@ mod tests {
             one::<i64>(&conn, "SELECT count(*) FROM group_members WHERE group_id = 12"),
             1
         );
+    }
+
+    /// DESIGN §11.2 (v0.34): the longest plan and the threshold for approving on its own become
+    /// the rule items that do the same; a new team gets what the defaults were. The entitlement
+    /// to ask for plans goes with being a member.
+    #[test]
+    fn gpu_settings_become_rules() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        let at = MIGRATIONS.iter().position(|(n, _)| *n == "0032_gpu_rules").unwrap();
+        for (i, (_, sql)) in MIGRATIONS.iter().enumerate().take(at) {
+            conn.execute_batch(&format!("BEGIN; {sql}\nPRAGMA user_version = {}; COMMIT;", i + 1))
+                .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO orgs (id, name) VALUES (1, 'ntu');
+             INSERT INTO teams (id, org_id, name, gpu_max_days) VALUES (1, 1, 'lab', 28);
+             INSERT INTO teams (id, org_id, name, gpu_max_days, gpu_auto_gpus, gpu_auto_days) VALUES (2, 1, 'auto', 14, 2, 3);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch("INSERT INTO teams (id, org_id, name) VALUES (3, 1, 'new');")
+            .unwrap();
+        let rules = |t: i64| {
+            portal_core::gpu_rules::GpuRules::from_json(&one::<String>(
+                &conn,
+                &format!("SELECT gpu_rules FROM teams WHERE id = {t}"),
+            ))
+            .unwrap()
+            .to_json()
+        };
+        assert_eq!(rules(1), serde_json::json!({ "reject": { "days": 28 }, "accept": {} }));
+        assert_eq!(
+            rules(2),
+            serde_json::json!({ "reject": { "days": 14 }, "accept": { "days": 3, "gpus": 2, "conflicts": 0 } })
+        );
+        assert_eq!(rules(3), serde_json::json!({ "reject": { "days": 14 }, "accept": {} }));
+
+        // only a member is given an entitlement, and leaving takes it away
+        conn.execute_batch(
+            "INSERT INTO team_ranges (team_id, kind, lo, hi) VALUES (1, 'uid', 5000, 5999), (1, 'gid', 6500, 6599);
+             INSERT INTO users (id, team_id, username, uid, gid) VALUES (1, 1, 'alice', 5001, 5001), (2, 1, 'bob', 5002, 5002);
+             INSERT INTO groups (id, team_id, name, gid, kind, owner_user_id) VALUES (10, 1, 'asr', 6500, 'normal', 1);
+             INSERT INTO group_members (group_id, user_id) VALUES (10, 1), (10, 2);
+             INSERT INTO group_entitlements (group_id, user_id, entitlement) VALUES (10, 2, 'plans');",
+        )
+        .unwrap();
+        assert!(err(&conn, "INSERT INTO group_entitlements VALUES (10, 1, 'volumes')").contains("CHECK"));
+        conn.execute_batch("DELETE FROM group_members WHERE user_id = 2;")
+            .unwrap();
+        assert_eq!(one::<i64>(&conn, "SELECT count(*) FROM group_entitlements"), 0);
+        assert!(err(&conn, "INSERT INTO group_entitlements VALUES (10, 2, 'plans')").contains("FOREIGN KEY"));
     }
 
     /// DESIGN §2.4 (v0.31): the group a team names as team-everyone has everybody of the
