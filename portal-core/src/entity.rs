@@ -69,6 +69,9 @@ pub struct Team {
     /// Requests of at most this many GPUs for at most this many days are approved without
     /// anybody looking; `None`: every request needs somebody to approve it.
     pub gpu_auto: Option<(u32, u32)>,
+    /// team-everyone (DESIGN §2.4): a project group the database keeps every user of the team
+    /// in. It holds new nodes (§11.1); otherwise it is a group like any other.
+    pub everyone_group: Option<GroupId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -701,8 +704,8 @@ impl GpuRequestStatus {
 pub struct GpuRequest {
     pub id: GpuRequestId,
     pub team_id: TeamId,
-    /// None: team-everyone, every user of the team.
-    pub group: Option<GroupId>,
+    /// A project group, a user's own group, or the team's team-everyone.
+    pub group: GroupId,
     pub node: NodeId,
     pub gpus: Vec<GpuId>,
     pub start_at: i64,

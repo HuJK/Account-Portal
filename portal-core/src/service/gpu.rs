@@ -1,6 +1,7 @@
 //! Servers and GPUs of the compute nodes (DESIGN §11). A claim gives its holder a node (logging
 //! in) and some of its GPUs (seen in a container) for a time; the identity is checked on top.
-//! Holders are project groups, a user's own group, or team-everyone, every user of the team.
+//! Holders are groups: project groups, a user's own group, or the team's team-everyone, which
+//! the database keeps every user of the team in (§2.4). They all go by the same rules.
 //! Claims may overlap: whoever approves sees it and decides.
 //!
 //! The portal never touches containers: it hands each node an [`AccessPlan`], and
@@ -57,23 +58,15 @@ pub struct NewGpuRequest {
     pub allocate: bool,
 }
 
-/// Who a claim goes to.
-#[derive(Debug, Clone, Copy)]
-pub enum Holder {
-    /// Every user of the team.
-    Everyone(TeamId),
-    /// A project group, or a user's own group.
-    Group(GroupId),
-}
-
 /// Who holds a claim, as one person sees it.
 #[derive(Debug, Clone)]
 pub enum HolderView {
-    Everyone,
     Group {
         id: GroupId,
         label: String,
         personal: bool,
+        /// The team's team-everyone: only how pages show it.
+        everyone: bool,
     },
     /// A project the viewer may not see.
     Hidden,
@@ -115,38 +108,33 @@ fn label(g: &Group) -> String {
     }
 }
 
-/// The users a holder stands for: for team-everyone (None) every user of the team.
-pub fn holder_users(store: &dyn Store, team: TeamId, group: Option<GroupId>) -> Result<Vec<UserId>> {
-    match group {
-        None => Ok(store.user_list(team)?.into_iter().map(|u| u.id).collect()),
-        Some(g) => match store.group_get(g)?.kind {
-            GroupKind::User { user_id } => Ok(vec![user_id]),
-            GroupKind::Normal { .. } => store.group_members(g),
-        },
+/// The users a holder stands for: a user's own group is that user, any other group its members.
+pub fn holder_users(store: &dyn Store, group: GroupId) -> Result<Vec<UserId>> {
+    match store.group_get(group)?.kind {
+        GroupKind::User { user_id } => Ok(vec![user_id]),
+        GroupKind::Normal { .. } => store.group_members(group),
     }
 }
 
-/// Who may log in to the node at `now` by its claims (§11.1); None while team-everyone holds
-/// it, so everybody. Identities are checked on top, by the caller.
-pub fn logins(store: &dyn Store, node: &Node, now: i64) -> Result<Option<BTreeSet<UserId>>> {
+/// Who may log in to the node at `now` by its claims (§11.1). Identities are checked on top,
+/// by the caller.
+pub fn logins(store: &dyn Store, node: &Node, now: i64) -> Result<BTreeSet<UserId>> {
     let mut out = BTreeSet::new();
     for r in store.gpu_requests_of_node(node.id, now)? {
         if r.extends.is_some() || !r.active(now) {
             continue;
         }
-        if r.group.is_none() {
-            return Ok(None);
-        }
-        out.extend(holder_users(store, node.team_id, r.group)?);
+        out.extend(holder_users(store, r.group)?);
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 impl GpuService {
     // ---- what a node reports, what it gets --------------------------------------------------
 
     /// The node behind the token says what it is and has. The first report makes the node,
-    /// and team-everyone holds it and its GPUs, as any node was before claims (§11.1).
+    /// and the team's team-everyone holds it and its GPUs; a team without one allocates it
+    /// (§11.1).
     pub fn report(cx: &mut Cx<'_>, machine: &MachineToken, report: &NodeReport) -> Result<NodeId> {
         let host = report.hostname.trim();
         if host.is_empty() || host.len() > 253 || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -184,12 +172,13 @@ impl GpuService {
         };
         cx.store.node_seen(node, host, cx.now)?;
         cx.store.gpus_sync(node, &report.gpus)?;
-        if new {
+        let everyone = cx.store.team_get(machine.team_id)?.everyone_group;
+        if let (true, Some(group)) = (new, everyone) {
             let gpus = cx.store.gpus_of_node(node)?.into_iter().map(|g| g.id).collect();
             cx.store.gpu_request_insert(&GpuRequest {
                 id: GpuRequestId(0),
                 team_id: machine.team_id,
-                group: None,
+                group,
                 node,
                 gpus,
                 start_at: cx.now,
@@ -280,7 +269,7 @@ impl GpuService {
                 if on.is_empty() {
                     continue;
                 }
-                let holders = holder_users(&*cx.store, team, r.group)?;
+                let holders = holder_users(&*cx.store, r.group)?;
                 plan.grants.push(Grant {
                     id: r.id.0,
                     gpus: on,
@@ -451,39 +440,22 @@ impl GpuService {
     }
 
     /// Who may extend, withdraw or release a claim: the holder's managers, and whoever
-    /// approves; team-everyone's, only whoever approves.
+    /// approves.
     fn manage_claim(cx: &Cx<'_>, actor: &Actor, r: &GpuRequest) -> Result<TeamScope> {
-        let scope = match r.group {
-            Some(g) => {
-                let (g, scope) = Self::group(cx, actor, g)?;
-                if Self::manage(actor, scope, g.id).is_ok() {
-                    return Ok(scope);
-                }
-                scope
-            }
-            None => {
-                let scope = cx.scope(r.team_id)?;
-                authorize(actor, Action::ViewTeam(scope))?;
-                scope
-            }
-        };
-        authorize(actor, Action::ApproveGpus(scope))?;
+        let (g, scope) = Self::group(cx, actor, r.group)?;
+        if Self::manage(actor, scope, g.id).is_err() {
+            authorize(actor, Action::ApproveGpus(scope))?;
+        }
         Ok(scope)
     }
 
     /// What the audit log calls the holder.
-    fn target(cx: &Cx<'_>, group: Option<GroupId>) -> Result<String> {
-        Ok(match group {
-            Some(g) => format!("group:{}", cx.store.group_get(g)?.name.as_str()),
-            None => "team-everyone".into(),
-        })
+    fn target(cx: &Cx<'_>, group: GroupId) -> Result<String> {
+        Ok(format!("group:{}", cx.store.group_get(group)?.name.as_str()))
     }
 
     fn claims_of(cx: &Cx<'_>, r: &GpuRequest) -> Result<Vec<GpuRequest>> {
-        match r.group {
-            Some(g) => cx.store.gpu_requests_of_group(g),
-            None => cx.store.gpu_requests_of_everyone(r.team_id),
-        }
+        cx.store.gpu_requests_of_group(r.group)
     }
 
     /// Other holders' pending or approved claims on any of the GPUs of `r` at a time that
@@ -508,36 +480,23 @@ impl GpuService {
             .collect())
     }
 
-    /// A holder asks for a node and GPUs; or, with `allocate`, whoever approves gives them at
-    /// once, for as long as they like or with no end. team-everyone only gets them so.
-    pub fn request(cx: &mut Cx<'_>, actor: &Actor, holder: Holder, new: NewGpuRequest) -> Result<GpuRequest> {
-        let (team, group, scope) = match holder {
-            Holder::Group(id) => {
-                let (g, scope) = Self::group(cx, actor, id)?;
-                if new.allocate {
-                    authorize(actor, Action::ApproveGpus(scope))?;
-                } else {
-                    Self::manage(actor, scope, g.id)?;
-                }
-                let ready = match g.kind {
-                    GroupKind::User { .. } => true,
-                    GroupKind::Normal { .. } => g.status == GroupStatus::Active,
-                };
-                if !ready {
-                    return invalid("a project group that is not approved holds nothing");
-                }
-                (g.team_id, Some(g.id), scope)
-            }
-            Holder::Everyone(team) => {
-                let scope = cx.scope(team)?;
-                authorize(actor, Action::ViewTeam(scope))?;
-                authorize(actor, Action::ApproveGpus(scope))?;
-                if !new.allocate {
-                    return invalid("team-everyone gets nodes and GPUs allocated, not asked for");
-                }
-                (team, None, scope)
-            }
+    /// A holder's managers ask for a node and GPUs; or, with `allocate`, whoever approves
+    /// gives them at once, for as long as they like or with no end.
+    pub fn request(cx: &mut Cx<'_>, actor: &Actor, group: GroupId, new: NewGpuRequest) -> Result<GpuRequest> {
+        let (g, scope) = Self::group(cx, actor, group)?;
+        if new.allocate {
+            authorize(actor, Action::ApproveGpus(scope))?;
+        } else {
+            Self::manage(actor, scope, g.id)?;
+        }
+        let ready = match g.kind {
+            GroupKind::User { .. } => true,
+            GroupKind::Normal { .. } => g.status == GroupStatus::Active,
         };
+        if !ready {
+            return invalid("a project group that is not approved holds nothing");
+        }
+        let team = g.team_id;
         let view = Self::node(cx, actor, new.node)?;
         if view.node.team_id != team {
             return Err(DomainError::NotFound(format!("node {}", new.node.0)));
@@ -918,10 +877,7 @@ impl GpuService {
         Ok(kept)
     }
 
-    fn holder_view(cx: &Cx<'_>, actor: &Actor, group: Option<GroupId>) -> Result<HolderView> {
-        let Some(id) = group else {
-            return Ok(HolderView::Everyone);
-        };
+    fn holder_view(cx: &Cx<'_>, actor: &Actor, id: GroupId) -> Result<HolderView> {
         let g = cx.store.group_get(id)?;
         let scope = cx.scope(g.team_id)?;
         Ok(if GroupService::check_visible(actor, scope, &g).is_ok() {
@@ -929,6 +885,7 @@ impl GpuService {
                 id,
                 label: label(&g),
                 personal: matches!(g.kind, GroupKind::User { .. }),
+                everyone: cx.store.team_get(g.team_id)?.everyone_group == Some(id),
             }
         } else {
             HolderView::Hidden
@@ -962,7 +919,7 @@ impl GpuService {
                 }
                 overlaps.push(Overlap {
                     holder: Self::holder_view(cx, actor, x.group)?,
-                    people: holder_users(&*cx.store, x.team_id, x.group)?.len(),
+                    people: holder_users(&*cx.store, x.group)?.len(),
                     gpus: both,
                     request: x,
                 });
@@ -999,12 +956,6 @@ impl GpuService {
     pub fn of_group(cx: &Cx<'_>, actor: &Actor, group: GroupId) -> Result<Vec<RequestView>> {
         Self::group(cx, actor, group)?;
         Self::views(cx, actor, cx.store.gpu_requests_of_group(group)?)
-    }
-
-    /// team-everyone's claims on what the viewer may see.
-    pub fn of_everyone(cx: &Cx<'_>, actor: &Actor, team: TeamId) -> Result<Vec<RequestView>> {
-        authorize(actor, Action::ViewTeam(cx.scope(team)?))?;
-        Self::views(cx, actor, cx.store.gpu_requests_of_everyone(team)?)
     }
 
     /// Pending and approved claims on the node that end after `from` and start before `to`.
@@ -1076,7 +1027,7 @@ impl GpuService {
             .identity
             .filter(|i| Some(*i) != default)
             .is_none_or(|i| actor.holds(i, cx.now));
-        let claimed = logins(cx.store, &view.node, cx.now)?.is_none_or(|c| c.contains(&id));
+        let claimed = logins(cx.store, &view.node, cx.now)?.contains(&id);
         Ok(Some((
             user.username.as_str().to_string(),
             fits && claimed && !user.locked,
@@ -1141,24 +1092,19 @@ impl GpuService {
             idx.push(cx.store.gpu_get(*g)?.index);
         }
         let mut to: Vec<AccountId> = r.requested_by.into_iter().collect();
-        let (name, link) = match r.group {
-            None => ("team-everyone".to_string(), format!("/teams/{}/gpus", r.team_id.0)),
-            Some(id) => {
-                let group = cx.store.group_get(id)?;
-                let owner = match group.kind {
-                    GroupKind::Normal { owner } => owner,
-                    GroupKind::User { user_id } => Some(user_id),
-                };
-                if let Some(o) = owner {
-                    if let Some(a) = NoticeService::account_of(cx, o)? {
-                        if !to.contains(&a) {
-                            to.push(a);
-                        }
-                    }
-                }
-                (label(&group), format!("/groups/{}", id.0))
-            }
+        let group = cx.store.group_get(r.group)?;
+        let owner = match group.kind {
+            GroupKind::Normal { owner } => owner,
+            GroupKind::User { user_id } => Some(user_id),
         };
+        if let Some(o) = owner {
+            if let Some(a) = NoticeService::account_of(cx, o)? {
+                if !to.contains(&a) {
+                    to.push(a);
+                }
+            }
+        }
+        let (name, link) = (label(&group), format!("/groups/{}", r.group.0));
         let mut data = json!({ "group": name, "host": node.hostname, "gpus": idx,
                                "start_at": r.start_at, "end_at": (!r.forever()).then_some(r.end_at) });
         if let (Some(d), Some(e)) = (data.as_object_mut(), extra.as_object()) {

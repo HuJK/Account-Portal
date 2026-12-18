@@ -64,7 +64,8 @@ Org ──< Team ──< User ──(1:1)── UserGroup (special group)
 Resource (org_id / team_id / group_id, all nullable; kind='storage' is a resource pool, §10)
 Storage ──< Volume ──< Volume ──< …       a tree; every Volume belongs to one Group of the same team
 Org ──< Identity (§2.11) ──< members / admins (all Accounts)
-Team ──< Node ──< GPU (§11); claims (§11.2) belong to project groups, a person's own user group or team-everyone
+Team ──(settings)── team-everyone: a normal group the team names, with every user of the team in it (v0.31)
+Team ──< Node ──< GPU (§11); a claim (§11.2) belongs to a group: a project group, a person's own user group or team-everyone
 ```
 
 ### 2.3 Team ranges
@@ -112,6 +113,13 @@ line, the DB is the backstop:
 9. Identities (v0.27, §2.11): the gid lies in the org's identity range; the org's identity range
    overlaps no range of a team in the org; names starting with `id-` are kept for identities and
    cannot be usernames or group names.
+10. **team-everyone** (v0.31): a team's settings may name an approved normal group of the same team
+    (`teams.everyone_group_id`). Once named, every user of the team is a member, and so is each user
+    made later; nobody is taken out while still in the team (deleting the user or the team cascades as
+    usual). As with user groups, the database keeps the members. The named group cannot be deleted;
+    name another in the team's settings first. Naming another, or none, leaves the old one an ordinary
+    group with its members. Otherwise it is an ordinary group: permission checks, volumes, claims,
+    visibility and who manages it all follow the same rules, with no branch of their own in the code.
 
 ### 2.5 Deletion semantics
 
@@ -120,7 +128,7 @@ line, the DB is the backstop:
 | Delete org | Rejected while it has teams (RESTRICT); resource.org_id → NULL |
 | Delete team | CASCADE deletes users/groups/ranges/machine tokens; resource.team_id → NULL (group_id nulled via group deletion). UI requires typing the team name to confirm |
 | Delete user | CASCADE deletes the user group, ssh keys, group memberships; group.owner → NULL; the Account is untouched. Refused while the user group owns volumes that are not archived (§10.6); **also refused while files on the NAS still have the uid or the user group's gid** (v0.26): a deleted uid is given to a new user later, who would take those files over, the home folder too. The uid is checked on the mount points that measure users, the gid on those that measure user groups, by the same rule as the next row; but the uid's files count wherever they are, archived volumes included, since a restore does not change owners. The data has to be moved away or given to somebody else first; to only keep the person from logging in, lock the user. In a bulk delete one refusal stops the whole batch, and the error names the user |
-| Delete group | See invariant 7; memberships CASCADE; resource.group_id → NULL. Refused while it owns volumes that are not archived (§10.6); **also refused while files on the NAS still have its gid** (v0.26): a deleted gid is given to a new project later (the lowest free one in the range), which would take those files over. It goes by the group usage each mount point last reported (§10.11, about every 5 minutes), on the mount points that measure projects; archived volumes are in the trash, out of everybody's reach, so their measured size (`trash_bytes`) is taken off, and a mount point whose archived volumes are not measured yet is not checked this time. The error lists the usage on each mount point and how long ago it was read. Also refused while it has approved claims (servers, GPUs) that have not ended (v0.27, §11.2) |
+| Delete group | See invariant 7; memberships CASCADE; resource.group_id → NULL. Refused while it owns volumes that are not archived (§10.6); **also refused while files on the NAS still have its gid** (v0.26): a deleted gid is given to a new project later (the lowest free one in the range), which would take those files over. It goes by the group usage each mount point last reported (§10.11, about every 5 minutes), on the mount points that measure projects; archived volumes are in the trash, out of everybody's reach, so their measured size (`trash_bytes`) is taken off, and a mount point whose archived volumes are not measured yet is not checked this time. The error lists the usage on each mount point and how long ago it was read. Also refused while it has approved claims (servers, GPUs) that have not ended (v0.27, §11.2), and while it is the team's team-everyone (v0.31, invariant 10) |
 | Delete identity | Refused while resources (nodes, GPUs, mount points) belong to it; members, identity admins and identity requests CASCADE (v0.27, §2.11) |
 | Delete account | posix users' account_id → SET NULL (the posix account survives, back to unclaimed) |
 
@@ -1261,6 +1269,20 @@ END;   -- BEFORE INSERT is isomorphic. The UPDATE version lets one more moment t
       -- deleting a team sets team_id to NULL before the group rows go and take group_id
       -- with them; the group's team no longer exists then
 
+-- (g2) team-everyone (v0.31, invariant 10): members join when it is named and when a user is made,
+--      and nobody still in the team is taken out
+CREATE TRIGGER teams_everyone_members AFTER UPDATE OF everyone_group_id ON teams
+WHEN NEW.everyone_group_id IS NOT NULL BEGIN
+  INSERT OR IGNORE INTO group_members (group_id, user_id)
+  SELECT NEW.everyone_group_id, id FROM users WHERE team_id = NEW.id;
+END;   -- users_join_everyone (AFTER INSERT ON users) likewise; teams_everyone_group checks it is a normal group of the team
+CREATE TRIGGER everyone_members_stay BEFORE DELETE ON group_members
+WHEN EXISTS (SELECT 1 FROM groups WHERE id = OLD.group_id)          -- the CASCADE from deleting the group passes
+ AND EXISTS (SELECT 1 FROM teams t JOIN users u ON u.team_id = t.id  -- so do those from deleting the user or team
+              WHERE t.everyone_group_id = OLD.group_id AND u.id = OLD.user_id) BEGIN
+  SELECT RAISE(ABORT, 'everybody of the team is in team-everyone');
+END;
+
 -- (h) serial bump (one per I/U/D on users/groups/group_members/ssh_keys/user_host_groups/team_ranges)
 CREATE TRIGGER users_bump_serial
 AFTER INSERT ON users BEGIN
@@ -1547,7 +1569,10 @@ Example of use:
 - **Effective access**: `user ∈ group → group_mode, else other_mode`. POSIX checks only
   the group bits for group members, so `other_mode ≤ group_mode` is enforced. The portal
   uses the same function to show "my access to every volume".
-- **"Everybody" is the other bits**; there is no Everyone group. Sharing is always done
+- **Others are the other bits**: whoever is not in the group. To give everybody of the team the same
+  access, a volume belongs to team-everyone (invariant 10, v0.31): a group whose members are everybody,
+  reached on the NAS by the team's gid rather than the other bits. The other bits are for two kinds of
+  access on one directory, such as "the project writes, the others read". Sharing is always done
   through group membership.
 - **Different access for different groups**: create another volume below, or another group. One
   directory cannot give two groups different access.
@@ -2348,14 +2373,14 @@ POST   /sync/v1/quotas/{m}                       # a machine reports: {rows: [{k
 
 ---
 
-## 11. Resources: Servers and GPUs of the Compute Nodes (v0.27; claims since v0.28; cards on the web since v0.29)
+## 11. Resources: Servers and GPUs of the Compute Nodes (v0.27; claims since v0.28; cards on the web since v0.29; team-everyone a group since v0.31)
 
-A compute node has two kinds of resources: the **server** (logging in) and its **GPUs** (seen in a container). Both go by **claims**: a project group, a person's own user group or team-everyone holds a node and some of its GPUs for a time, or with no end; identities (§2.11) are checked on top. The portal does not touch containers: it hands the rules to `portal-agent` on the node, the agent works out what everybody may use right now and writes it into local files, and whatever starts containers (code-server-hub) reads them and decides when to restart a container. Who may log in where goes to the nodes with the account snapshot (§2.8).
+A compute node has two kinds of resources: the **server** (logging in) and its **GPUs** (seen in a container). Both go by **claims**: a group (a project group, a person's own user group or team-everyone) holds a node and some of its GPUs for a time, or with no end; identities (§2.11) are checked on top. The portal does not touch containers: it hands the rules to `portal-agent` on the node, the agent works out what everybody may use right now and writes it into local files, and whatever starts containers (code-server-hub) reads them and decides when to restart a container. Who may log in where goes to the nodes with the account snapshot (§2.8).
 
 ### 11.1 Nodes, GPUs and who gets them
 
 - **A node is a machine token** (§6.1): every node already has its own token, named after the host. The node (`nodes`) is made the first time its token reports, and belongs to the token's team. Which identity it belongs to is an org-level setting (§2.11).
-- **A new node is team-everyone's first** (v0.28): when it first reports, team-everyone holds its server and every GPU it reported, with no end, which is what the default `shared` used to be. To give it to some people only, take GPUs back from team-everyone or release its server (§11.2). A GPU that shows up later (a card swap, say) is nobody's until it is allocated.
+- **A new node is team-everyone's first** (v0.28): when it first reports, the team's team-everyone (invariant 10) holds its server and every GPU it reported, with no end, which is what the default `shared` used to be. To give it to some people only, take GPUs back from team-everyone or release its server (§11.2). A GPU that shows up later (a card swap, say) is nobody's until it is allocated. In a team that names no team-everyone a new node is nobody's, and nobody logs in until it is allocated (v0.31).
 - **A machine installed again**: a new token that reports the hostname of a node of the team takes that node over, with its identities and claims.
 - **Report first, sync later**: `portal-agent report` tells the portal the hostname and GPUs and syncs nothing. Once the node is in the portal its identity and claims can be set before accounts are synced, so nobody logs in before that.
 - **The list of machines**: the team's Servers tab lists every node with its docker / sudo (§2.8).
@@ -2364,7 +2389,7 @@ A compute node has two kinds of resources: the **server** (logging in) and its *
 - **Who gets what** (checked twice):
   - **Logging in to a node**: a member of the holder of an active claim on it (on its server, or on any of its GPUs), **and** fitting the node's identity.
   - **Seeing a GPU in a container**: a member of the holder of an active claim on that GPU, **and** fitting the GPU's identity (its own, or the node's).
-  - Members of a holder: a project group's members; for a person's own group, that person; for team-everyone, everybody of the team.
+  - Members of a holder: for a person's own group, that person; for any other group, its members, which for team-everyone is everybody of the team.
   - A locked user gets nothing. Whoever may not log in has their account synced all the same, locked on that node.
 - **Identity** (§2.11): a node can belong to an identity, and its GPUs follow it unless a GPU is given its own.
 - **What one sees**: nodes and GPUs go by identity; whoever does not fit does not see them, team admins included (the org admin sees all). A claim shows as soon as one of its GPUs can be seen, with just those GPUs; a claim for logging in only, when the node's identity fits.
@@ -2379,10 +2404,10 @@ A compute node has two kinds of resources: the **server** (logging in) and its *
 ### 11.2 Claims: asking and allocating
 
 - **A claim** is "this holder, this node, these of its GPUs (maybe none: logging in only), from then to then (maybe with no end), for this". Holding a GPU holds its server too.
-- **Holders** are of three kinds:
-  - **A project group**: its owner and admins (and team admins) ask.
+- **A holder** is a group, all by the same rules: its managers (owner, admins, team admins) ask, extend, withdraw and release; whoever approves allocates and takes back. Three kinds are usual:
+  - **A project group**.
   - **A person's own user group**: a GPU or a node for one person alone. The person may ask; whoever approves allocates on the user's page or their group's page.
-  - **team-everyone**: one per team, with everybody of the team in it; nobody is added or removed, it cannot be deleted, and only whoever approves allocates to it. What it holds is what everybody shares; to give a GPU to some project alone, take it back from team-everyone first.
+  - **team-everyone** (invariant 10): the group the team's settings name, with everybody of the team in it. What it holds is what everybody shares; to give a GPU to some project alone, take it back from team-everyone first. It usually has no owner or admins, so team admins and whoever approves look after it. Before v0.31 it was no group (its claims had `group_id` NULL) and had rules of its own ("allocated only, released only by whoever approves"); those are gone.
 - **Asking**: the person asking must fit the identity of those GPUs (for logging in only: the node's). It can start now or later; a start up to 10 minutes in the past counts as now. The longest is set per team (`gpu_max_days`, 14 days by default).
 - **Allocating**: whoever has `gpus.approve` gives to a project, a person or team-everyone directly: in force at once, with no approval and no limit on days; the end may be left out, for no end.
   - That is how a service gets its GPUs: a service running on the node (an ASR or a TTS in docker, say) belongs to a project (lab-admin, say); its GPUs are taken back from team-everyone and allocated to that project with no end.
@@ -2392,7 +2417,7 @@ A compute node has two kinds of resources: the **server** (logging in) and its *
   - Approving lets them share; it takes nothing from anybody.
   - **Approving on its own only without overlaps**: otherwise, while a project holds GPU 3, a short request for GPU 3 within the threshold would go through by itself and get in that project's way. Overlapping team-everyone counts too.
 - **Taking GPUs back**: whoever approves takes some GPUs out of an approved claim and the rest stays (GPUs 0 and 1 out of team-everyone's, say). A claim that has started ends now and stays in the history, and the rest goes on from now as a claim of its own; one that has not started just changes. Only GPUs one sees can be taken; pending extensions are dropped.
-- **States**: pending → approved (not started, "scheduled" on the pages) → active → ended; also rejected, withdrawn (while pending) and released early (by the holder's managers or whoever approves; team-everyone's only by whoever approves). Starting and ending happen when the time comes; the database only stores "approved", active and ended follow from the time.
+- **States**: pending → approved (not started, "scheduled" on the pages) → active → ended; also rejected, withdrawn (while pending) and released early (by the holder's managers or whoever approves). Starting and ending happen when the time comes; the database only stores "approved", active and ended follow from the time.
 - **Logging in follows the time**: when a claim starts or ends, who may log in changes. Once a minute the server notes claims that just started or ended (`started_seen`, `ended_seen`), which moves the team's serial, and the nodes lock and unlock accounts at their next sync.
 - **Extending**: asking to move the end later is a pending request pointing at the original (`extends`), reviewed like a new one; approving moves the original's end and drops the extension. Until then the old end stands. A claim with no end cannot be extended.
 - **Approval**: the permission `gpus.approve` (§3.1). Team admins have it; it can be bound to reviewers or a role of its own. Deciding takes seeing the whole request (fitting the identity of all its GPUs). A team can let requests up to a threshold (at most so many GPUs for so many days) through on their own; it is off by default. Extensions go by the same threshold.
@@ -2406,7 +2431,7 @@ The portal does not give a node "what everybody has now" but **the rules and the
 - every user of the team who is not locked, and those who are;
 - the identities used, with their members (usernames) and when each membership ends;
 - the mode, always `reserved` (every GPU goes by claims; agents of any version read it so), and each GPU's UUID, index and identity;
-- approved claims with GPUs that have not ended: GPUs, start, end, the holder's members (everybody for team-everyone);
+- approved claims with GPUs that have not ended: GPUs, start, end, the holder's members;
 - the team's mount points with their identities (§2.11).
 
 What everybody has at a given moment is worked out in `portal-types` (`AccessPlan::gpus_at`): the portal's pages and the agent on the node use the same code.
@@ -2417,7 +2442,7 @@ The GPUs person u has at time t:
   a locked user: none
 Whether u may log in to node n (machines[n].only in the account snapshot, worked out by the server):
   an active claim on n at t, u a member of its holder, u fitting the node's identity
-  held by team-everyone and the node has no identity: anybody (no only)
+  every user of the team may (held by team-everyone and the node has no identity, say): no only, which means the same
 ```
 
 **portal-agent** (`follow`, the sync service already running on every node):
@@ -2456,9 +2481,11 @@ Whether u may log in to node n (machines[n].only in the account snapshot, worked
   - **A block per server one may see** (by identity): its own identity (the default one is not marked), **whether you may log in**, the GPU models and counts, the last report.
   - **GPU cards, two a row**: each shows the project holding it now (and until when), "shared: everybody's" (team-everyone) or that nobody holds it; those in your containers now are marked "yours now"; the next claim (pending ones too) is shown. A project the viewer may not see is "another project".
   - **Clicking a card**: one a project holds opens the project; a shared one or one nobody holds opens an "ask" page listing yourself (your own user group) and your projects. Picking one opens its project page with the request dialog open, that server and GPU already chosen. Projects one is only a member of say to ask the owner or an admin. Whoever approves allocates there instead, and may also allocate to another project or to team-everyone.
+  - Whoever approves also has "Give it to everybody (team-everyone)" on the "ask" page: it opens team-everyone's group page to allocate, as for any other project. team-everyone is not listed among "your projects".
   - **A fold, "the next 14 days and every claim"**: the timeline (a row per GPU, overlapping claims stacked, solid approved, dashed pending, light team-everyone) and every claim on the server; whoever approves takes GPUs back, releases, approves or rejects there.
   - The server's "Identity" dialog sets the identity of the server and of each GPU at once (the org admin and team admins whose identities fit).
   - Team admins set the request rules (longest request, threshold for approving on its own).
+- **team-everyone**: the group list and its group page mark it "team-everyone: everybody"; its members panel says everybody of the team, with nobody added or taken out by hand (the names show when unfolded). The team's settings pick which project group is team-everyone, or none.
 - **The project page**, and **a person's own**, get a "Servers and GPUs" panel: the holder's claims, their state and overlaps. The owner and admins ask, extend, withdraw and release early; whoever approves allocates, takes GPUs back and releases there. The user's page (for team admins) has one too, for the user's own group.
   - Asking starts with the server (already chosen when coming from a card), each GPU marked with who holds it now; ticking no GPU means logging in only; the claims it would overlap show as the time is filled in.
 - **To do** (§2.10): people with `gpus.approve` see pending requests and extensions with their overlaps (only those they see whole); identity admins see identity requests.
@@ -2479,12 +2506,12 @@ GET    /groups/{g}/gpu-requests                  # a project's or a person's cla
                                                  #   start_at, end_at (null: no end), purpose, status,
                                                  #   state: pending|scheduled|active|ended|rejected|withdrawn|released, extension?,
                                                  #   overlaps: [{id, holder, gpus: [index], people, start_at, end_at, state}]}]
-                                                 #   holder: {kind: everyone} | {kind: group, id, label, personal} | {kind: hidden}
+                                                 #   holder: {kind: group, id, label, personal, everyone} | {kind: hidden} (everyone: the team's team-everyone, for display only)
 POST   /groups/{g}/gpu-requests                  # {node, gpus: [id] ([] = log in only), start_at, end_at, purpose, allocate?}:
                                                  #   the project's owner, admins, or the person for their own; answers its status
                                                  #   allocate = allocating (gpus.approve): approved at once, no day limit, end_at may be null (no end)
-GET    /teams/{team}/everyone/gpu-requests       # team-everyone's claims
-POST   /teams/{team}/everyone/gpu-requests       # allocates to team-everyone: gpus.approve, allocate must be true
+PATCH  /teams/{team}                             # {everyone_group: group id | null}: names team-everyone (org admin, §2.4 invariant 10);
+                                                 #   a team's JSON has everyone_group. v0.31 drops /teams/{team}/everyone/gpu-requests: use /groups/{g}/gpu-requests
 POST   /gpu-requests/{r}/take-back               # {gpus: [id]}: takes GPUs back (gpus.approve); answers the claim that goes on, {id, gpus}
 POST   /gpu-requests/{r}/extend                  # {end_at}: makes a request to extend
 POST   /gpu-requests/{r}/approve                 # gpus.approve
@@ -2508,7 +2535,7 @@ CREATE TABLE gpus (id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL REFERENCES n
                    identity_id INTEGER REFERENCES identities(id) ON DELETE RESTRICT) STRICT;   -- NULL: follow the node
 CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,     -- claims (asked for, allocated)
                            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
-                           group_id INTEGER REFERENCES groups(id) ON DELETE CASCADE,  -- NULL: team-everyone; live ones block in the service
+                           group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,  -- live ones block in the service; before v0.31 NULL was team-everyone
                            node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
                            gpus TEXT NOT NULL,                 -- JSON array of gpus.id; [] = log in only
                            start_at INTEGER NOT NULL, end_at INTEGER NOT NULL,   -- 253402300799: no end
@@ -2527,6 +2554,7 @@ CREATE TABLE gpu_requests (id INTEGER PRIMARY KEY,     -- claims (asked for, all
 ALTER TABLE teams ADD COLUMN gpu_max_days INTEGER NOT NULL DEFAULT 14;
 ALTER TABLE teams ADD COLUMN gpu_auto_gpus INTEGER;   -- threshold for approving on its own; NULL: every request needs somebody
 ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
+ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL;   -- team-everyone (v0.31, invariant 10)
 ```
 
 ### 11.5 In what order
@@ -2536,7 +2564,8 @@ ALTER TABLE teams ADD COLUMN gpu_auto_days INTEGER;
 3. **Isolating mount points by identity** (§2.11): the portal's side is done (visibility on the web, the agent's `mounts.json`); permissions on the NAS and the hub's `conf_storage.py` are not.
 4. **Claims instead of node modes** (v0.28, §11.1, §11.2): done.
 5. **GPU cards on the web** (v0.29, §11.4): done.
-6. **Limiting direct GPU use on hosts** (§12).
+6. **team-everyone a group** (v0.31, §2.4 invariant 10): done. The claims that had `group_id` NULL are pointed at a new team-everyone group by hand when deploying; there is no migration for it.
+7. **Limiting direct GPU use on hosts** (§12).
 
 ---
 

@@ -5,8 +5,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use portal_core::entity::*;
 use portal_core::service::{
-    GpuService, Holder, HolderView, IdentityPatch, IdentityService, MountService, NewGpuRequest, NewIdentity,
-    NodeService, NodeView, RequestView,
+    GpuService, HolderView, IdentityPatch, IdentityService, MountService, NewGpuRequest, NewIdentity, NodeService,
+    NodeView, RequestView,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -421,13 +421,17 @@ fn end(r: &GpuRequest) -> Option<i64> {
     (!r.forever()).then_some(r.end_at)
 }
 
-/// `{kind: everyone}`, `{kind: group, id, label, personal}`, or `{kind: hidden}` for a
-/// project the viewer may not see.
+/// `{kind: group, id, label, personal, everyone}`, or `{kind: hidden}` for a project the
+/// viewer may not see; `everyone` marks the team's team-everyone.
 fn holder(h: &HolderView) -> Value {
     match h {
-        HolderView::Everyone => json!({ "kind": "everyone", "label": "team-everyone" }),
-        HolderView::Group { id, label, personal } => {
-            json!({ "kind": "group", "id": id.0, "label": label, "personal": personal })
+        HolderView::Group {
+            id,
+            label,
+            personal,
+            everyone,
+        } => {
+            json!({ "kind": "group", "id": id.0, "label": label, "personal": personal, "everyone": everyone })
         }
         HolderView::Hidden => json!({ "kind": "hidden" }),
     }
@@ -574,37 +578,11 @@ pub async fn group_request(
     Path(group): Path<i64>,
     Body(req): Body<AskGpuReq>,
 ) -> Api<(StatusCode, Json<Value>)> {
-    claim(app, headers, Holder::Group(GroupId(group)), req).await
-}
-
-/// team-everyone's claims (§11.2).
-pub async fn everyone_requests(State(app): State<AppRef>, headers: HeaderMap, Path(team): Path<i64>) -> Api {
-    app.read_as(&headers, move |cx, who| {
-        let list = GpuService::of_everyone(cx, &who.actor, TeamId(team))?;
-        Ok(Json(json!(list
-            .iter()
-            .map(|v| gpu_request(v, cx.now))
-            .collect::<Vec<_>>())))
-    })
-    .await
-}
-
-/// Allocates to team-everyone: whoever approves.
-pub async fn everyone_request(
-    State(app): State<AppRef>,
-    headers: HeaderMap,
-    Path(team): Path<i64>,
-    Body(req): Body<AskGpuReq>,
-) -> Api<(StatusCode, Json<Value>)> {
-    claim(app, headers, Holder::Everyone(TeamId(team)), req).await
-}
-
-async fn claim(app: AppRef, headers: HeaderMap, to: Holder, req: AskGpuReq) -> Api<(StatusCode, Json<Value>)> {
     app.write_as(&headers, move |cx, who| {
         let r = GpuService::request(
             cx,
             &who.actor,
-            to,
+            GroupId(group),
             NewGpuRequest {
                 node: NodeId(req.node),
                 gpus: req.gpus.into_iter().map(GpuId).collect(),
@@ -831,12 +809,12 @@ pub fn todo_items(
         let team = cx.store.team_get(v.request.team_id)?;
         out.push(json!({
             "kind": "gpu", "team_id": team.id.0, "team": team.name, "id": v.request.id.0,
-            "name": match &v.holder { HolderView::Group { label, .. } => label.clone(), _ => String::new() },
+            "name": match &v.holder { HolderView::Group { label, .. } => label.clone(), HolderView::Hidden => String::new() },
             "by": v.requested_by, "at": v.request.created_at,
             "detail": gpu_request(&v, cx.now),
             "link": match &v.holder {
                 HolderView::Group { id, .. } => format!("/groups/{}", id.0),
-                _ => format!("/teams/{}/gpus", team.id.0),
+                HolderView::Hidden => format!("/teams/{}/gpus", team.id.0),
             },
         }));
     }

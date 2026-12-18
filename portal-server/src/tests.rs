@@ -212,6 +212,28 @@ impl T {
         (org, team)
     }
 
+    /// A project group `team-everyone` named as the team's team-everyone (DESIGN §2.4): it
+    /// has everybody of the team in it and holds new nodes. Returns its id.
+    async fn everyone(&self, team: i64) -> i64 {
+        let g = self
+            .post(
+                &format!("/api/v1/teams/{team}/groups"),
+                &self.root,
+                json!({ "name": "team-everyone" }),
+            )
+            .await
+            .ok()
+            .id();
+        self.patch(
+            &format!("/api/v1/teams/{team}"),
+            &self.root,
+            json!({ "everyone_group": g }),
+        )
+        .await
+        .ok();
+        g
+    }
+
     /// A user with an account of the same name and password `<name>-password`; returns
     /// (user id, session).
     async fn member(&self, team: i64, name: &str) -> (i64, String) {
@@ -6107,6 +6129,7 @@ async fn gpus_claims_and_the_node_plan() {
     .await
     .ok();
     let (phd, ms) = identities(&t, org).await;
+    let eg = t.everyone(team).await;
     let node01 = t.machine_token(team, "node01").await;
     let gpu = |i: u32| json!({ "uuid": format!("GPU-{i}"), "index": i, "model": "RTX 2080 Ti", "memory_mb": 11264 });
     t.post(
@@ -6131,9 +6154,10 @@ async fn gpus_claims_and_the_node_plan() {
     assert_eq!(p.users, ["alice", "bob", "carol"]);
     assert_eq!(p.mode, GpuMode::Reserved);
     assert_eq!(p.gpus_at(unix_now())["carol"], ["GPU-0", "GPU-1", "GPU-2"]);
-    let everyone = format!("/api/v1/teams/{team}/everyone/gpu-requests");
+    let everyone = format!("/api/v1/groups/{eg}/gpu-requests");
     let mine = t.get(&everyone, &alice).await.ok().body;
-    assert_eq!(mine[0]["holder"]["kind"], "everyone");
+    assert_eq!(mine[0]["holder"]["id"], eg);
+    assert_eq!(mine[0]["holder"]["everyone"], true);
     assert_eq!(mine[0]["end_at"], Value::Null);
     let all = mine[0]["id"].as_i64().unwrap();
 
@@ -6372,6 +6396,7 @@ async fn gpus_allocated_with_no_end() {
     )
     .await
     .ok();
+    let eg = t.everyone(team).await;
     let node05 = t.machine_token(team, "node05").await;
     let gpu = |i: u32| json!({ "uuid": format!("GPU-{i}"), "index": i, "model": "Tesla P40", "memory_mb": 23040 });
     t.post(
@@ -6389,7 +6414,7 @@ async fn gpus_allocated_with_no_end() {
         .iter()
         .map(|g| g["id"].as_i64().unwrap())
         .collect();
-    let everyone = format!("/api/v1/teams/{team}/everyone/gpu-requests");
+    let everyone = format!("/api/v1/groups/{eg}/gpu-requests");
     let all = t.get(&everyone, &tad).await.ok().body[0]["id"].as_i64().unwrap();
     t.post(
         &format!("/api/v1/gpu-requests/{all}/take-back"),
@@ -6489,6 +6514,7 @@ async fn claims_for_logging_in() {
     )
     .await
     .ok();
+    let eg = t.everyone(team).await;
     let n = t.machine_token(team, "cpu01").await;
     t.post("/sync/v1/node", &n, json!({ "hostname": "cpu01", "gpus": [] }))
         .await
@@ -6497,17 +6523,17 @@ async fn claims_for_logging_in() {
         .as_i64()
         .unwrap();
     let only = || async { t.get("/sync/v1/snapshot", &n).await.ok().body["machines"]["cpu01"]["only"].clone() };
-    // team-everyone holds a new node: no rule at all
+    // team-everyone holds a new node: everybody, so no list
     assert_eq!(only().await, Value::Null);
 
-    // nobody else may give it to everybody, or ask for team-everyone
-    let everyone = format!("/api/v1/teams/{team}/everyone/gpu-requests");
+    // as for any group: its members do not ask for it or give to it, whoever approves does
+    let everyone = format!("/api/v1/groups/{eg}/gpu-requests");
     let now = unix_now();
     let login = |from: i64, until: Option<i64>, allocate: bool| json!({ "node": node, "gpus": [], "start_at": from, "end_at": until, "allocate": allocate });
     t.post(&everyone, &alice, login(now, None, true)).await.is(403);
-    t.post(&everyone, &tad, login(now, Some(now + 3600), false))
+    t.post(&everyone, &alice, login(now, Some(now + 3600), false))
         .await
-        .is(422);
+        .is(403);
     // the servers page tells each viewer whether they log in; one without a user is told nothing
     let sched = format!("/api/v1/nodes/{node}/schedule");
     let you = |who: &'static str| {
@@ -6577,6 +6603,149 @@ async fn claims_for_logging_in() {
     assert_eq!(you("alice").await["login"], true);
 }
 
+/// team-everyone is a project group the team names in its settings (§2.4): the database keeps
+/// everybody of the team in it, and it holds new nodes. Otherwise it is a group like any other;
+/// a team without one gives new nodes to nobody until somebody allocates them.
+#[tokio::test]
+async fn team_everyone_is_a_group() {
+    let t = T::new().await;
+    let (org, team) = t.team().await;
+    let (_, alice) = t.member(team, "alice").await;
+    t.member(team, "bob").await;
+    let tad = t.account("tad").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["tad"] }),
+    )
+    .await
+    .ok();
+
+    // no team-everyone: a new node is nobody's
+    let n = t.machine_token(team, "cpu01").await;
+    t.post("/sync/v1/node", &n, json!({ "hostname": "cpu01", "gpus": [] }))
+        .await
+        .is(204);
+    let snap = t.get("/sync/v1/snapshot", &n).await.ok().body;
+    assert_eq!(snap["machines"]["cpu01"]["only"], json!([]));
+
+    // the team's settings name it: an approved project group of the team
+    let team_url = format!("/api/v1/teams/{team}");
+    let all = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &t.root,
+            json!({ "name": "all" }),
+        )
+        .await
+        .ok()
+        .id();
+    let groups = t.get(&format!("/api/v1/teams/{team}/groups"), &alice).await.ok().body;
+    let own = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["kind"] == "user" && g["name"] == "alice")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    t.patch(&team_url, &tad, json!({ "everyone_group": all })).await.is(403);
+    t.patch(&team_url, &t.root, json!({ "everyone_group": own }))
+        .await
+        .is(422);
+    let other = t
+        .post(
+            &format!("/api/v1/orgs/{org}/teams"),
+            &t.root,
+            json!({ "name": "vision", "uid_ranges": [[7000, 7999]], "gid_ranges": [[8500, 8599]] }),
+        )
+        .await
+        .ok()
+        .id();
+    let theirs = t
+        .post(
+            &format!("/api/v1/teams/{other}/groups"),
+            &t.root,
+            json!({ "name": "theirs" }),
+        )
+        .await
+        .ok()
+        .id();
+    t.patch(&team_url, &t.root, json!({ "everyone_group": theirs }))
+        .await
+        .is(422);
+    let named = t
+        .patch(&team_url, &t.root, json!({ "everyone_group": all }))
+        .await
+        .ok()
+        .body;
+    assert_eq!(named["everyone_group"], all);
+
+    // everybody is in it, whoever comes later too, and nobody is added or taken out by hand
+    let group = format!("/api/v1/groups/{all}");
+    assert_eq!(
+        t.get(&group, &t.root).await.ok().body["members"],
+        json!(["alice", "bob"])
+    );
+    t.member(team, "carol").await;
+    assert_eq!(
+        t.get(&group, &t.root).await.ok().body["members"],
+        json!(["alice", "bob", "carol"])
+    );
+    t.put(
+        &format!("/api/v1/groups/{all}/members"),
+        &t.root,
+        json!({ "users": ["alice"] }),
+    )
+    .await
+    .is(422);
+    let snap = t.get("/sync/v1/snapshot", &n).await.ok().body;
+    let line = snap["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "all")
+        .unwrap()
+        .clone();
+    assert_eq!(line["members"], json!(["alice", "bob", "carol"]));
+
+    // it stays while it is named
+    t.delete(&format!("/api/v1/groups/{all}"), &t.root).await.is(409);
+
+    // allocated the node like any group: everybody logs in, so the snapshot needs no list
+    let node = t.get(&format!("/api/v1/teams/{team}/nodes"), &tad).await.ok().body["nodes"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let asks = format!("/api/v1/groups/{all}/gpu-requests");
+    let now = unix_now();
+    t.post(
+        &asks,
+        &tad,
+        json!({ "node": node, "gpus": [], "start_at": now, "end_at": null, "allocate": true }),
+    )
+    .await
+    .is(201);
+    let snap = t.get("/sync/v1/snapshot", &n).await.ok().body;
+    assert!(snap.get("machines").is_none());
+    let mine = t.get(&asks, &alice).await.ok().body;
+    assert_eq!(mine[0]["holder"]["everyone"], true);
+
+    // named no more, it is an ordinary group with whoever is in it
+    t.patch(&team_url, &t.root, json!({ "everyone_group": null }))
+        .await
+        .ok();
+    t.put(
+        &format!("/api/v1/groups/{all}/members"),
+        &t.root,
+        json!({ "users": ["alice"] }),
+    )
+    .await
+    .ok();
+    let snap = t.get("/sync/v1/snapshot", &n).await.ok().body;
+    assert_eq!(snap["machines"]["cpu01"]["only"], json!(["alice"]));
+    assert_eq!(t.get(&asks, &alice).await.ok().body[0]["holder"]["everyone"], false);
+}
+
 /// docker / sudo per machine (§2.8): the users' own attributes are the default machine; a
 /// node switched to its own list starts from a copy of it, and the snapshot carries it for
 /// that hostname only.
@@ -6601,6 +6770,7 @@ async fn host_groups_per_machine() {
     )
     .await
     .ok();
+    t.everyone(team).await;
     let n1 = t.machine_token(team, "node01").await;
     let n2 = t.machine_token(team, "node02").await;
     for (tok, host) in [(&n1, "node01"), (&n2, "node02")] {
@@ -6783,6 +6953,7 @@ async fn default_identity_is_everybody() {
     assert_eq!(keys(&form["identities"], "key"), ["ms"]);
 
     // on a node it is no identity; one GPU of a PhD node can still be opened to everybody
+    t.everyone(team).await;
     let node01 = t.machine_token(team, "node01").await;
     let gpu = |i: u32| json!({ "uuid": format!("GPU-{i}"), "index": i });
     t.post(

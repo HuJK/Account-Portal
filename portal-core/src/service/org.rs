@@ -122,6 +122,9 @@ pub struct TeamPatch {
     pub home_nfs: Option<Option<String>>,
     pub home_skel: Option<String>,
     pub home_mode: Option<String>,
+    /// team-everyone (DESIGN §2.4): an approved project group of the team, which then has
+    /// everybody of the team in it; `Some(None)`: none.
+    pub everyone_group: Option<Option<GroupId>>,
 }
 
 pub struct TeamService;
@@ -315,6 +318,23 @@ impl TeamService {
         if let Some(n) = patch.max_groups_per_user {
             detail.insert("max_groups_per_user".into(), json!(n));
             team.max_groups_per_user = n;
+        }
+        if let Some(everyone) = patch.everyone_group {
+            let name = match everyone {
+                Some(g) => {
+                    let group = cx.store.group_get(g)?;
+                    let fits = group.team_id == id
+                        && matches!(group.kind, GroupKind::Normal { .. })
+                        && group.status == GroupStatus::Active;
+                    if !fits {
+                        return invalid("team-everyone is an approved project group of the team");
+                    }
+                    Some(group.name.as_str().to_string())
+                }
+                None => None,
+            };
+            detail.insert("everyone_group".into(), json!(name));
+            team.everyone_group = everyone;
         }
         cx.store.team_update(&team)?;
         cx.audit(

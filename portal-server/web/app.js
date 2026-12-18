@@ -1502,7 +1502,8 @@ async function teamGroups(t, admin) {
     const row = rowLink(`/groups/${g.id}`,
       h('td', null, g.display_name ? [link(`/groups/${g.id}`, g.display_name), h('div', { class: 'muted small' }, mono(g.name))] : link(`/groups/${g.id}`, mono(g.name))),
       h('td', { class: 'num' }, g.gid),
-      h('td', null, g.kind === 'user' ? badge('user group') : [badge(tr('專案', 'project'), 'accent'), ' ', statusBadge(g), g.visibility === 'private' ? [' ', privateBadge()] : null]),
+      h('td', null, g.kind === 'user' ? badge('user group') : [badge(tr('專案', 'project'), 'accent'), ' ', statusBadge(g), g.visibility === 'private' ? [' ', privateBadge()] : null,
+        g.id === t.everyone_group ? [' ', badge(tr('team-everyone：所有人', 'team-everyone: everybody'), 'ok')] : null]),
       h('td', null, g.owner_user_id ? names.get(g.owner_user_id) ?? `#${g.owner_user_id}` : h('span', { class: 'faint' }, '—')),
       h('td', null, me.owner_of.includes(g.id) ? badge('owner', 'accent') : me.admin_of.includes(g.id) ? badge('admin', 'accent') : me.member_of.includes(g.id) ? badge(tr('成員', 'member')) : null));
     row.dataset.user = g.kind === 'user' ? '1' : '';
@@ -1878,6 +1879,8 @@ async function installPanel() {
 async function teamSettings(t) {
   const orgLevel = orgAdmin(t.org_id);
   const admins = await api('GET', `/teams/${t.id}/admins`).catch(() => []);
+  const groups = await api('GET', `/teams/${t.id}/groups`).catch(() => []);
+  const projects = groups.filter((g) => g.kind !== 'user' && !GROUP_STATUS[g.status]).sort((a, b) => groupLabel(a).localeCompare(groupLabel(b)));
   const [roles, held] = await Promise.all([api('GET', '/roles').catch(() => ({ roles: [] })), api('GET', `/teams/${t.id}/roles`).catch(() => ({}))]);
   const fields = [
     { name: 'name', label: tr('名稱', 'Name'), value: t.name, readonly: !orgLevel },
@@ -1895,6 +1898,10 @@ async function teamSettings(t) {
     { name: 'group_approval', label: tr('建立專案群組需要審核', 'New project groups need approval'), type: 'checkbox', value: t.group_approval, wide: true,
       hint: tr('開啟後，使用者自己建立的專案群組先是「等待審核」：不會同步到節點、不能建存放區，要 team admin 或審核員同意。管理員建立的不受影響', 'When on, a project group a user creates for themselves starts as "waiting for approval": it is not synced to the nodes and cannot get volumes until a team admin or a reviewer approves it. Those an admin creates are not affected') },
     { name: 'max_groups_per_user', label: tr('每人可加入的專案群組數', 'Project groups each user may join'), type: 'number', value: t.max_groups_per_user ?? '', placeholder: tr('不限', 'no limit') },
+    { name: 'everyone_group', label: 'team-everyone', type: 'select', value: t.everyone_group == null ? '' : String(t.everyone_group), wide: true,
+      options: [['', tr('（不指定）', '(none)')], ...projects.map((g) => [String(g.id), g.display_name ? `${g.display_name}（${g.name}）` : g.name])],
+      hint: tr('team 裡每個人都自動是這個專案群組的成員（之後的新 user 也是），不能手動加減；其他都和一般群組一樣：可以擁有存放區、佔用伺服器與 GPU。新伺服器第一次回報時由它佔用伺服器與所有 GPU；不指定的話，新伺服器要有人分配才能登入',
+        'Everybody of the team is a member of this project group (new users too), and nobody is added or taken out by hand; otherwise it is a group like any other: it may own volumes and hold servers and GPUs. A new server is its, with every GPU, when it first reports; with none named, nobody logs in to a new server until it is allocated') },
     { name: 'registration_mode', label: tr('自助註冊', 'Self-registration'), type: 'select', value: t.registration_mode,
       options: Object.entries(REG_MODE), hint: tr('需審核：申請進「註冊審核」頁；開放：送出就開通', 'Needs approval: applications go to the Registrations tab; open: accounts are created on submission') },
     { name: 'registration_code', label: tr('邀請碼', 'Invitation code'), value: t.registration_code ?? '', placeholder: tr('不需要', 'not required') },
@@ -1914,6 +1921,8 @@ async function teamSettings(t) {
       if (v.max_owned_groups !== t.max_owned_groups) patch.max_owned_groups = v.max_owned_groups;
       if (v.group_approval !== t.group_approval) patch.group_approval = v.group_approval;
       if (v.max_groups_per_user !== (t.max_groups_per_user ?? null)) patch.max_groups_per_user = v.max_groups_per_user;
+      const everyone = v.everyone_group ? Number(v.everyone_group) : null;
+      if (everyone !== (t.everyone_group ?? null)) patch.everyone_group = everyone;
       if (v.registration_mode !== t.registration_mode) patch.registration_mode = v.registration_mode;
       if (v.registration_code !== (t.registration_code ?? '')) patch.registration_code = v.registration_code || null;
       if (!Object.keys(patch).length) return toast(tr('沒有變更', 'No changes'));
@@ -2164,6 +2173,7 @@ async function projectPage({ g, d }) {
   const dl = 'dl-project-users';
   const badges = d ? [draftBadge(d)]
     : [isUserGroup ? badge('user group') : badge(tr('專案', 'project'), 'accent'), statusBadge(g),
+      t.everyone_group === g.id ? badge(tr('team-everyone：所有人', 'team-everyone: everybody'), 'ok') : null,
       owner ? badge(tr('你可以管理', 'you manage it'), 'accent') : manager ? badge(tr('你是 admin', 'you are admin'), 'accent') : null];
   const out = [
     h('datalist', { id: dl }, users.map((u) => h('option', { value: u.username }, u.full_name || ''))),
@@ -2174,7 +2184,7 @@ async function projectPage({ g, d }) {
   if (d) out.push(...draftNotices(d));
   const actions = d ? draftActions(d, t) : groupActions(g, t, admin);
   if (actions.length) out.push(h('div', { class: 'row' }, ...actions));
-  out.push(h('div', { class: 'grid2' }, projectSettings({ g, d, t, admin, owner }), projectMembers({ g, d, manager, dl })));
+  out.push(h('div', { class: 'grid2' }, projectSettings({ g, d, t, admin, owner }), projectMembers({ g, d, manager, dl, everyone: !!g && t.everyone_group === g.id })));
   if (g && !isUserGroup) {
     const memberEditor = (title, list, editable, path, sub) => panel(title, { sub },
       nameChips(list, editable, (next) => api('PUT', path, { users: next }), dl));
@@ -2323,11 +2333,12 @@ function projectSettings({ g, d, t, admin, owner }) {
     save ? makeForm({ columns: 1, fields, onSubmit: async (v) => { await save(v); toast(tr('已儲存', 'Saved')); await refresh(); } }) : null);
 }
 
-/** Who is in it: the owner first. A draft's members become the group's when it is made. */
-function projectMembers({ g, d, manager, dl }) {
+/** Who is in it: the owner first. A draft's members become the group's when it is made.
+ *  team-everyone's are everybody of the team, kept so by the portal (DESIGN §2.4). */
+function projectMembers({ g, d, manager, dl, everyone }) {
   const ownerName = (g || d).owner;
   const list = d ? [d.owner, ...d.members] : g.members;
-  const editable = d ? d.may.edit : manager;
+  const editable = d ? d.may.edit : manager && !everyone;
   const chips = h('div', { class: 'chips' }, list.length ? list.map((name) => {
     const fixed = d && name === d.owner;
     return h('span', { class: 'chip' + (editable && !fixed ? '' : ' static') }, name,
@@ -2341,6 +2352,12 @@ function projectMembers({ g, d, manager, dl }) {
       ? api('PUT', `/drafts/${d.id}/members`, { users: [...d.members, name] })
       : api('PUT', `/groups/${g.id}/members`, { users: [...g.members, name] })), tr(`已加入 ${name}`, `Added ${name}`)) }) : null;
   const n = list.length;
+  if (everyone) {
+    return panel(tr('成員', 'Members'), {
+      sub: tr(`team 裡每個人（${n} 人）：新的 user 自動加入，不能手動加減。在 team 設定裡指定哪個群組是 team-everyone。`,
+        `Everybody of the team (${n}): new users join on their own, and nobody is added or taken out by hand. The team's settings name which group is team-everyone.`),
+    }, h('details', null, h('summary', null, tr('列出所有人', 'List them all')), chips));
+  }
   return panel(tr('成員', 'Members'), {
     sub: d ? tr(`${n} 人；建立後成為節點上這個群組的成員`, `${n} ${n === 1 ? 'member' : 'members'}; members of the group on the nodes once it is made`)
       : tr(`${n} 人；節點上這個群組的成員`, `${n} ${n === 1 ? 'member' : 'members'}; members of this group on the nodes`),
@@ -4199,10 +4216,11 @@ async function myIdentitiesPanel() {
 
 const GPU_STATE = { pending: [tr('等待審核', 'pending'), 'warn'], scheduled: [tr('已排定', 'scheduled'), 'accent'], active: [tr('使用中', 'active'), 'ok'],
   ended: [tr('已結束', 'ended'), ''], rejected: [tr('未通過', 'rejected'), 'danger'], withdrawn: [tr('已撤回', 'withdrawn'), ''], released: [tr('已釋出', 'released'), ''] };
-/** Who holds a claim: team-everyone, a project, a person's own group, or a project the viewer may not see. */
+/** Who holds a claim: a group (a project, a person's own group, or team-everyone, marked
+ *  `everyone`), or a project the viewer may not see. */
 const holderName = (hd) => !hd || hd.kind === 'hidden' ? tr('其他專案', 'another project')
-  : hd.kind === 'everyone' ? 'team-everyone' : hd.personal ? tr(`個人：${hd.label}`, `personal: ${hd.label}`) : hd.label;
-const holderHref = (hd, teamId) => !hd ? null : hd.kind === 'everyone' ? `#/teams/${teamId}/gpus` : hd.kind === 'group' ? `#/groups/${hd.id}` : null;
+  : hd.personal ? tr(`個人：${hd.label}`, `personal: ${hd.label}`) : hd.label;
+const holderHref = (hd) => (hd && hd.kind === 'group' ? `#/groups/${hd.id}` : null);
 const sameHolder = (a, b) => a.kind === b.kind && (a.kind !== 'group' || a.id === b.id);
 /** A claim with no GPUs is for logging in only. */
 const gpuWhat = (gpus) => gpus.length ? `GPU ${gpus.map((g) => g.index ?? g).join(', ')}` : tr('只登入', 'log in only');
@@ -4302,7 +4320,7 @@ function gpuTimeline(node, sched, teamId) {
       let lane = lanes.findIndex((end) => end <= from);
       if (lane < 0) { lane = lanes.length; lanes.push(to); } else lanes[lane] = to;
       const name = holderName(r.holder);
-      return h('a', { class: 'tl-bar' + (r.state === 'pending' ? ' pending' : '') + (r.holder.kind === 'everyone' ? ' everyone' : ''), href: holderHref(r.holder, teamId),
+      return h('a', { class: 'tl-bar' + (r.state === 'pending' ? ' pending' : '') + (r.holder.everyone ? ' everyone' : ''), href: holderHref(r.holder, teamId),
         vars: { '--l': pct(from), '--w': `${Math.max(0.8, ((to - from) / span) * 100)}%`, '--lane': lane },
         title: `${name} · ${gpuWhen(r)}${r.state === 'pending' ? ' · ' + tr('等待審核', 'pending') : ''}` }, name);
     });
@@ -4385,9 +4403,9 @@ function serverPanel(n, sched, { t, defaultIdentity, idents, orgAdminHere, appro
 
   const card = (g) => {
     const on = holdingNow.filter((x) => x.gpus.some((y) => y.id === g.id));
-    const projects = on.filter((x) => x.holder.kind !== 'everyone');
-    const shared = on.some((x) => x.holder.kind === 'everyone');
-    const next = sched.requests.filter((x) => x.holder.kind !== 'everyone' && x.start_at > now && x.gpus.some((y) => y.id === g.id))
+    const projects = on.filter((x) => !x.holder.everyone);
+    const shared = on.some((x) => x.holder.everyone);
+    const next = sched.requests.filter((x) => !x.holder.everyone && x.start_at > now && x.gpus.some((y) => y.id === g.id))
       .sort((a, b) => a.start_at - b.start_at)[0];
     const mine = you && you.gpus.includes(g.uuid);
     const open = projects.map((x) => holderHref(x.holder, t.id)).find(Boolean);
@@ -4442,7 +4460,7 @@ async function pageGpuAsk(teamId) {
   const pre = { node: n ? n.id : null, gpus: picked.map((g) => g.id) };
   const ask = `${pre.node || ''}:${pre.gpus.join(',')}`;
   const role = (g) => (me.owner_of.includes(g.id) ? 'owner' : me.admin_of.includes(g.id) ? 'admin' : me.member_of.includes(g.id) ? 'member' : null);
-  const live = groups.filter((g) => !GROUP_STATUS[g.status]);
+  const live = groups.filter((g) => !GROUP_STATUS[g.status] && g.id !== t.everyone_group);
   // Myself first, then the projects I may ask for, then those I am only in.
   const mine = live.filter((g) => role(g)).sort((a, b) => (b.kind === 'user') - (a.kind === 'user')
     || (role(a) === 'member') - (role(b) === 'member') || groupLabel(a).localeCompare(groupLabel(b)));
@@ -4465,7 +4483,7 @@ async function pageGpuAsk(teamId) {
     approver ? panel(tr('審核者另外可以', 'Whoever approves may also'), null,
       h('div', { class: 'row' },
         otherSel ? [otherSel, h('button', { type: 'button', onclick: () => go(`/groups/${otherSel.value}?ask=${ask}`) }, tr('分配給這個專案', 'Allocate to this project'))] : null,
-        h('button', { type: 'button', onclick: () => gpuAskDialog({ everyone: true }, t, true, pre) }, tr('分配給大家共用（team-everyone）', 'Give it to everybody (team-everyone)')))) : null);
+        t.everyone_group ? h('button', { type: 'button', onclick: () => go(`/groups/${t.everyone_group}?ask=${ask}`) }, tr('分配給大家共用（team-everyone）', 'Give it to everybody (team-everyone)')) : null)) : null);
 }
 
 /** A project's or a person's claims, and asking for more (or allocating, for whoever approves). */
@@ -4474,27 +4492,29 @@ async function groupGpuPanel(g, t, manager) {
   if (!list) return null;
   const approver = can(t, 'gpus.approve');
   const personal = g.kind === 'user';
+  const everyone = t.everyone_group === g.id;
   // Whoever approves gives at once instead of asking themselves (DESIGN §11.2).
   const ask = approver ? h('button', { class: 'primary', type: 'button', onclick: () => gpuAskDialog({ group: g }, t, true) }, tr('分配', 'Allocate'))
     : manager ? h('button', { class: 'primary', type: 'button', onclick: () => gpuAskDialog({ group: g }, t, false) }, tr('申請', 'Ask')) : null;
   if (!list.length && !ask) return null;
   return panel(tr('伺服器與 GPU', 'Servers and GPUs'), { flush: true, actions: ask,
     sub: personal ? tr(`${g.name} 個人的佔用：登入與 GPU 只給這個人`, `${g.name}'s own claims: logging in and GPUs for this person alone`)
+      : everyone ? tr('大家共用的佔用：使用中時 team 裡符合身分的每個人都能登入、拿得到 GPU', 'What everybody shares: while active, everybody of the team whose identities fit logs in and gets the GPUs')
       : tr('專案的佔用：使用中時專案裡符合身分的成員都能登入、拿得到 GPU', 'The project\'s claims: while active, every member whose identities fit logs in and gets the GPUs') },
     table([tr('伺服器與 GPU', 'Server and GPUs'), tr('時段', 'Time'), tr('狀態', 'State'), tr('用途', 'Purpose'), ''],
       claimRows(list, { manager, approver, showHolder: false, teamId: t.id }), tr('還沒有佔用。', 'No claims yet.')));
 }
 
 /** Asking for a node and GPUs; with `allocate`, giving them at once, with no end if left empty.
- *  `to` is `{group}` or `{everyone: true}`. What it would overlap shows as it is filled in. */
+ *  `to` is `{group}`. What it would overlap shows as it is filled in. */
 async function gpuAskDialog(to, t, allocate, pre = {}) {
   const r = await api('GET', `/teams/${t.id}/nodes`);
   const nodes = r.nodes;
   if (!nodes.length) return toast(tr('沒有你看得到的伺服器', 'There is no server you may see'), 'error');
   const first = nodes.find((n) => n.id === pre.node) || nodes.find((n) => n.gpus.some((g) => g.present)) || nodes[0];
   const ticked = new Set(pre.gpus || []);
-  const me_ = to.everyone ? { kind: 'everyone' } : { kind: 'group', id: to.group.id };
-  const name = to.everyone ? 'team-everyone' : groupLabel(to.group);
+  const me_ = { kind: 'group', id: to.group.id };
+  const name = groupLabel(to.group);
   const now = Math.ceil(Date.now() / 1000 / 600) * 600;
   const nodeSel = h('select', { name: 'node' }, nodes.map((n) => h('option', { value: n.id, selected: n.id === first.id }, n.hostname)));
   const boxes = h('div', { class: 'chips' });
@@ -4555,7 +4575,7 @@ async function gpuAskDialog(to, t, allocate, pre = {}) {
     cancel: h('button', { type: 'button', onclick: () => dlg.close() }, tr('取消', 'Cancel')),
     onSubmit: async (v, f) => {
       const gpus = [...f.querySelectorAll('input[name=gpu]:checked')].map((x) => Number(x.value));
-      const res = await api('POST', to.everyone ? `/teams/${t.id}/everyone/gpu-requests` : `/groups/${to.group.id}/gpu-requests`, {
+      const res = await api('POST', `/groups/${to.group.id}/gpu-requests`, {
         node: Number(nodeSel.value), gpus, start_at: fromLocal(v.start), end_at: v.end ? fromLocal(v.end) : null, purpose: v.purpose, allocate,
       });
       dlg.close();

@@ -77,7 +77,7 @@ fn placeholders(n: usize) -> String {
 
 const TEAM: &str = "id, org_id, name, serial, home_pattern, default_shell, registration_mode, registration_code, \
                     max_owned_groups, max_groups_per_user, group_approval, home_nfs, home_skel, home_mode, \
-                    project_notes, gpu_max_days, gpu_auto_gpus, gpu_auto_days";
+                    project_notes, gpu_max_days, gpu_auto_gpus, gpu_auto_days, everyone_group_id";
 
 fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
     let mode: String = r.get(6)?;
@@ -107,6 +107,7 @@ fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
             (Some(g), Some(d)) => Some((g, d)),
             _ => None,
         },
+        everyone_group: r.get::<_, Option<i64>>(18)?.map(GroupId),
     })
 }
 
@@ -585,7 +586,7 @@ impl Store for SqliteStore<'_> {
             "UPDATE teams SET name = ?2, home_pattern = ?3, default_shell = ?4, registration_mode = ?5, \
              registration_code = ?6, max_owned_groups = ?7, max_groups_per_user = ?8, group_approval = ?9, \
              home_nfs = ?10, home_skel = ?11, home_mode = ?12, project_notes = ?13, gpu_max_days = ?14, \
-             gpu_auto_gpus = ?15, gpu_auto_days = ?16 WHERE id = ?1",
+             gpu_auto_gpus = ?15, gpu_auto_days = ?16, everyone_group_id = ?17 WHERE id = ?1",
             params![
                 t.id.0,
                 t.name,
@@ -602,7 +603,8 @@ impl Store for SqliteStore<'_> {
                 serde_json::to_string(&t.project_notes).unwrap_or_else(|_| "{}".into()),
                 t.gpu_max_days,
                 t.gpu_auto.map(|a| a.0),
-                t.gpu_auto.map(|a| a.1)
+                t.gpu_auto.map(|a| a.1),
+                t.everyone_group.map(|g| g.0)
             ],
             "team",
             t.id.0,
@@ -2466,7 +2468,7 @@ impl Store for SqliteStore<'_> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 r.team_id.0,
-                r.group.map(|g| g.0),
+                r.group.0,
                 r.node.0,
                 gpu_ids(&r.gpus),
                 r.start_at,
@@ -2545,16 +2547,6 @@ impl Store for SqliteStore<'_> {
                  AND told < 3 AND end_at <= ?1 ORDER BY end_at"
             ),
             [to],
-            gpu_request,
-        )
-    }
-    fn gpu_requests_of_everyone(&self, team: TeamId) -> Result<Vec<GpuRequest>> {
-        self.rows(
-            &format!(
-                "SELECT {GPU_REQUEST} FROM gpu_requests WHERE team_id = ?1 AND group_id IS NULL \
-                 ORDER BY start_at DESC, id DESC LIMIT 200"
-            ),
-            [team.0],
             gpu_request,
         )
     }
@@ -2699,7 +2691,7 @@ fn gpu_request(r: &Row<'_>) -> rusqlite::Result<GpuRequest> {
     Ok(GpuRequest {
         id: GpuRequestId(r.get(0)?),
         team_id: TeamId(r.get(1)?),
-        group: r.get::<_, Option<i64>>(2)?.map(GroupId),
+        group: GroupId(r.get(2)?),
         node: NodeId(r.get(3)?),
         gpus: gpus.into_iter().map(GpuId).collect(),
         start_at: r.get(5)?,

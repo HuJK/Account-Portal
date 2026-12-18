@@ -366,10 +366,6 @@ fn management() -> Router<AppRef> {
             "/groups/{group}/gpu-requests",
             get(access::group_requests).post(access::group_request),
         )
-        .route(
-            "/teams/{team}/everyone/gpu-requests",
-            get(access::everyone_requests).post(access::everyone_request),
-        )
         .route("/gpu-requests/{request}/extend", post(access::extend))
         .route("/gpu-requests/{request}/approve", post(access::gpu_approve))
         .route("/gpu-requests/{request}/reject", post(access::gpu_reject))

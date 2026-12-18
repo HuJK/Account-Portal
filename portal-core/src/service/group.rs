@@ -459,6 +459,9 @@ impl GroupService {
     pub fn set_members(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, usernames: &[String]) -> Result<GroupDetail> {
         let (group, team, scope) = Self::load(cx, id)?;
         authorize(actor, Action::EditMembers { scope, group: id })?;
+        if team.everyone_group == Some(id) {
+            return invalid("team-everyone has everybody of the team in it; nobody is added or taken out by hand");
+        }
         let users = Self::resolve(cx, team.id, usernames)?;
         let before = cx.store.group_members(id)?;
         if let Some(limit) = team.max_groups_per_user {
@@ -546,6 +549,9 @@ impl GroupService {
         authorize(actor, Action::ManageGroups(scope))?;
         if matches!(group.kind, GroupKind::User { .. }) {
             return invalid("a user group goes away with its user");
+        }
+        if team.everyone_group == Some(id) {
+            return conflict("this is the team's team-everyone: name another group in the team's settings first");
         }
         // Archived ones do not block: their records stay and lose the group.
         let volumes = cx.store.volumes_of_group(id)?;

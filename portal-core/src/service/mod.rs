@@ -29,7 +29,7 @@ mod volume;
 pub use account::{AccountService, NewAccount};
 pub use auth::{AuthService, Login, SESSION_TTL};
 pub use draft::{Abilities, DraftPatch, DraftService, DraftView, NewDraft, PlannedVolume, Problem};
-pub use gpu::{GpuService, GpuView, Holder, HolderView, NewGpuRequest, NodeView, Overlap, RequestView};
+pub use gpu::{GpuService, GpuView, HolderView, NewGpuRequest, NodeView, Overlap, RequestView};
 pub use group::{GroupDetail, GroupPatch, GroupService, NewGroup, DEFAULT_GROUP_QUOTA, DEFAULT_USER_GROUP_QUOTA};
 pub use home::HomeService;
 pub use identity::{IdentityPatch, IdentityService, IdentityView, MyIdentities, NewIdentity};

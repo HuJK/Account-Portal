@@ -69,7 +69,7 @@ impl SyncService {
                 rules.host_groups = Some(own);
             }
             // Who may log in (§11.1): whoever a live claim on the node covers, and of them
-            // only the members of the node's identity. team-everyone with no identity: anybody.
+            // only the members of the node's identity.
             let claimed = super::gpu::logins(store, &node, now)?;
             let identity = node.identity.filter(|i| Some(*i) != default);
             if let Some(i) = identity {
@@ -88,16 +88,16 @@ impl SyncService {
                     slot.insert(names);
                 }
             }
-            if claimed.is_some() || identity.is_some() {
-                let held = identity.and_then(|i| members_of.get(&i));
-                rules.only = Some(
-                    users
-                        .iter()
-                        .filter(|u| claimed.as_ref().is_none_or(|c| c.contains(&u.id)))
-                        .map(|u| u.username.as_str().to_string())
-                        .filter(|name| held.is_none_or(|h| h.contains(name)))
-                        .collect(),
-                );
+            let held = identity.and_then(|i| members_of.get(&i));
+            let only: Vec<String> = users
+                .iter()
+                .filter(|u| claimed.contains(&u.id))
+                .map(|u| u.username.as_str().to_string())
+                .filter(|name| held.is_none_or(|h| h.contains(name)))
+                .collect();
+            // Everybody (team-everyone holds it, say): no list to send.
+            if only.len() < users.len() {
+                rules.only = Some(only);
             }
             if rules != MachineRules::default() {
                 machines.insert(node.hostname.clone(), rules);

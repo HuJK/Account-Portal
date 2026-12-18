@@ -73,6 +73,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0026_gpu_service_gone.sql"),
     ),
     ("0027_claims", include_str!("../migrations/0027_claims.sql")),
+    (
+        "0028_team_everyone",
+        include_str!("../migrations/0028_team_everyone.sql"),
+    ),
 ];
 
 /// Read connections kept around; more are opened on demand and dropped afterwards.
@@ -312,6 +316,80 @@ mod tests {
             one::<i64>(&conn, "SELECT count(*) FROM group_members WHERE group_id = 12"),
             1
         );
+    }
+
+    /// DESIGN §2.4 (v0.31): the group a team names as team-everyone has everybody of the
+    /// team in it, and keeps them while they are in the team; every claim has a group.
+    #[test]
+    fn team_everyone_has_everybody() {
+        let conn = db();
+        conn.execute_batch(
+            "INSERT INTO teams (id, org_id, name) VALUES (2, 1, 'quiet');
+             INSERT INTO team_ranges (team_id, kind, lo, hi) VALUES (2, 'uid', 7000, 7999), (2, 'gid', 8500, 8599);
+             INSERT INTO users (id, team_id, username, uid, gid) VALUES (2, 1, 'bob', 5002, 5002), (3, 2, 'carol', 7001, 7001);
+             INSERT INTO groups (id, team_id, name, gid, kind) VALUES (10, 1, 'everyone', 6500, 'normal'),
+                                                                      (11, 1, 'asr', 6501, 'normal'),
+                                                                      (12, 2, 'quiet-all', 8500, 'normal');
+             INSERT INTO group_members (group_id, user_id) VALUES (11, 1);",
+        )
+        .unwrap();
+        let members = |g: i64| {
+            one::<String>(
+                &conn,
+                &format!("SELECT group_concat(user_id) FROM group_members WHERE group_id = {g}"),
+            )
+        };
+
+        // only a project group of the team
+        assert!(err(&conn, "UPDATE teams SET everyone_group_id = 1 WHERE id = 1").contains("project group"));
+        assert!(err(&conn, "UPDATE teams SET everyone_group_id = 12 WHERE id = 1").contains("project group"));
+        // naming it puts everybody in; a user made later joins
+        let serial = one::<i64>(&conn, "SELECT serial FROM teams WHERE id = 1");
+        conn.execute_batch("UPDATE teams SET everyone_group_id = 10 WHERE id = 1;")
+            .unwrap();
+        assert_eq!(members(10), "1,2");
+        assert!(one::<i64>(&conn, "SELECT serial FROM teams WHERE id = 1") > serial);
+        conn.execute_batch("INSERT INTO users (id, team_id, username, uid, gid) VALUES (4, 1, 'dave', 5004, 5004);")
+            .unwrap();
+        assert_eq!(members(10), "1,2,4");
+        assert_eq!(
+            one::<i64>(&conn, "SELECT count(*) FROM group_members WHERE user_id = 3"),
+            0
+        );
+
+        // nobody is taken out while in the team; deleting the user is fine
+        assert!(err(&conn, "DELETE FROM group_members WHERE group_id = 10 AND user_id = 1").contains("team-everyone"));
+        conn.execute_batch("DELETE FROM users WHERE id = 4;").unwrap();
+        assert_eq!(members(10), "1,2");
+
+        // naming another: the one before is an ordinary group again, with whoever was in it
+        conn.execute_batch("UPDATE teams SET everyone_group_id = 11 WHERE id = 1;")
+            .unwrap();
+        assert_eq!(members(11), "1,2");
+        conn.execute_batch("DELETE FROM group_members WHERE group_id = 10 AND user_id = 1;")
+            .unwrap();
+        // deleting the group that is named lets go of it
+        conn.execute_batch("DELETE FROM groups WHERE id = 11;").unwrap();
+        assert_eq!(
+            one::<Option<i64>>(&conn, "SELECT everyone_group_id FROM teams WHERE id = 1"),
+            None
+        );
+        // and deleting a team that names one is fine
+        conn.execute_batch("UPDATE teams SET everyone_group_id = 12 WHERE id = 2; DELETE FROM teams WHERE id = 2;")
+            .unwrap();
+
+        // every claim has a group
+        conn.execute_batch(
+            "INSERT INTO machine_tokens (id, team_id, name, token_hash) VALUES (1, 1, 'n1', x'01');
+             INSERT INTO nodes (id, team_id, token_id, hostname) VALUES (1, 1, 1, 'deep01');",
+        )
+        .unwrap();
+        assert!(err(
+            &conn,
+            "INSERT INTO gpu_requests (team_id, group_id, node_id, gpus, start_at, end_at, status, created_at)
+             VALUES (1, NULL, 1, '[]', 1, 2, 'approved', 1)"
+        )
+        .contains("NOT NULL"));
     }
 
     /// DESIGN §10.3: the default templates open one level for everybody's own volumes.
