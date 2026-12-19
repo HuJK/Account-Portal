@@ -6,9 +6,12 @@
 //! does not list and containers (they have rules of their own) are left alone.
 //!
 //! The kernel checks the rules when a device is opened. So more GPUs are there at once, and
-//! fewer stop new opens at once; five minutes after a GPU was taken away (time to save a
-//! checkpoint, the user's terminals are told) the user's processes that still hold it are
-//! stopped. Processes that held a GPU before the agent first set rules keep running.
+//! fewer stop new opens at once. What was opened before stays open, so every round also looks
+//! at what the users' processes use: a GPU the user does not have now (taken away, or used
+//! since before there were rules) is stopped five minutes after the agent first sees it (time
+//! to save a checkpoint; the user's terminals are told). A CUDA program keeps every GPU it
+//! could see open, whichever it computes on; so what a process holds open only says where to
+//! look, and what it uses is what `nvidia-smi` lists it on.
 //!
 //! CUDA numbers the GPUs a process may open from 0, as in a container; `CUDA_VISIBLE_DEVICES`
 //! picks among those, by that number or by UUID, and cannot reach the others.
@@ -28,7 +31,7 @@ use crate::state;
 const STATE_FILE: &str = "host-gpus.json";
 /// The drop-in the agent owns in each unit's `.d` directory.
 pub const DROP_IN: &str = "50-portal-gpu.conf";
-/// From a GPU taken away to stopping what still holds it.
+/// From seeing a GPU used by a user who does not have it to stopping what uses it.
 pub const GRACE: i64 = 300;
 /// From SIGTERM to SIGKILL.
 const TERM_PATIENCE: Duration = Duration::from_secs(10);
@@ -44,9 +47,7 @@ fn log(msg: impl AsRef<str>) {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct State {
-    /// What each user may open now, by GPU UUID.
-    users: BTreeMap<String, BTreeSet<String>>,
-    /// GPUs taken away, and when what still holds them is stopped.
+    /// GPUs used by users who do not have them, and when what uses them is stopped.
     pending: Vec<Pending>,
 }
 
@@ -215,72 +216,100 @@ fn write_dropins(systemd: &Path, want: &BTreeMap<String, String>) -> Result<bool
     Ok(changed)
 }
 
-/// What changed from `old` to `new`: GPUs taken away from each user, which start the grace
-/// period; GPUs given back, which end it. Due entries are what to stop now.
-fn schedule(old: &State, new_users: &BTreeMap<String, BTreeSet<String>>, now: i64) -> (State, Vec<Pending>) {
+/// Keeps the grace period of each GPU still used by a user who does not have it, and starts
+/// one for each seen for the first time; a GPU no longer used, or given back, ends it. Due
+/// entries are what to stop now; they stay until nothing uses the GPU.
+fn schedule(old: &State, wrong: &BTreeSet<(String, String)>, now: i64) -> (State, Vec<Pending>) {
     let mut pending: Vec<Pending> = old
         .pending
         .iter()
-        .filter(|p| !new_users.get(&p.user).is_some_and(|g| g.contains(&p.uuid)))
+        .filter(|p| wrong.contains(&(p.user.clone(), p.uuid.clone())))
         .cloned()
         .collect();
-    for (user, had) in &old.users {
-        let has = new_users.get(user);
-        for uuid in had {
-            let taken = !has.is_some_and(|g| g.contains(uuid));
-            if taken && !pending.iter().any(|p| &p.user == user && &p.uuid == uuid) {
-                pending.push(Pending {
-                    user: user.clone(),
-                    uuid: uuid.clone(),
-                    at: now + GRACE,
-                });
-            }
+    for (user, uuid) in wrong {
+        if !pending.iter().any(|p| &p.user == user && &p.uuid == uuid) {
+            pending.push(Pending {
+                user: user.clone(),
+                uuid: uuid.clone(),
+                at: now + GRACE,
+            });
         }
     }
-    let (due, later): (Vec<Pending>, Vec<Pending>) = pending.into_iter().partition(|p| p.at <= now);
-    (
-        State {
-            users: new_users.clone(),
-            pending: later,
-        },
-        due,
-    )
+    let due = pending.iter().filter(|p| p.at <= now).cloned().collect();
+    (State { pending }, due)
 }
 
-/// Processes of `uid` outside containers (its slice, or the host's JupyterHub) that hold one
-/// of `minors` open.
-fn holders(proc: &Path, uid: u32, minors: &BTreeSet<u32>) -> Vec<i32> {
-    let devices: BTreeSet<String> = minors.iter().map(|m| format!("/dev/nvidia{m}")).collect();
-    let slice = format!("/user.slice/user-{uid}.slice/");
+/// A process outside containers (in its user's slice, or the host's JupyterHub) that holds
+/// GPUs open.
+#[derive(Debug, PartialEq)]
+struct Holder {
+    pid: i32,
+    uid: u32,
+    /// Device minors.
+    gpus: BTreeSet<u32>,
+}
+
+/// The processes of `uids` that hold one of `minors` open outside containers.
+fn holders(proc: &Path, uids: &BTreeSet<u32>, minors: &BTreeSet<u32>) -> Vec<Holder> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(proc).into_iter().flatten().flatten() {
         let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else {
             continue;
         };
         let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
-        let real = status
+        let Some(uid) = status
             .lines()
             .find_map(|l| l.strip_prefix("Uid:"))
             .and_then(|v| v.split_whitespace().next())
-            .and_then(|v| v.parse::<u32>().ok());
-        if real != Some(uid) {
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|u| uids.contains(u))
+        else {
             continue;
-        }
+        };
         let cgroup = std::fs::read_to_string(e.path().join("cgroup")).unwrap_or_default();
-        if !cgroup.contains(&slice) && !cgroup.contains(&format!("/{JUPYTERHUB}")) {
+        if !cgroup.contains(&format!("/user.slice/user-{uid}.slice/")) && !cgroup.contains(&format!("/{JUPYTERHUB}")) {
             continue;
         }
-        let holds = std::fs::read_dir(e.path().join("fd"))
+        let gpus: BTreeSet<u32> = std::fs::read_dir(e.path().join("fd"))
             .into_iter()
             .flatten()
             .flatten()
-            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|t| devices.contains(&t.display().to_string())));
-        if holds {
-            out.push(pid);
+            .filter_map(|fd| {
+                let target = std::fs::read_link(fd.path()).ok()?;
+                target.to_str()?.strip_prefix("/dev/nvidia")?.parse::<u32>().ok()
+            })
+            .filter(|m| minors.contains(m))
+            .collect();
+        if !gpus.is_empty() {
+            out.push(Holder { pid, uid, gpus });
         }
     }
-    out.sort();
+    out.sort_by_key(|h| h.pid);
     out
+}
+
+/// The GPUs (UUIDs) each process has a CUDA context on.
+type Contexts = BTreeMap<i32, BTreeSet<String>>;
+
+/// `nvidia-smi --query-compute-apps=pid,gpu_uuid --format=csv,noheader` lines.
+fn parse_contexts(text: &str) -> Contexts {
+    let mut out = Contexts::new();
+    for line in text.lines() {
+        if let Some((pid, uuid)) = line.split_once(',') {
+            if let Ok(pid) = pid.trim().parse() {
+                out.entry(pid).or_default().insert(uuid.trim().to_string());
+            }
+        }
+    }
+    out
+}
+
+/// What `nvidia-smi` lists; `None` when it failed.
+fn contexts() -> Option<Contexts> {
+    match crate::access::smi(&["--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader"]) {
+        crate::access::Smi::Out(text) => Some(parse_contexts(&text)),
+        _ => None,
+    }
 }
 
 /// Tells the user's terminals.
@@ -340,10 +369,67 @@ fn reload() -> Result<()> {
     Ok(())
 }
 
-/// One round: the rules for what the plan gives everybody at `now`, and stopping what still
-/// holds a GPU taken away when its grace period is over. `reload` makes systemd read the
-/// drop-ins again (`systemctl daemon-reload`), which applies them to running sessions too.
-fn round(config: &Config, plan: &AccessPlan, now: i64, reload: &dyn Fn() -> Result<()>, kill: bool) -> Result<()> {
+/// GPU used by a user who does not have it → the processes that use it.
+type Misuse = BTreeMap<(String, String), Vec<i32>>;
+
+/// What the users' processes use outside containers that `users` (what the plan gives each
+/// now) does not have: taken away, or used since before there were rules. Only the plan's
+/// GPUs, and only the users the rules are for. `None` when `nvidia-smi` failed.
+fn misuse(
+    proc: &Path,
+    plan: &AccessPlan,
+    users: &BTreeMap<String, BTreeSet<String>>,
+    uids: &BTreeMap<String, u32>,
+    minors: &BTreeMap<String, u32>,
+    contexts: &dyn Fn() -> Option<Contexts>,
+) -> Option<Misuse> {
+    let uuid_of: BTreeMap<u32, &str> = plan
+        .gpus
+        .iter()
+        .filter_map(|g| Some((*minors.get(&g.uuid)?, g.uuid.as_str())))
+        .collect();
+    let user_of: BTreeMap<u32, &str> = users
+        .keys()
+        .filter_map(|u| Some((*uids.get(u).filter(|&&id| id >= MIN_UID)?, u.as_str())))
+        .collect();
+    let lacks = |uid: u32, uuid: &str| !users[user_of[&uid]].contains(uuid);
+    let suspects: Vec<Holder> = holders(
+        proc,
+        &user_of.keys().copied().collect(),
+        &uuid_of.keys().copied().collect(),
+    )
+    .into_iter()
+    .filter(|h| h.gpus.iter().any(|m| lacks(h.uid, uuid_of[m])))
+    .collect();
+    let mut out = Misuse::new();
+    if suspects.is_empty() {
+        return Some(out);
+    }
+    let using = contexts()?;
+    for h in &suspects {
+        for uuid in using.get(&h.pid).into_iter().flatten() {
+            if uuid_of.values().any(|u| u == uuid) && lacks(h.uid, uuid) {
+                out.entry((user_of[&h.uid].to_string(), uuid.clone()))
+                    .or_default()
+                    .push(h.pid);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// One round: the rules for what the plan gives everybody at `now`, and stopping what uses a
+/// GPU its user does not have when its grace period is over. `reload` makes systemd read the
+/// drop-ins again (`systemctl daemon-reload`), which applies them to running sessions too;
+/// `contexts` asks `nvidia-smi`, only when a process holds open a GPU its user does not have.
+fn round(
+    config: &Config,
+    plan: &AccessPlan,
+    now: i64,
+    reload: &dyn Fn() -> Result<()>,
+    contexts: &dyn Fn() -> Option<Contexts>,
+    kill: bool,
+) -> Result<()> {
     let p = &config.paths;
     let dir = &p.state;
     let old: Option<State> = state::load_cache(dir, STATE_FILE).and_then(|b| serde_json::from_slice(&b).ok());
@@ -369,55 +455,55 @@ fn round(config: &Config, plan: &AccessPlan, now: i64, reload: &dyn Fn() -> Resu
         reload()?;
         log("host GPUs: rules updated");
     }
-    // The first round only records: what held a GPU before there were rules keeps running.
-    let Some(old) = old else {
-        let first = State {
-            users,
-            pending: Vec::new(),
-        };
-        return state::save_cache(dir, STATE_FILE, &serde_json::to_vec(&first)?);
+
+    let Some(wrong) = misuse(&p.proc, plan, &users, &uids, &minors, contexts) else {
+        // Without nvidia-smi's answer nothing is known this round: start nothing, stop nothing.
+        return Ok(());
     };
-    let (next, due) = schedule(&old, &users, now);
-    for p_new in next.pending.iter().filter(|x| !old.pending.contains(x)) {
-        if let Some(&uid) = uids.get(&p_new.user) {
-            let when = indexes(plan, &BTreeSet::from([p_new.uuid.clone()]));
-            tell(
-                &p.dev,
-                uid,
-                &format!(
-                    "GPU {when} on this server is no longer yours. Programs still using it outside \
-                     containers will be stopped in {} minutes: save your work.",
-                    GRACE / 60
-                ),
-            );
+    let old = old.unwrap_or_default();
+    let (next, due) = schedule(&old, &wrong.keys().cloned().collect(), now);
+
+    let by_user = |list: &mut dyn Iterator<Item = &Pending>| {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for x in list {
+            out.entry(x.user.clone()).or_default().insert(x.uuid.clone());
         }
-    }
-    let mut by_user: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-    for d in &due {
-        by_user.entry(&d.user).or_default().insert(d.uuid.clone());
-    }
-    for (user, uuids) in by_user {
-        let Some(&uid) = uids.get(user) else { continue };
-        let gone: BTreeSet<u32> = uuids.iter().filter_map(|u| minors.get(u).copied()).collect();
-        let pids = holders(&p.proc, uid, &gone);
-        if pids.is_empty() {
-            continue;
-        }
+        out
+    };
+    for (user, uuids) in by_user(&mut next.pending.iter().filter(|x| !old.pending.contains(x))) {
+        let gpus = indexes(plan, &uuids);
         log(format!(
-            "host GPUs: stopping {} process(es) of {user} that still hold GPU {}",
-            pids.len(),
-            indexes(plan, &uuids)
+            "host GPUs: {user} uses GPU {gpus} without having it; stopping in {} minutes",
+            GRACE / 60
         ));
         tell(
             &p.dev,
-            uid,
+            uids[&user],
             &format!(
-                "stopping programs that still use GPU {} outside containers.",
-                indexes(plan, &uuids)
+                "GPU {gpus} on this server is not yours now (no plan gives it to you). Programs \
+                 using it outside containers will be stopped in {} minutes: save your work.",
+                GRACE / 60
             ),
         );
+    }
+    for (user, uuids) in by_user(&mut due.iter()) {
+        let pids: BTreeSet<i32> = wrong
+            .iter()
+            .filter(|((u, g), _)| *u == user && uuids.contains(g))
+            .flat_map(|(_, pids)| pids.iter().copied())
+            .collect();
+        let gpus = indexes(plan, &uuids);
+        log(format!(
+            "host GPUs: stopping {} process(es) of {user} that still use GPU {gpus}",
+            pids.len()
+        ));
+        tell(
+            &p.dev,
+            uids[&user],
+            &format!("stopping programs that still use GPU {gpus} outside containers."),
+        );
         if kill {
-            stop(&p.proc, &pids);
+            stop(&p.proc, &pids.into_iter().collect::<Vec<_>>());
         }
     }
     if next != old {
@@ -426,9 +512,51 @@ fn round(config: &Config, plan: &AccessPlan, now: i64, reload: &dyn Fn() -> Resu
     Ok(())
 }
 
+/// `portal-agent host-gpus`: what the users' processes use outside containers that the plans
+/// do not give them now, as the next round sees it. Changes nothing.
+pub fn show(config: &Config) -> Result<()> {
+    let plan = crate::access::cached_plan(config).context("no access plan here yet: run `portal-agent sync` first")?;
+    let p = &config.paths;
+    if !config.host_gpus {
+        println!("host_gpus = false: GPUs outside containers are not limited here");
+    }
+    let minors = minors(&p.proc);
+    if plan.gpus.is_empty() || minors.is_empty() {
+        println!("no GPUs here");
+        return Ok(());
+    }
+    let now = crate::access::now();
+    let users = allowed(&plan, now);
+    let found = misuse(&p.proc, &plan, &users, &uids(&p.etc), &minors, &contexts).context("nvidia-smi failed")?;
+    let pending = state::load_cache(&p.state, STATE_FILE)
+        .and_then(|b| serde_json::from_slice::<State>(&b).ok())
+        .unwrap_or_default()
+        .pending;
+    if found.is_empty() {
+        println!("nobody uses a GPU here that the plans do not give them");
+    }
+    let index = |uuid: &str| plan.gpus.iter().find(|g| g.uuid == uuid).map(|g| g.index);
+    let mut found: Vec<_> = found.into_iter().collect();
+    found.sort_by_key(|((user, uuid), _)| (user.clone(), index(uuid)));
+    for ((user, uuid), pids) in found {
+        let when = match pending.iter().find(|x| x.user == user && x.uuid == uuid) {
+            Some(x) if x.at > now => format!("stopped in {} s", x.at - now),
+            Some(_) => "being stopped".into(),
+            None => format!("stopped {} minutes after the agent sees it", GRACE / 60),
+        };
+        let pids: Vec<String> = pids.iter().map(i32::to_string).collect();
+        println!(
+            "{user}: GPU {} (process {}): {when}",
+            indexes(&plan, &BTreeSet::from([uuid])),
+            pids.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// Called after the GPU and mount files are written (`access::tick`).
 pub fn apply(config: &Config, plan: &AccessPlan, now: i64) -> Result<()> {
-    round(config, plan, now, &reload, true)
+    round(config, plan, now, &reload, &contexts, true)
 }
 
 #[cfg(test)]
@@ -539,9 +667,42 @@ mod tests {
         c
     }
 
+    /// A process in `proc` with files open.
+    fn process(proc: &Path, pid: i32, uid: u32, cgroup: &str, fds: &[&str]) {
+        let d = proc.join(pid.to_string());
+        std::fs::create_dir_all(d.join("fd")).unwrap();
+        std::fs::write(
+            d.join("status"),
+            format!("Name:\tpython\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+        std::fs::write(d.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
+        for (i, fd) in fds.iter().enumerate() {
+            std::os::unix::fs::symlink(fd, d.join(format!("fd/{}", i + 3))).unwrap();
+        }
+    }
+
+    /// nvidia-smi's answer, and how often it was asked.
+    struct Smi(std::cell::Cell<u32>, Option<&'static str>);
+
+    impl Smi {
+        fn ask(&self) -> Option<Contexts> {
+            self.0.set(self.0.get() + 1);
+            self.1.map(parse_contexts)
+        }
+    }
+
+    fn pending(c: &Config) -> Vec<Pending> {
+        state::load_cache(&c.paths.state, STATE_FILE)
+            .map(|b| serde_json::from_slice::<State>(&b).unwrap().pending)
+            .unwrap_or_default()
+    }
+
     fn rule(c: &Config, dir: &str) -> String {
         std::fs::read_to_string(c.paths.systemd.join(dir).join(DROP_IN)).unwrap_or_default()
     }
+
+    const BOB: &str = "/user.slice/user-5002.slice/session-3.scope";
 
     #[test]
     fn each_user_gets_the_gpus_of_the_plan() {
@@ -552,8 +713,18 @@ mod tests {
             reloads.set(reloads.get() + 1);
             Ok(())
         };
-        round(&c, &plan(), 150, &reload, false).unwrap();
+        // bob computes on GPU 1 while the plan gives it
+        process(&c.paths.proc, 40, 5002, BOB, &["/dev/nvidia0", "/dev/nvidia1"]);
+        let smi = Smi(Default::default(), Some("40, GPU-b\n"));
+        let round = |c: &Config, now| round(c, &plan(), now, &reload, &|| smi.ask(), false).unwrap();
+        round(&c, 150);
         assert_eq!(reloads.get(), 1);
+        assert!(pending(&c).is_empty());
+        assert_eq!(
+            smi.0.get(),
+            0,
+            "bob holds nothing outside the plan: nvidia-smi is not asked"
+        );
         assert!(
             rule(&c, "user-5001.slice.d").contains("/dev/nvidia0 rw")
                 && !rule(&c, "user-5001.slice.d").contains("/dev/nvidia1")
@@ -569,71 +740,133 @@ mod tests {
         assert!(rule(&c, "jupyterhub.service.d").contains("[Service]"));
         assert!(!c.paths.systemd.join("user-0.slice.d").exists(), "root is left alone");
         // nothing changed, nothing written
-        round(&c, &plan(), 160, &reload, false).unwrap();
+        round(&c, 160);
         assert_eq!(reloads.get(), 1);
         // bob's GPU 1 ends: the rule follows at once, and the grace period starts
-        round(&c, &plan(), 250, &reload, false).unwrap();
+        round(&c, 250);
         assert_eq!(reloads.get(), 2);
         assert!(!rule(&c, "user-5002.slice.d").contains("/dev/nvidia1"));
-        let s: State = serde_json::from_slice(&state::load_cache(&c.paths.state, STATE_FILE).unwrap()).unwrap();
-        assert_eq!(
-            s.pending,
-            [Pending {
-                user: "bob".into(),
-                uuid: "GPU-b".into(),
-                at: 250 + GRACE
-            }]
-        );
+        let waiting = [Pending {
+            user: "bob".into(),
+            uuid: "GPU-b".into(),
+            at: 250 + GRACE,
+        }];
+        assert_eq!(pending(&c), waiting);
+        // due, and kept until nothing uses it
+        round(&c, 250 + GRACE);
+        assert_eq!(pending(&c), waiting);
+        std::fs::remove_dir_all(c.paths.proc.join("40")).unwrap();
+        round(&c, 260 + GRACE);
+        assert!(pending(&c).is_empty());
         // off: the rules go
         let mut off = c.clone();
         off.host_gpus = false;
-        round(&off, &plan(), 260, &reload, false).unwrap();
+        round(&off, 260);
         assert!(!c.paths.systemd.join("user-5002.slice.d").exists());
         assert!(c.paths.systemd.join(JUPYTERHUB).exists(), "the unit itself stays");
     }
 
     #[test]
-    fn taken_away_waits_given_back_cancels() {
-        let users = |b: &[&str]| -> BTreeMap<String, BTreeSet<String>> {
-            BTreeMap::from([("bob".to_string(), b.iter().map(|s| s.to_string()).collect())])
+    fn used_since_before_the_rules_is_stopped_too() {
+        let tmp = Tmp::new("hostgpu-before");
+        let c = machine(&tmp);
+        let all = ["/dev/nvidia0", "/dev/nvidia1"];
+        // Both started before there were rules, so both hold every GPU open. carol has no GPU
+        // and computes on GPU 0; alice has GPU 0 and computes on it, which is hers.
+        process(
+            &c.paths.proc,
+            50,
+            5003,
+            "/user.slice/user-5003.slice/session-9.scope",
+            &all,
+        );
+        process(
+            &c.paths.proc,
+            51,
+            5001,
+            "/user.slice/user-5001.slice/session-2.scope",
+            &all,
+        );
+        // and a local account the portal does not list, which is left alone
+        std::fs::write(
+            c.paths.etc.join("passwd"),
+            std::fs::read_to_string(c.paths.etc.join("passwd")).unwrap() + "dave:x:5005:5005::/home/dave:/bin/bash\n",
+        )
+        .unwrap();
+        process(
+            &c.paths.proc,
+            52,
+            5005,
+            "/user.slice/user-5005.slice/session-1.scope",
+            &all,
+        );
+        // nvidia-smi failing: nothing is known, nothing starts
+        let failing = Smi(Default::default(), None);
+        round(&c, &plan(), 150, &|| Ok(()), &|| failing.ask(), false).unwrap();
+        assert_eq!(failing.0.get(), 1);
+        assert!(pending(&c).is_empty());
+        let smi = Smi(Default::default(), Some("50, GPU-a\n51, GPU-a\n52, GPU-b\n"));
+        round(&c, &plan(), 160, &|| Ok(()), &|| smi.ask(), false).unwrap();
+        assert_eq!(
+            pending(&c),
+            [Pending {
+                user: "carol".into(),
+                uuid: "GPU-a".into(),
+                at: 160 + GRACE
+            }]
+        );
+    }
+
+    #[test]
+    fn used_waits_given_back_cancels() {
+        let wrong = |w: &[(&str, &str)]| -> BTreeSet<(String, String)> {
+            w.iter().map(|(u, g)| (u.to_string(), g.to_string())).collect()
         };
-        let start = State {
-            users: users(&["GPU-a", "GPU-b"]),
-            pending: Vec::new(),
-        };
-        let (s, due) = schedule(&start, &users(&["GPU-a"]), 100);
+        let (s, due) = schedule(&State::default(), &wrong(&[("bob", "GPU-b")]), 100);
         assert!(due.is_empty());
         assert_eq!(s.pending[0].at, 100 + GRACE);
-        // still waiting a minute on; given back before the end, nothing to stop
-        let (s2, due) = schedule(&s, &users(&["GPU-a"]), 160);
-        assert!(due.is_empty() && s2.pending.len() == 1);
-        let (back, due) = schedule(&s2, &users(&["GPU-a", "GPU-b"]), 200);
+        // still used a minute on, the same deadline; given back (or let go), nothing to stop
+        let (s2, due) = schedule(&s, &wrong(&[("bob", "GPU-b"), ("bob", "GPU-a")]), 160);
+        assert!(due.is_empty());
+        assert_eq!(
+            s2.pending.iter().map(|p| p.at).collect::<Vec<_>>(),
+            [100 + GRACE, 160 + GRACE]
+        );
+        let (back, due) = schedule(&s2, &wrong(&[]), 200);
         assert!(due.is_empty() && back.pending.is_empty());
-        // or not: due when the time is up
-        let (done, due) = schedule(&s2, &users(&["GPU-a"]), 100 + GRACE);
-        assert_eq!((due.len(), done.pending.len()), (1, 0));
+        // or not: due when the time is up, and still there while used
+        let (done, due) = schedule(&s2, &wrong(&[("bob", "GPU-b"), ("bob", "GPU-a")]), 100 + GRACE);
+        assert_eq!((due.len(), done.pending.len()), (1, 2));
+    }
+
+    #[test]
+    fn contexts_from_nvidia_smi() {
+        let c = parse_contexts("1234, GPU-a\n1234, GPU-b\n77, GPU-b\n[N/A], GPU-c\n\n");
+        assert_eq!(c[&1234], BTreeSet::from(["GPU-a".into(), "GPU-b".into()]));
+        assert_eq!(c.len(), 2);
     }
 
     #[test]
     fn holders_are_the_users_own_outside_containers() {
         let tmp = Tmp::new("hostgpu-proc");
         let proc = tmp.0.join("proc");
-        let process = |pid: i32, uid: u32, cgroup: &str, fd: &str| {
-            let d = proc.join(pid.to_string());
-            std::fs::create_dir_all(d.join("fd")).unwrap();
-            std::fs::write(
-                d.join("status"),
-                format!("Name:\tpython\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
-            )
-            .unwrap();
-            std::fs::write(d.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
-            std::os::unix::fs::symlink(fd, d.join("fd/3")).unwrap();
-        };
-        process(10, 5002, "/user.slice/user-5002.slice/session-3.scope", "/dev/nvidia1");
-        process(11, 5002, "/user.slice/user-5002.slice/session-3.scope", "/dev/nvidia0");
+        let process = |pid, uid, cgroup, fd| process(&proc, pid, uid, cgroup, &[fd]);
+        process(10, 5002, BOB, "/dev/nvidia1");
+        process(11, 5002, BOB, "/dev/nvidia0");
         process(12, 5002, "/libpod_parent/libpod-abc", "/dev/nvidia1");
         process(13, 5001, "/user.slice/user-5001.slice/session-4.scope", "/dev/nvidia1");
         process(14, 5002, "/system.slice/jupyterhub.service", "/dev/nvidia1");
-        assert_eq!(holders(&proc, 5002, &BTreeSet::from([1])), [10, 14]);
+        process(15, 5002, BOB, "/dev/nvidiactl");
+        process(16, 5003, BOB, "/dev/nvidia1");
+        process(17, 5002, BOB, "/dev/nvidia2");
+        let held = |pid, uid, gpu| Holder {
+            pid,
+            uid,
+            gpus: BTreeSet::from([gpu]),
+        };
+        assert_eq!(
+            holders(&proc, &BTreeSet::from([5002]), &BTreeSet::from([0, 1])),
+            [held(10, 5002, 1), held(11, 5002, 0), held(14, 5002, 1)]
+        );
     }
 }

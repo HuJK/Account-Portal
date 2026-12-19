@@ -63,6 +63,11 @@ fn save_memo(dir: &Path, m: &Memo) -> Result<()> {
     state::save_cache(dir, MEMO_FILE, &serde_json::to_vec(m)?)
 }
 
+/// The plan applied last.
+pub fn cached_plan(config: &Config) -> Option<AccessPlan> {
+    state::load_cache(&config.paths.state, PLAN_FILE).and_then(|raw| serde_json::from_slice(&raw).ok())
+}
+
 /// The tag of the plan applied last, for `/sync/v1/watch`.
 pub fn tag(config: &Config) -> Option<String> {
     memo(&config.paths.state).tag
@@ -99,23 +104,28 @@ fn parse_smi(text: &str) -> Vec<ReportedGpu> {
         .collect()
 }
 
-/// The GPUs `nvidia-smi` sees; none when there is no such command. `None` when it exists
-/// but failed: then nothing is reported, rather than a node without GPUs.
-fn gpus_seen() -> Option<Vec<ReportedGpu>> {
+/// What came of running `nvidia-smi`.
+pub(crate) enum Smi {
+    /// There is no such command.
+    Missing,
+    /// It failed or did not answer in time (logged).
+    Failed,
+    Out(String),
+}
+
+/// Runs `nvidia-smi` with `args`, for at most `SMI_PATIENCE`.
+pub(crate) fn smi(args: &[&str]) -> Smi {
     let mut cmd = Command::new("nvidia-smi");
-    cmd.args([
-        "--query-gpu=index,uuid,name,memory.total",
-        "--format=csv,noheader,nounits",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     let mut child = match crate::fsx::spawn(&mut cmd) {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Smi::Missing,
         Err(e) => {
             log(format!("nvidia-smi: {e}"));
-            return None;
+            return Smi::Failed;
         }
     };
     let out = child.stdout.take().map(|mut p| {
@@ -134,16 +144,29 @@ fn gpus_seen() -> Option<Vec<ReportedGpu>> {
                 let _ = child.kill();
                 let _ = child.wait();
                 log("nvidia-smi did not answer in time");
-                return None;
+                return Smi::Failed;
             }
         }
     };
     let text = out.and_then(|h| h.join().ok()).unwrap_or_default();
     if !status.success() {
         log(format!("nvidia-smi: {status}"));
-        return None;
+        return Smi::Failed;
     }
-    Some(parse_smi(&text))
+    Smi::Out(text)
+}
+
+/// The GPUs `nvidia-smi` sees; none when there is no such command. `None` when it exists
+/// but failed: then nothing is reported, rather than a node without GPUs.
+fn gpus_seen() -> Option<Vec<ReportedGpu>> {
+    match smi(&[
+        "--query-gpu=index,uuid,name,memory.total",
+        "--format=csv,noheader,nounits",
+    ]) {
+        Smi::Missing => Some(Vec::new()),
+        Smi::Failed => None,
+        Smi::Out(text) => Some(parse_smi(&text)),
+    }
 }
 
 /// Tells the portal what the node is and has, when that changed or an hour went by.
@@ -366,8 +389,7 @@ pub fn tick(client: &Client, config: &Config) {
         log(format!("write the GPU and mount files: {e:#}"));
     }
     // The same allocations outside containers (DESIGN §11.3).
-    let plan = state::load_cache(&dir, PLAN_FILE).and_then(|raw| serde_json::from_slice::<AccessPlan>(&raw).ok());
-    if let Some(plan) = plan {
+    if let Some(plan) = cached_plan(config) {
         if let Err(e) = crate::hostgpu::apply(config, &plan, now) {
             log(format!("host GPUs: {e:#}"));
         }

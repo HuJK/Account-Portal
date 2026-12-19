@@ -2249,7 +2249,9 @@ portal 給節點的不是「現在每個人有什麼」，而是**規則與資�
 - **做法**：systemd 的裝置規則（cgroup v2）。每個 portal 使用者的 `user-<uid>.slice`（ssh 等登入都在裡面）寫一份 drop-in（`/etc/systemd/system/user-<uid>.slice.d/50-portal-gpu.conf`）：准許 NVIDIA 以外的所有裝置（照 `/proc/devices` 逐一列出），NVIDIA 的只准許他現在有的 GPU（`/dev/nvidia<minor>`，minor 從 `/proc/driver/nvidia/gpus/*/information` 依 UUID 對照），有 GPU 時再加 `/dev/nvidiactl` 與 `nvidia-uvm`。改了就 `systemctl daemon-reload`，連正在登入中的 session 也立即套用。
 - **主機上的 JupyterHub**：所有 session 都在 `jupyterhub.service` 一個 cgroup 裡，沒辦法分人給，所以一律沒有 GPU（同樣用 drop-in）。
 - **不管的**：root、portal 沒列的本機帳號、容器（容器有自己的規則）、cron 的工作（不在使用者的 slice 裡）。docker 與 sudo 群組本來就等於 root。
-- **規則在打開裝置時檢查**：多給的立即可以用；收回時新開的立即被擋，**5 分鐘後**（先通知他的終端機，讓他存 checkpoint）停掉他在主機上（他的 slice 或 JupyterHub 裡）還開著被收回 GPU 的程序：先 SIGTERM，10 秒後還在就 SIGKILL。寬限期內又拿回來就取消。他的登入與其他程式不受影響。agent 第一次套用規則前就開著 GPU 的程序不會被停掉。
+- **規則在打開裝置時檢查**：多給的立即可以用；收回時新開的立即被擋。已經打開的不受規則影響，所以 agent 每一輪也看使用者在主機上（他的 slice 或 JupyterHub 裡）的程序**正在用**哪些 GPU：用的是他現在沒有的（被收回，或是限制開始前就開著的），從 agent 第一次看到起 **5 分鐘後**停掉（先通知他的終端機，讓他存 checkpoint）：先 SIGTERM，10 秒後還在就 SIGKILL。寬限期內拿回來或自己停掉就取消。他的登入與其他程式不受影響。
+  - **「正在用」看 CUDA context**（v0.36）：CUDA 程式啟動時會打開所有看得到的 GPU，不管算在哪一張（DataLoader 的子程序也繼承）；所以打開的裝置檔只用來找嫌疑，真正算在哪一張以 `nvidia-smi --query-compute-apps` 為準。只有嫌疑存在時才呼叫 `nvidia-smi`；它失敗的那一輪什麼都不開始、不停。v0.36 以前只看「收回」那一刻，限制開始前就開著的程序一直沒人管。
+  - **查看**：`portal-agent host-gpus` 列出現在誰在用計畫沒給他的 GPU、哪些程序、什麼時候停，不改任何東西。
 - **CUDA 的編號**：CUDA 把能打開的 GPU 從 0 重新編號，和容器裡一樣；`CUDA_VISIBLE_DEVICES` 只能在這幾張裡面挑（用重新編過的號碼或 UUID），拿不到其他張。主機上的 `nvidia-smi` 也只列出能打開的。
 - **關掉**：節點設定 `host_gpus = false`，agent 會移除它寫的 drop-in。
 
@@ -2358,7 +2360,7 @@ ALTER TABLE teams ADD COLUMN everyone_group_id INTEGER REFERENCES groups(id) ON 
 5. **網頁改成 GPU 卡片**（v0.29，§11.4）：已完成。
 6. **team-everyone 改成群組**（v0.31，§2.4 不變量 10）：已完成。原本 `group_id` 是 NULL 的佔用，部署時手動改成指向新建的 team-everyone 群組，沒有寫成遷移。 v0.32 改成特殊 group（和 user group 一樣：成員、admin、owner 鎖住，不能刪），建 team 時自動建立；遷移 0029 只加 trigger，既有 team 用 v0.31 手動指定的那個。user group 也不能再加成員：prod 上有一筆（使用者把自己加進自己的 user group），部署時手動刪掉。
 7. **計畫取代佔用**（v0.33，§11.2、§11.4）：已完成。一個計畫可以有好幾台伺服器、可以編輯；縮小立即生效、放大要審核；不設結束任何人都能申請、一律審核。遷移 0030 一筆佔用轉成一個計畫。
-8. **限制主機上直接用 GPU**（v0.33，§11.3）：已完成，主機上也照計畫給，收回時寬限 5 分鐘後停掉還在用的程序。
+8. **限制主機上直接用 GPU**（v0.33，§11.3）：已完成，主機上也照計畫給，收回時寬限 5 分鐘後停掉還在用的程序。v0.36 起任何在用自己沒有的 GPU 的程序都一樣處理，包括限制開始前就開著的；看 CUDA context，不看打開的裝置檔。
 9. **申請規則、標籤與「申請計畫」**（v0.34，§3、§11.2、§11.4）：已完成。最長天數與自動核准門檻換成勾選式的拒絕／自動核准條件，多了「申請人名下 GPU」；計畫可以標「可共用」、GPU 可以標「需審核」；計畫視窗送出前就顯示結果；owner 與 admin 可以把「申請計畫」給成員。遷移 0032 照原本的設定換成等價的條件。
 
 ---

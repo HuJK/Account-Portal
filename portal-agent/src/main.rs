@@ -28,12 +28,15 @@ const DEFAULT_CONFIG: &str = "/etc/account-agent/config.toml";
 const USAGE: &str = "usage: portal-agent sync [--dry-run]
        portal-agent follow
        portal-agent report
+       portal-agent host-gpus
        portal-agent jobs [--once]
 
   sync        one run: accounts, then the volumes' directories
   --dry-run   show what a run would change; writes nothing
   follow      stay connected and run `sync` as soon as something changed in the portal
   report      tell the portal this machine's hostname and GPUs, and nothing else
+  host-gpus   show who uses a GPU outside containers that the plans do not give them
+              now, and when that is stopped; changes nothing
   jobs        stay and do the portal's work on the NAS: moving old directories into
               volumes and repairing group and modes (one machine that mounts the NAS)
   --once      do the jobs that are waiting, then exit
@@ -60,6 +63,7 @@ fn main() -> Result<()> {
         ["sync", "--dry-run"] => sync::sync(&config()?, true),
         ["follow"] => sync::follow(&config()?),
         ["report"] => access::report_now(&config()?),
+        ["host-gpus"] => hostgpu::show(&config()?),
         ["jobs"] | ["jobs", "--once"] => jobs::run(&config()?, args.len() == 2),
         _ => bail!("{USAGE}"),
     }
