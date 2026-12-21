@@ -41,6 +41,13 @@ portal 自助服務（改密碼/ssh key/基本資料）透過 Account 登入操�
 密碼演算法（v0.2 起）：Account 與 User 的密碼都存 crypt(3) 格式，系統生成一律 yescrypt（§8）；
 批量匯入可選只建 User，或同時建 Account 並綁定（§5）。
 
+**停用帳號（v0.39）**：system admin 在「portal 帳號」頁停用一個人，portal 與節點一起停，什麼都不刪。
+- **portal**：密碼和 passkey 都登入不了。密碼或 passkey 對了，才告訴對方「帳號已停用」（409）；錯了照樣是 401。現在的登入全部登出，還沒過期的 session 也失效。
+- **節點**：連結這個帳號的每個 user 在節點上都算鎖定（快照的 `locked`），所以 GPU、NAS 掛載跟著拿掉（§2.11、§11）。帳號停用狀態一改，它的 user 所在的每個 team 的 serial 就加一，節點約一秒內同步。
+- **重新啟用**：每個 user 回到自己的「鎖定」設定。停用期間各 user 的 `locked` 不動，所以原本就個別鎖定的 user 仍然鎖定。user 的 API 另外帶 `account_disabled`，畫面標「帳號已停用」。
+- **限制**：不能停用自己，也不能停用最後一個還在用的 system admin。停用中的 system admin 不算在「至少留一個」裡，刪除或取消它不受這條限制。命令列的 `portal-server admin <login>` 會順便重新啟用那個帳號，作為 system admin 回來的路。
+- **稽核**：`account.disable`、`account.enable`（附它連結的 user）。
+
 ### 2.2 實體與階層
 
 ```
@@ -537,6 +544,7 @@ GET/POST/DELETE /me/ssh-keys
 GET/POST/PATCH/DELETE /accounts                  # Account（portal 登入身分）；system admin。PUT /accounts/{a}/password 重設：
                                                  #   portal 密碼與綁定的機器帳號密碼一起改，帳號的登入全部登出（v0.33）；
                                                  #   {password, revoke_passkeys?} 可一併移除他的 passkey（v0.35）
+                                                 #   PATCH {disabled: true|false} 停用或重新啟用（v0.39，§2.1）；回傳多了 disabled_at
 POST   /auth/passkey/options          # 登入用的 challenge：{challenge, rp_id, origins, timeout}（v0.35，§8）
 POST   /auth/passkey/login            # {id, client_data_json, authenticator_data, signature, user_handle?}（base64url）：同 /auth/login
 GET    /me/passkeys                   # {enabled, rp_id, origins, passkeys: [{id, name, alg, transports, synced, created_at, last_used_at}]}

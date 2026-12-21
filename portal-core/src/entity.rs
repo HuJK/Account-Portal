@@ -88,6 +88,9 @@ pub struct Account {
     pub password_hash: CryptHash,
     pub display_name: String,
     pub is_system_admin: bool,
+    /// Since when it is disabled: no portal sign-in, its users locked on the machines
+    /// (DESIGN §2.1). `None`: in use.
+    pub disabled_at: Option<i64>,
 }
 
 /// POSIX account inside one team (DESIGN §2.1, §2.6).
@@ -111,6 +114,16 @@ pub struct User {
     pub admin_extra: serde_json::Value,
     /// docker / sudo attributes (DESIGN §2.8).
     pub host_groups: BTreeSet<HostGroup>,
+    /// The account it is linked to is disabled (read along, never written with the user).
+    pub account_disabled: bool,
+}
+
+impl User {
+    /// Locked on the machines: by itself, or because its account is disabled (DESIGN §2.1).
+    /// `locked` alone is what the user's own setting says.
+    pub fn locked_out(&self) -> bool {
+        self.locked || self.account_disabled
+    }
 }
 
 /// The user-editable whitelist.

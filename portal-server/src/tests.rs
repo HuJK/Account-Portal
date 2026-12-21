@@ -8397,3 +8397,93 @@ async fn closed_volumes_are_not_looked_into() {
         t.get(&format!("{root}?parent={sec}"), who).await.ok();
     }
 }
+
+#[tokio::test]
+async fn disabling_an_account() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (dora_user, dora_s) = t.member(team, "dora").await;
+    t.member(team, "eve").await;
+    let machine = t.machine_token(team, "node01").await;
+    let accounts = t.get("/api/v1/accounts", &t.root).await.ok().body;
+    let id_of = |login: &str| -> i64 {
+        accounts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["login"] == login)
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    let (dora, root) = (
+        format!("/api/v1/accounts/{}", id_of("dora")),
+        format!("/api/v1/accounts/{}", id_of("root")),
+    );
+    let user = format!("/api/v1/teams/{team}/users/{dora_user}");
+    let locked = |s: &Snapshot, name: &str| s.users.iter().find(|u| u.username == name).unwrap().locked;
+    let before = t.snapshot(&machine).await;
+    assert!(!locked(&before, "dora"));
+
+    // the system admin's, and never one's own
+    t.patch(&dora, &dora_s, json!({ "disabled": true })).await.is(403);
+    t.patch(&root, &t.root, json!({ "disabled": true })).await.is(422);
+
+    // disabled: signed out, no signing in again, its users locked on the machines at once
+    let r = t.patch(&dora, &t.root, json!({ "disabled": true })).await.ok();
+    assert!(r.body["disabled_at"].is_i64());
+    t.get("/api/v1/me", &dora_s).await.is(401);
+    let sign_in = |pw: &str| json!({ "login": "dora", "password": pw });
+    t.post("/api/v1/auth/login", "", sign_in("wrong-password"))
+        .await
+        .is(401);
+    let r = t.post("/api/v1/auth/login", "", sign_in("dora-password")).await.is(409);
+    assert_eq!(r.body["error"], "conflict: this account is disabled");
+    let after = t.snapshot(&machine).await;
+    assert!(after.serial > before.serial);
+    assert!(locked(&after, "dora"));
+    assert!(!locked(&after, "eve"));
+    // the user's own setting is not touched
+    let u = t.get(&user, &t.root).await.ok().body;
+    assert_eq!(
+        (u["locked"].clone(), u["account_disabled"].clone()),
+        (json!(false), json!(true))
+    );
+    let audit = t.get("/api/v1/audit", &t.root).await.ok().body;
+    assert!(audit.to_string().contains("account.disable"));
+
+    // enabled again: each user as its own setting says
+    t.patch(&user, &t.root, json!({ "locked": true })).await.ok();
+    let r = t.patch(&dora, &t.root, json!({ "disabled": false })).await.ok();
+    assert_eq!(r.body["disabled_at"], Value::Null);
+    t.login("dora", "dora-password").await;
+    assert!(locked(&t.snapshot(&machine).await, "dora"), "locked by itself still");
+    t.patch(&user, &t.root, json!({ "locked": false })).await.ok();
+    assert!(!locked(&t.snapshot(&machine).await, "dora"));
+
+    // a system admin in use is always left: a disabled one does not count, nor hold up
+    t.post(
+        "/api/v1/accounts",
+        &t.root,
+        json!({ "login": "boss", "password": "boss-password", "is_system_admin": true }),
+    )
+    .await
+    .is(201);
+    let boss = format!(
+        "/api/v1/accounts/{}",
+        t.get("/api/v1/accounts", &t.root)
+            .await
+            .ok()
+            .body
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["login"] == "boss")
+            .unwrap()["id"]
+    );
+    t.patch(&boss, &t.root, json!({ "disabled": true })).await.ok();
+    t.patch(&root, &t.root, json!({ "is_system_admin": false }))
+        .await
+        .is(409);
+    t.delete(&boss, &t.root).await.is(204);
+}

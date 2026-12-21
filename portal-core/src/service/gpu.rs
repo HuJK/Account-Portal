@@ -302,12 +302,12 @@ impl GpuService {
         let mut plan = AccessPlan {
             users: users
                 .iter()
-                .filter(|u| !u.locked)
+                .filter(|u| !u.locked_out())
                 .map(|u| u.username.as_str().to_string())
                 .collect(),
             locked: users
                 .iter()
-                .filter(|u| u.locked)
+                .filter(|u| u.locked_out())
                 .map(|u| u.username.as_str().to_string())
                 .collect(),
             // Every GPU goes by its claims; agents of any version read it so.
@@ -1398,7 +1398,7 @@ impl GpuService {
         let claimed = logins(cx.store, &view.node, cx.now)?.contains(&id);
         Ok(Some((
             user.username.as_str().to_string(),
-            fits && claimed && !user.locked,
+            fits && claimed && !user.locked_out(),
         )))
     }
 

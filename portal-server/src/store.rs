@@ -109,7 +109,7 @@ fn team(r: &Row<'_>) -> rusqlite::Result<Team> {
     })
 }
 
-const ACCOUNT: &str = "a.id, a.login, a.password_hash, a.display_name, a.is_system_admin";
+const ACCOUNT: &str = "a.id, a.login, a.password_hash, a.display_name, a.is_system_admin, a.disabled_at";
 
 fn account(r: &Row<'_>) -> rusqlite::Result<Account> {
     Ok(Account {
@@ -118,12 +118,14 @@ fn account(r: &Row<'_>) -> rusqlite::Result<Account> {
         password_hash: CryptHash::parse(r.get::<_, String>(2)?).map_err(|_| corrupt("password hash"))?,
         display_name: r.get(3)?,
         is_system_admin: r.get(4)?,
+        disabled_at: r.get(5)?,
     })
 }
 
 const USER: &str = "u.id, u.team_id, u.account_id, u.username, u.uid, u.gid, u.crypt_hash, u.locked, u.home, u.shell, \
                     u.password_changed_at, u.full_name, u.student_id, u.email, u.phone, u.extra, u.admin_extra, \
-                    (SELECT group_concat(key) FROM user_host_groups h WHERE h.user_id = u.id)";
+                    (SELECT group_concat(key) FROM user_host_groups h WHERE h.user_id = u.id), \
+                    (SELECT x.disabled_at IS NOT NULL FROM accounts x WHERE x.id = u.account_id)";
 
 fn user(r: &Row<'_>) -> rusqlite::Result<User> {
     let host_groups: Option<String> = r.get(17)?;
@@ -156,6 +158,7 @@ fn user(r: &Row<'_>) -> rusqlite::Result<User> {
                 _ => None,
             })
             .collect(),
+        account_disabled: r.get::<_, Option<bool>>(18)?.unwrap_or(false),
     })
 }
 
@@ -720,10 +723,20 @@ impl Store for SqliteStore<'_> {
         ))
     }
     fn system_admin_count(&self) -> Result<u32> {
-        self.one("SELECT count(*) FROM accounts WHERE is_system_admin = 1", [], |r| {
-            r.get(0)
-        })
+        self.one(
+            "SELECT count(*) FROM accounts WHERE is_system_admin = 1 AND disabled_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
         .map_err(db)
+    }
+    fn account_set_disabled(&mut self, id: AccountId, at: Option<i64>) -> Result<()> {
+        self.exec_one(
+            "UPDATE accounts SET disabled_at = ?2 WHERE id = ?1",
+            params![id.0, at],
+            "account",
+            id.0,
+        )
     }
 
     fn session_insert(&mut self, hash: &TokenHash, account: AccountId, now: i64, expires_at: i64) -> Result<()> {

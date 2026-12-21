@@ -192,6 +192,7 @@ function describe(err) {
     case 403: return tr('沒有權限做這件事', 'You are not allowed to do this');
     case 404: return tr(`找不到：${err.message}`, `Not found: ${err.message}`);
     case 409: {
+      if (err.message === 'conflict: this account is disabled') return tr('這個帳號已停用，請找管理員', 'This account is disabled; ask an administrator');
       // Turned down by the team's request rules (DESIGN §11.2): the items it is over.
       const m = /^conflict: turned down by the team's rules: (.*)$/.exec(err.message);
       if (m) {
@@ -1030,6 +1031,12 @@ function table(headers, rows, empty = tr('沒有資料', 'No data')) {
     h('tbody', null, rows)));
 }
 
+/** A user locked on the nodes: by its own setting, or because its portal account is disabled. */
+function lockBadge(u) {
+  if (u.account_disabled) return badge(tr('帳號已停用', 'account disabled'), 'danger');
+  return u.locked ? badge(tr('已鎖定', 'locked'), 'danger') : null;
+}
+
 function rowLink(path, ...cells) {
   return h('tr', { class: 'link', onclick: (ev) => { if (!ev.target.closest('a, button, input, label, select')) go(path); } }, cells);
 }
@@ -1056,7 +1063,7 @@ async function pageHome() {
         h('td', null, mono(u.username)),
         h('td', { class: 'num' }, u.uid), h('td', { class: 'num' }, u.gid),
         h('td', null, mono(u.home || tr('（team 預設）', '(team default)'))), h('td', null, mono(u.shell || tr('（team 預設）', '(team default)'))),
-        h('td', null, u.locked ? badge(tr('已鎖定', 'locked'), 'danger') : badge(tr('正常', 'active'), 'ok')))))
+        h('td', null, lockBadge(u) || badge(tr('正常', 'active'), 'ok')))))
     : h('div', { class: 'empty' }, tr('這個 portal 帳號沒有連結任何節點上的 user。', 'This portal account is not linked to any user on the nodes.'));
   const managed = anyAdmin() ? (await visibleTeams()).filter(teamAdmin) : [];
 
@@ -1619,7 +1626,7 @@ async function teamUsers(t, admin) {
     if (admin) {
       cells.push(h('td', null, u.student_id || ''), h('td', null, u.email || ''),
         h('td', null, h('div', { class: 'chips' },
-          u.locked ? badge(tr('已鎖定', 'locked'), 'danger') : null,
+          lockBadge(u),
           u.account_id ? null : badge(tr('未綁帳號', 'no account'), 'warn'),
           !u.has_password ? badge(tr('無密碼', 'no password')) : null,
           (u.host_groups || []).map((g) => badge(g, 'accent')))));
@@ -2254,7 +2261,7 @@ async function pageUser(teamId, userId) {
   const base = `/teams/${teamId}/users/${u.id}`;
   const crumbs = [link(`/teams/${teamId}`, t.name), link(`/teams/${teamId}/users`, 'User')];
   const head = pageHead(u.username, { crumbs, sub: `uid ${u.uid} · gid ${u.gid}${u.full_name ? ' · ' + u.full_name : ''}`,
-    actions: [u.locked ? badge(tr('已鎖定', 'locked'), 'danger') : null, ...(u.host_groups || []).map((g) => badge(g, 'accent'))] });
+    actions: [lockBadge(u), ...(u.host_groups || []).map((g) => badge(g, 'accent'))] });
 
   if (!admin) {
     return h('div', { class: 'page' }, head, panel(tr('基本資料', 'Profile'), null, h('dl', { class: 'facts' },
@@ -2277,7 +2284,9 @@ async function pageUser(teamId, userId) {
       { name: 'expire_at', label: tr('到期日（只有管理者看得到）', 'Expiry date (only admins see it)'), value: u.admin_extra?.expire_at ?? '',
         hint: tr('只做紀錄，portal 不會依它停用 user', 'For the record only; the portal does not disable the user by it') },
       { name: 'locked', label: tr('鎖定', 'Locked'), type: 'checkbox', value: u.locked,
-        hint: tr('節點上停用密碼與 ssh key 登入，檔案與專案群組不動', 'Disables password and ssh key sign-in on the nodes; files and project groups stay') },
+        hint: u.account_disabled
+          ? tr('它的 portal 帳號已停用，所以不論這裡怎麼設都已鎖定；帳號重新啟用後照這裡', 'Its portal account is disabled, so it is locked whatever this says; once the account is enabled again, this decides')
+          : tr('節點上停用密碼與 ssh key 登入，檔案與專案群組不動', 'Disables password and ssh key sign-in on the nodes; files and project groups stay') },
     ],
     extra: [
       u.admin_extra?.submitted_at ? h('p', { class: 'muted small' }, tr(`表單填寫時間：${u.admin_extra.submitted_at}`, `Form submitted: ${u.admin_extra.submitted_at}`)) : null,
@@ -3781,7 +3790,8 @@ async function pageAccounts() {
   const rows = list.map((a) => h('tr', null,
     h('td', null, mono(a.login)),
     h('td', null, a.display_name || ''),
-    h('td', null, a.is_system_admin ? badge('system admin', 'accent') : null),
+    h('td', null, h('div', { class: 'chips' }, a.is_system_admin ? badge('system admin', 'accent') : null,
+      a.disabled_at ? badge(tr(`已停用（${fmtTime(a.disabled_at)}）`, `disabled (${fmtTime(a.disabled_at)})`), 'danger') : null)),
     h('td', { class: 'actions' },
       h('button', { class: 'small', type: 'button', onclick: () => formDialog({
         title: tr(`編輯 ${a.login}`, `Edit ${a.login}`), columns: 1,
@@ -3811,6 +3821,21 @@ async function pageAccounts() {
           toast(tr('已重設', 'Reset done'));
         },
       }) }, tr('重設密碼', 'Reset password')), ' ',
+      a.id === me.account.id ? null : a.disabled_at
+        ? h('button', { class: 'small', type: 'button', onclick: () => confirmAction({
+          title: tr(`重新啟用 ${a.login}？`, `Enable ${a.login} again?`),
+          message: tr('可以再登入 portal；連結的節點帳號回到各自的鎖定設定，節點約一秒內同步。',
+            'It may sign in to the portal again; the node accounts linked to it go back to their own lock setting, on the nodes within about a second.'),
+          confirmText: tr('啟用', 'Enable'),
+          onConfirm: () => act(() => api('PATCH', `/accounts/${a.id}`, { disabled: false }), tr('已啟用', 'Enabled')),
+        }) }, tr('啟用', 'Enable'))
+        : h('button', { class: 'small danger', type: 'button', onclick: () => confirmAction({
+          title: tr(`停用 ${a.login}？`, `Disable ${a.login}?`),
+          message: tr('不能再登入 portal（密碼與 passkey 都不行），現在的登入全部登出；連結的節點帳號約一秒內在節點上鎖住，GPU 與 NAS 掛載也一起拿掉。檔案、專案群組與設定都不動，重新啟用就恢復。',
+            'It can no longer sign in to the portal (neither password nor passkey), and every session of it ends; the node accounts linked to it are locked on the nodes within about a second, and lose their GPUs and NAS mounts. Files, project groups and settings stay; enabling it again brings it all back.'),
+          confirmText: tr('停用', 'Disable'),
+          onConfirm: () => act(() => api('PATCH', `/accounts/${a.id}`, { disabled: true }), tr('已停用', 'Disabled')),
+        }) }, tr('停用', 'Disable')), ' ',
       a.id === me.account.id ? null : h('button', { class: 'small danger', type: 'button', onclick: () => confirmAction({
         title: tr(`刪除 ${a.login}？`, `Delete ${a.login}?`), message: tr('連結的 user 會變成未綁定，節點上的帳號不受影響。', 'Linked users become unlinked; accounts on the nodes are not affected.'),
         confirmText: tr('刪除', 'Delete'), typed: a.login,
@@ -3837,7 +3862,7 @@ async function pageAccounts() {
   return h('div', { class: 'page' },
     pageHead(tr('portal 帳號', 'Portal accounts'), { sub: tr('登入這個網站的身分。一個帳號可以連結多個 team 的 user。',
       'Identities that sign in to this site. One account can be linked to users in several teams.'), actions: create }),
-    panel(null, { flush: true }, table([tr('登入名稱', 'Login'), tr('顯示名稱', 'Display name'), tr('角色', 'Role'), ''], rows)));
+    panel(null, { flush: true }, table([tr('登入名稱', 'Login'), tr('顯示名稱', 'Display name'), tr('角色與狀態', 'Role and state'), ''], rows)));
 }
 
 // ---- templates -------------------------------------------------------------------------

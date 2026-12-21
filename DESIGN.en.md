@@ -56,6 +56,13 @@ Password algorithm (since v0.2): both Account and User passwords are stored in
 crypt(3) format, and everything the system generates is yescrypt (§8). Bulk
 import can create User only, or Account + User bound together (§5).
 
+**Disabling an account (v0.39)**: a system admin disables a person on the Portal accounts page. It stops the portal and the nodes alike, and deletes nothing.
+- **The portal**: neither a password nor a passkey signs in. Only a right password or passkey is told "this account is disabled" (409); a wrong one is still 401. Every session of it ends, the ones not yet expired too.
+- **The nodes**: every user linked to it counts as locked on the nodes (`locked` in the snapshot), so its GPUs and NAS mounts go too (§2.11, §11). When an account's disabled state changes, the serial of every team with one of its users goes up, so the nodes follow within about a second.
+- **Enabled again**: each user is as its own Locked setting says. While the account is disabled the users' `locked` is not touched, so a user that was locked by itself stays locked. The user API also carries `account_disabled`, and the pages mark it "account disabled".
+- **Limits**: not one's own account, and not the last system admin in use. A disabled system admin does not count towards "at least one", nor holds up deleting or demoting it. `portal-server admin <login>` on the command line enables that account again, the way back in for a system admin.
+- **Audit**: `account.disable`, `account.enable` (with the users linked to it).
+
 ### 2.2 Entities and hierarchy
 
 ```
@@ -603,6 +610,7 @@ GET/POST/DELETE /me/ssh-keys
 GET/POST/PATCH/DELETE /accounts                  # Accounts (portal logins); system admin. PUT /accounts/{a}/password resets
                                                  #   the portal password and that of the linked machine accounts alike, ending the account's sessions (v0.33);
                                                  #   {password, revoke_passkeys?} may remove their passkeys too (v0.35)
+                                                 #   PATCH {disabled: true|false} disables it or enables it again (v0.39, §2.1); answers carry disabled_at
 POST   /auth/passkey/options          # a challenge to sign in with: {challenge, rp_id, origins, timeout} (v0.35, §8)
 POST   /auth/passkey/login            # {id, client_data_json, authenticator_data, signature, user_handle?} (base64url): as /auth/login
 GET    /me/passkeys                   # {enabled, rp_id, origins, passkeys: [{id, name, alg, transports, synced, created_at, last_used_at}]}

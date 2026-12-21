@@ -278,6 +278,8 @@ pub async fn account_create(
 pub struct AccountPatchReq {
     display_name: Option<String>,
     is_system_admin: Option<bool>,
+    /// Disable the account, or enable it again (DESIGN §2.1).
+    disabled: Option<bool>,
 }
 
 pub async fn account_update(
@@ -287,7 +289,10 @@ pub async fn account_update(
     Body(req): Body<AccountPatchReq>,
 ) -> Api {
     app.write_as(&headers, move |cx, who| {
-        let a = AccountService::update(cx, &who.actor, AccountId(id), req.display_name, req.is_system_admin)?;
+        let mut a = AccountService::update(cx, &who.actor, AccountId(id), req.display_name, req.is_system_admin)?;
+        if let Some(disabled) = req.disabled {
+            a = AccountService::set_disabled(cx, &who.actor, AccountId(id), disabled)?;
+        }
         Ok(Json(views::account(&a)))
     })
     .await

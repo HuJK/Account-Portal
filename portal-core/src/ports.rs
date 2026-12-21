@@ -184,7 +184,10 @@ pub trait Store {
     fn account_delete(&mut self, id: AccountId) -> Result<()>;
     /// (orgs, teams) the account administers.
     fn account_roles(&self, id: AccountId) -> Result<(BTreeSet<OrgId>, BTreeSet<TeamId>)>;
+    /// System admins that are not disabled.
     fn system_admin_count(&self) -> Result<u32>;
+    /// `Some(at)`: disabled since then; `None`: in use again.
+    fn account_set_disabled(&mut self, id: AccountId, at: Option<i64>) -> Result<()>;
 
     fn session_insert(&mut self, hash: &TokenHash, account: AccountId, now: i64, expires_at: i64) -> Result<()>;
     /// The account of a session that has not expired.

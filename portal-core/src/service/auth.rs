@@ -12,6 +12,9 @@ use super::{secret_hash, Cx};
 /// A session lasts this long after login.
 pub const SESSION_TTL: i64 = 12 * 3600;
 
+/// What signing in to a disabled account answers (409), once the password or passkey was right.
+pub const DISABLED: &str = "this account is disabled";
+
 pub struct Login {
     /// Goes into the session cookie; only its hash is stored.
     pub token: String,
@@ -45,7 +48,11 @@ impl AuthService {
     }
 
     /// A new session of the account, once it has shown who it is (a password, a passkey).
+    /// A disabled account is told so then, and only then (DESIGN §2.1).
     pub(crate) fn session(cx: &mut Cx<'_>, account: AccountId) -> Result<Login> {
+        if cx.store.account_get(account)?.disabled_at.is_some() {
+            return Err(DomainError::Conflict(DISABLED.into()));
+        }
         let (token, hash) = cx.new_secret("")?;
         cx.store.session_insert(&hash, account, cx.now, cx.now + SESSION_TTL)?;
         let account = cx.store.account_get(account)?;
@@ -62,6 +69,9 @@ impl AuthService {
             .session_find(&secret_hash(token), now)?
             .ok_or(DomainError::Unauthenticated)?;
         let account = store.account_get(id)?;
+        if account.disabled_at.is_some() {
+            return Err(DomainError::Unauthenticated);
+        }
         Ok((Self::actor_of(store, &account)?, account))
     }
 
@@ -108,6 +118,8 @@ impl AuthService {
             Some(a) => {
                 cx.store.account_set_password(a.id, &hash)?;
                 cx.store.account_update(a.id, &a.display_name, true)?;
+                // The way back in for a system admin: a disabled one is enabled again.
+                cx.store.account_set_disabled(a.id, None)?;
                 cx.store.session_delete_others(a.id, None, cx.now)?;
                 a.id
             }

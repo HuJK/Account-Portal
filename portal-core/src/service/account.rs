@@ -74,7 +74,7 @@ impl AccountService {
         let display_name = display_name.unwrap_or(account.display_name.clone());
         check_text("display name", &display_name, 200)?;
         let system = is_system_admin.unwrap_or(account.is_system_admin);
-        if account.is_system_admin && !system {
+        if account.is_system_admin && !system && account.disabled_at.is_none() {
             Self::keep_one_system_admin(cx)?;
         }
         cx.store.account_update(id, &display_name, system)?;
@@ -136,6 +136,39 @@ impl AccountService {
         )
     }
 
+    /// Disables the account, or enables it again (DESIGN §2.1). Disabled, it cannot sign in
+    /// to the portal, every session of it ends, and the machines lock every user linked to
+    /// it at their next sync. Enabled again, each user is as its own `locked` says. Not
+    /// one's own account, and not the last system admin in use.
+    pub fn set_disabled(cx: &mut Cx<'_>, actor: &Actor, id: AccountId, disabled: bool) -> Result<Account> {
+        authorize(actor, Action::ManageAccounts)?;
+        let account = cx.store.account_get(id)?;
+        if account.disabled_at.is_some() == disabled {
+            return Ok(account);
+        }
+        if disabled {
+            if actor.account_id == Some(id) {
+                return Err(DomainError::Invalid("an account cannot disable itself".into()));
+            }
+            if account.is_system_admin {
+                Self::keep_one_system_admin(cx)?;
+            }
+        }
+        cx.store.account_set_disabled(id, disabled.then_some(cx.now))?;
+        if disabled {
+            cx.store.session_delete_others(id, None, cx.now)?;
+        }
+        let users = cx.store.users_of_account(id)?;
+        cx.audit(
+            actor,
+            AuditScope::Global,
+            if disabled { "account.disable" } else { "account.enable" },
+            format!("account:{}", account.login),
+            json!({ "users": users.iter().map(|u| u.username.as_str()).collect::<Vec<_>>() }),
+        )?;
+        cx.store.account_get(id)
+    }
+
     /// POSIX users linked to it stay, unclaimed (DESIGN §2.5).
     pub fn delete(cx: &mut Cx<'_>, actor: &Actor, id: AccountId) -> Result<()> {
         authorize(actor, Action::ManageAccounts)?;
@@ -143,7 +176,7 @@ impl AccountService {
         if actor.account_id == Some(id) {
             return Err(DomainError::Invalid("an account cannot delete itself".into()));
         }
-        if account.is_system_admin {
+        if account.is_system_admin && account.disabled_at.is_none() {
             Self::keep_one_system_admin(cx)?;
         }
         cx.store.account_delete(id)?;

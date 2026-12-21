@@ -121,7 +121,7 @@ impl SyncService {
                     uid: u.uid.0,
                     gid: u.gid.0,
                     crypt_hash: u.crypt_hash.as_str().to_string(),
-                    locked: u.locked,
+                    locked: u.locked_out(),
                     gecos: gecos(&u.profile.full_name),
                     home: u.home,
                     shell: u.shell,

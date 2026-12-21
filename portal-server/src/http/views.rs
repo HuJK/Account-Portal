@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 pub fn account(a: &Account) -> Value {
     json!({ "id": a.id.0, "login": a.login, "display_name": a.display_name,
-            "is_system_admin": a.is_system_admin })
+            "is_system_admin": a.is_system_admin, "disabled_at": a.disabled_at })
 }
 
 pub fn accounts(list: &[Account]) -> Value {
@@ -64,6 +64,8 @@ pub fn user(u: &User, detail: Detail) -> Value {
     if detail >= Detail::Own {
         v["account_id"] = json!(u.account_id.map(|a| a.0));
         v["locked"] = json!(u.locked);
+        // Locked on the machines all the same while its account is disabled (DESIGN §2.1).
+        v["account_disabled"] = json!(u.account_disabled);
         v["home"] = json!(u.home);
         v["shell"] = json!(u.shell);
         // Whether a password is set; the hash itself never leaves through this API.
