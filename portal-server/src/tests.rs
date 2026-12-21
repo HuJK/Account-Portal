@@ -5431,6 +5431,101 @@ async fn renaming_and_removing() {
     assert_eq!(jobs.body["jobs"][0]["status"], "cancelled");
 }
 
+/// A volume's jobs, newest first: kind, status, and whether a repair follows.
+async fn jobs_of(t: &T, volume: i64, token: &str) -> Vec<(String, String, bool)> {
+    let r = t.get(&format!("/api/v1/volumes/{volume}/jobs"), token).await.ok();
+    r.body["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| {
+            (
+                j["kind"].as_str().unwrap().to_string(),
+                j["status"].as_str().unwrap().to_string(),
+                j["then_repair"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Handing a volume to another group: what is in it still carries the old group, so a
+/// repair follows (§10.2), queued at once or after the job the volume has open. Restoring it
+/// into another group is a handing over too.
+#[tokio::test]
+async fn handing_a_volume_over_repairs_it() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let tree = t.tree(team).await;
+    let groups = format!("/api/v1/teams/{team}/groups");
+    let proj = t.post(&groups, &alice_s, json!({ "name": "proj" })).await.ok().id();
+    let next = t.post(&groups, &alice_s, json!({ "name": "next" })).await.ok().id();
+    let vol = t
+        .volume(
+            &tree.audio,
+            &alice_s,
+            json!({ "name": "corpus", "group": proj, "template": null }),
+        )
+        .await;
+    let at = format!("/api/v1/volumes/{vol}");
+    let row = |kind: &str, status: &str, then: bool| (kind.to_string(), status.to_string(), then);
+
+    // the same group: nothing to repair
+    t.patch(&at, &alice_s, json!({ "group": proj, "group_mode": "ro" }))
+        .await
+        .ok();
+    assert!(jobs_of(&t, vol, &alice_s).await.is_empty());
+
+    // another group: a repair, asked for by whoever handed it over; one queued is enough
+    t.patch(&at, &alice_s, json!({ "group": next })).await.ok();
+    assert_eq!(jobs_of(&t, vol, &alice_s).await, [row("repair", "queued", false)]);
+    t.patch(&at, &alice_s, json!({ "group": proj })).await.ok();
+    assert_eq!(jobs_of(&t, vol, &alice_s).await, [row("repair", "queued", false)]);
+
+    // one already running works with the old group: another follows it
+    let worker = t.machine_token(team, "w").await;
+    let order = t.post("/sync/v1/jobs/claim", &worker, json!({})).await.ok();
+    t.patch(&at, &alice_s, json!({ "group": next })).await.ok();
+    assert_eq!(jobs_of(&t, vol, &alice_s).await, [row("repair", "running", true)]);
+    t.post(
+        &format!("/sync/v1/jobs/{}/finish", order.body["id"]),
+        &worker,
+        json!({ "ok": true, "scanned": 1, "changed": 1 }),
+    )
+    .await
+    .is(204);
+    assert_eq!(
+        jobs_of(&t, vol, &alice_s).await,
+        [row("repair", "queued", false), row("repair", "done", true)]
+    );
+    t.work(team).await;
+
+    // a directory on its way to the trash is not repaired
+    t.delete(&at, &alice_s).await.is(202);
+    t.patch(&at, &alice_s, json!({ "group": proj })).await.ok();
+    t.work(team).await;
+    let jobs = jobs_of(&t, vol, &alice_s).await;
+    assert_eq!(
+        jobs[..2],
+        [row("measure", "done", false), row("archive", "done", false)]
+    );
+
+    // back from the trash into another group: repaired right after
+    t.post(&format!("{at}/restore"), &t.root, json!({ "group": next }))
+        .await
+        .is(202);
+    assert_eq!(jobs_of(&t, vol, &alice_s).await[0], row("restore", "queued", true));
+    t.work(team).await;
+    let jobs = jobs_of(&t, vol, &alice_s).await;
+    assert_eq!(jobs[..2], [row("repair", "done", false), row("restore", "done", true)]);
+    // into its own group: nothing more
+    t.delete(&at, &alice_s).await.is(202);
+    t.work(team).await;
+    t.post(&format!("{at}/restore"), &alice_s, json!({})).await.is(202);
+    t.work(team).await;
+    assert_eq!(jobs_of(&t, vol, &alice_s).await[0], row("restore", "done", false));
+}
+
 /// What waits for a decision, and what people are told (§2.10): the to-do list is the
 /// requests themselves, gone for every reviewer once one decided; notifications go to whoever
 /// asked or is concerned, never to whoever did it.

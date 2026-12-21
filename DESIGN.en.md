@@ -1705,6 +1705,15 @@ Other rules:
   manage the level above have no say over a volume another group created below it.
   The difference between owner and admin: handing a volume to another group takes the owner of
   both groups (or a team admin); an admin cannot.
+- **Handing a volume over repairs it** (v0.37): no directory moves, and its top directory gets the
+  new group at the next round; but what is already in it keeps the old group, and reading or
+  writing an existing file goes by the file's own group (§10.7), so the new group's members
+  could not reach it. Handing a volume over therefore queues a "repair permissions" (§10.8), as
+  if whoever handed it over asked, and they hear when it is done. When the volume has a job
+  queued or running, the repair follows that job (`then_repair`, the mechanism an import uses to
+  repair right after); a repair already queued reads the settings when it starts and needs
+  nothing more; a volume being archived or removed gets none. Restoring a volume from the trash
+  into another group (§10.4) is the same: it is repaired right after.
 
 ### 10.3 Templates
 
@@ -1849,7 +1858,7 @@ After applying, the daemon reports the applied serial and any problems via
 - **Rename** (`POST /volumes/{v}/rename {name}`): the directory is renamed on the NAS, the volumes below move along and their paths in the records follow. The group's owner and admins may rename; a partition directly in the storage is renamed by a team admin only. The new name is reserved from the request on, and the old one stays taken until it is done.
 - **Remove** (`POST /volumes/{v}/remove`): only an empty volume, directory and record; the machine uses `rmdir`, which fails if anything is in it, so no data can be lost this way. Refused while there are volumes below it (in the trash included). The group's owner and admins may.
 - **Archive** (`DELETE /volumes/{v}`): the directory is set to `root:root 0700` and moved to `.trash/<id>-<name>` below the storage root; `.trash` itself is `root:root 0700`. The record's path becomes the place in the trash and the old name is free at once. Volume names never start with a `.`, so `.trash` never clashes with a volume. A "measure" job follows by itself and records the bytes used in `trash_bytes`.
-- **Restore** (`POST /volumes/{v}/restore {name?, group?}`): moved back from the trash below its parent, under another name if the old one is taken now; the jobs machine then sets owner and modes from the volume's settings.
+- **Restore** (`POST /volumes/{v}/restore {name?, group?}`): moved back from the trash below its parent, under another name if the old one is taken now; the jobs machine then sets owner and modes from the volume's settings. Into another group, permissions are repaired right after (§10.2).
 - **Delete for good** (`POST /volumes/{v}/purge`): team admins only, for volumes in the trash. The jobs machine deletes the directory with everything in it (following no link), then the record goes. This is the one place where the system deletes data; it replaces "delete record". The storage page lists what is in the trash with its size, biggest first.
 - Archived volumes are no longer on the nodes' list: their directories are in the trash, which no node has to look after.
 
@@ -1928,6 +1937,7 @@ POST   /volumes/{v}/children                     # create below v
 GET    /groups/{g}/volumes                       # this group's volumes, archived ones included
 GET    /volumes/{v}                              # includes children, the volumes directly below
 PATCH  /volumes/{v}                              # {group?, group_mode?, other_mode?, child_policy?, child_owner?, child_template?}
+                                                 #   another group: a repair is queued, or follows the open job (§10.2)
 DELETE /volumes/{v}                              # archive: into the trash (data is kept); what is below goes first. 202 with the job
 POST   /volumes/{v}/restore                      # {group?, name?}: back from the trash. Without group: its original group, whose managers may do it
 POST   /volumes/{v}/rename                       # {name}: rename; what is below moves along; partitions: team admin

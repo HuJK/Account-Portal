@@ -2203,6 +2203,14 @@ impl Store for SqliteStore<'_> {
             id.0,
         )
     }
+    fn job_then_repair(&mut self, id: JobId) -> Result<()> {
+        self.exec_one(
+            "UPDATE volume_jobs SET then_repair = 1 WHERE id = ?1 AND status IN ('queued','running')",
+            [id.0],
+            "job",
+            id.0,
+        )
+    }
 
     // ---- registration requests ----------------------------------------------------------
     fn registration_insert(

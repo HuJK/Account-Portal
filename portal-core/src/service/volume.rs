@@ -1002,6 +1002,9 @@ impl VolumeService {
         if (policy, owner, &template) != (volume.child_policy, volume.child_owner, &volume.child_template) {
             cx.store.volume_set_children(id, policy, owner, template.as_deref())?;
         }
+        if group != old_group {
+            JobService::repair_after_handover(cx, actor, &volume)?;
+        }
         cx.audit(
             actor,
             AuditScope::Team(scope),
@@ -1168,6 +1171,12 @@ impl VolumeService {
             cx.store.volume_set_archived_group(id, group)?;
         }
         let job = JobService::enqueue(cx, actor, &volume, JobKind::Restore, Some(path.clone()))?;
+        let job = if Some(group) != volume.group {
+            JobService::repair_after_handover(cx, actor, &volume)?;
+            cx.store.job_get(job.id)?
+        } else {
+            job
+        };
         cx.audit(
             actor,
             AuditScope::Team(scope),

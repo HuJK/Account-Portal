@@ -460,6 +460,8 @@ pub trait Store {
         now: i64,
     ) -> Result<()>;
     fn job_request_cancel(&mut self, id: JobId) -> Result<()>;
+    /// A repair follows the open job `id` once it is done.
+    fn job_then_repair(&mut self, id: JobId) -> Result<()>;
 
     // ---- registration requests ----------------------------------------------------------
     /// A pending request; a second pending one of the same account and team is a conflict.

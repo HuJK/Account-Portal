@@ -3459,7 +3459,7 @@ async function pageVolume(id) {
         fields: [
           owner ? { name: 'group', label: tr('專案群組', 'Project group'), type: 'select', value: v.group_id,
             options: groups.filter((x) => x.id === v.group_id || admin || me.owner_of.includes(x.id)).map((x) => [x.id, tr(`${groupLabel(x)}（${x.gid}）`, `${groupLabel(x)} (${x.gid})`)]),
-            hint: tr('轉給別的群組要兩邊的 owner 都同意：這裡只列出你擁有的群組', 'Handing it over takes the owner of both groups: only groups you own are listed') } : null,
+            hint: tr('轉給別的群組要兩邊的 owner 都同意：這裡只列出你擁有的群組。轉移後會自動修正權限，讓裡面的檔案改成新群組', 'Handing it over takes the owner of both groups: only groups you own are listed. Permissions are then repaired, so what is in it goes to the new group') } : null,
           { name: 'group_mode', label: tr('專案群組權限', 'Project group access'), type: 'select', value: v.group_mode, options: [['rw', MODE.rw], ['ro', MODE.ro]] },
           { name: 'members_create', label: tr('專案群組成員可建立下層', 'Project group members may create below'), type: 'checkbox', value: membersMayCreate(v) },
           { name: 'other_mode', label: tr('其他人', 'Others'), type: 'select', value: v.other_mode,
@@ -3484,7 +3484,9 @@ async function pageVolume(id) {
           if (!Object.keys(patch).length) return toast(tr('沒有變更', 'No changes'));
           await api('PATCH', `/volumes/${v.id}`, patch);
           await refresh();
-          toast(tr('已更新；節點下一次同步後生效', 'Updated; takes effect at the next sync of the nodes'));
+          toast(patch.group
+            ? tr('已轉移；接著會修正權限，裡面的檔案會改成新群組', 'Handed over; permissions are repaired next, so what is in it goes to the new group')
+            : tr('已更新；節點下一次同步後生效', 'Updated; takes effect at the next sync of the nodes'));
         },
       });
       wireChildBoxes(form);
@@ -3514,7 +3516,8 @@ async function pageVolume(id) {
         { name: 'name', label: tr('名稱', 'Name'), value: v.name, hint: tr(`還原到 ${where}<名稱>；原本的名稱已經有人用了就換一個`, `Goes back to ${where}<name>; take another name if the old one is in use now`) },
         admin ? { name: 'group', label: tr('歸屬', 'Belongs to'), type: 'select', value: suggested,
           options: groups.map((x) => [x.id, x.kind === 'user' ? tr(`${x.name}（user group）`, `${x.name} (user group)`) : x.kind === 'everyone' ? tr(`${x.name}（team 所有人）`, `${x.name} (everybody in the team)`) : tr(`${groupLabel(x)}（專案群組）`, `${groupLabel(x)} (project group)`)]),
-          hint: v.group_id ? tr('預設是封存前的群組', 'Defaults to the group it had') : tr('原本的群組已經刪除，請選一個', 'Its group was deleted since; pick one') } : null,
+          hint: v.group_id ? tr('預設是封存前的群組。換了群組，還原後會接著修正權限，讓裡面的檔案改成新群組', 'Defaults to the group it had. With another group, permissions are repaired right after, so what is in it goes to the new group')
+            : tr('原本的群組已經刪除，請選一個。還原後會接著修正權限，讓裡面的檔案改成新群組', 'Its group was deleted since; pick one. Permissions are repaired right after, so what is in it goes to the new group') } : null,
       ].filter(Boolean),
       onSubmit: async (f) => {
         const body = {};

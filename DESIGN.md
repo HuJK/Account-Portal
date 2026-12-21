@@ -1497,6 +1497,7 @@ v0.13 起，storage 底下每一層都是同一種東西。之前是三種：系
 - `everyone` 只能用在其他人進得去的存放區（`other_mode ≠ none`）。之後其他人進不去了（改成 `none`，或 group 改成私密），自動降成 `members`。
 - **誰管理一個存放區**：它自己 group 的 owner 與 admins，以及 team admin。上層的管理者管不到別的 group 建在底下的存放區。
   owner 與 admin 的差別：把存放區轉給別的 group 要兩邊的 owner（或 team admin），admin 不行。
+- **轉給別的 group 後自動修正權限**（v0.37）：目錄不搬，最上層目錄下一輪就改成新 group；但裡面原有的檔案還是舊 group，而讀寫既有檔案看的是檔案自己的 group（§10.7），新 group 的成員因此碰不到。所以轉移時自動排一次「修正權限」（§10.8），算是轉移的人申請的，做完通知轉移的人。存放區已經有工作在排或在跑時，接在那個工作後面（`then_repair`，和匯入後接著修正同一個機制）；已經排著的修正權限開始時才讀設定，不用再排；正在封存或刪除的不排。從垃圾桶還原到別的 group（§10.4）也一樣，還原完接著修正。
 
 ### 10.3 模板
 
@@ -1605,7 +1606,7 @@ daemon 套用後 `POST /sync/v1/storage/status` 回報已套用的 serial 與問
 - **改名**（`POST /volumes/{v}/rename {name}`）：目錄在 NAS 上改名，底下的存放區跟著搬，紀錄裡的路徑一起更新。群組的 owner、admins 可以改；直接在 storage 底下的分區只有 team admin 能改。新名稱從申請起就被保留，舊名稱到做完為止都還佔著。
 - **刪除**（`POST /volumes/{v}/remove`）：只刪空的存放區，目錄和紀錄一起刪；機器用 `rmdir`，裡面有任何東西就會失敗，不可能誤刪資料。底下有存放區（包括在垃圾桶裡的）時拒絕。群組的 owner、admins 可以刪。
 - **封存**（`DELETE /volumes/{v}`）：目錄先改成 `root:root 0700`，再搬進 storage 根目錄下的 `.trash/<id>-<名稱>`；`.trash` 本身是 `root:root 0700`。紀錄的路徑改成垃圾桶裡的位置，原本的名稱立刻可以再用。存放區名稱不能以 `.` 開頭，所以 `.trash` 不會和存放區撞名。封存後自動排一個「計算大小」的工作，把佔用的位元組記在 `trash_bytes`。
-- **還原**（`POST /volumes/{v}/restore {name?, group?}`）：從垃圾桶搬回上層底下，可以換一個名稱（原名稱已被用掉時）；之後工作程式依存放區設定把擁有者與權限改回來。
+- **還原**（`POST /volumes/{v}/restore {name?, group?}`）：從垃圾桶搬回上層底下，可以換一個名稱（原名稱已被用掉時）；之後工作程式依存放區設定把擁有者與權限改回來。換了 group 時，還原完接著修正權限（§10.2）。
 - **永久刪除**（`POST /volumes/{v}/purge`）：只有 team admin，只對垃圾桶裡的存放區。工作程式刪掉目錄和裡面所有東西（不跟隨任何連結），然後紀錄消失。這是系統裡唯一會刪資料的地方；取代原本的「刪除紀錄」。storage 頁列出垃圾桶內容與大小，由大到小。
 - 封存的存放區不再出現在節點的清單上：它的目錄在垃圾桶裡，沒有節點需要管它。
 
@@ -1674,6 +1675,7 @@ POST   /volumes/{v}/children                     # 建在 v 底下
 GET    /groups/{g}/volumes                       # 這個 group 的存放區，含封存的
 GET    /volumes/{v}                              # 含直接的下層 children
 PATCH  /volumes/{v}                              # {group?, group_mode?, other_mode?, child_policy?, child_owner?, child_template?}
+                                                 #   group 換了：自動排修正權限，有工作時接在它後面（§10.2）
 DELETE /volumes/{v}                              # 封存：搬進垃圾桶（不刪資料）；底下的要先封存。回 202 與工作
 POST   /volumes/{v}/restore                      # {group?, name?}：從垃圾桶還原。不給 group：回原本的 group，它的管理者可以做
 POST   /volumes/{v}/rename                       # {name}：改名，底下跟著搬；分區只有 team admin

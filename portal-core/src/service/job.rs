@@ -108,6 +108,22 @@ impl JobService {
         cx.store.job_get(id)
     }
 
+    /// The volume went to another group, and what is in it still carries the old one: a
+    /// repair follows (DESIGN §10.2). Queued now, or after the job the volume has open. A
+    /// queued repair reads the volume's settings when it starts, so it needs nothing; a
+    /// removal or an archive takes the directory away. Asked for by whoever handed it over.
+    pub fn repair_after_handover(cx: &mut Cx<'_>, actor: &Actor, volume: &Volume) -> Result<()> {
+        match cx.store.job_open_of_volume(volume.id)? {
+            None => {
+                Self::enqueue(cx, actor, volume, JobKind::Repair, None)?;
+            }
+            Some(j) if j.kind == JobKind::Repair && j.status == JobStatus::Queued => {}
+            Some(j) if matches!(j.kind, JobKind::Remove | JobKind::Archive | JobKind::Purge) => {}
+            Some(j) => cx.store.job_then_repair(j.id)?,
+        }
+        Ok(())
+    }
+
     pub fn request(cx: &mut Cx<'_>, actor: &Actor, volume: VolumeId, new: NewJobRequest) -> Result<Job> {
         let (volume, storage, scope) = Self::load_for(cx, actor, volume)?;
         let Some(group) = volume.group.filter(|_| !volume.is_archived()) else {
