@@ -2390,14 +2390,19 @@ There may be thousands of projects, so no page and no API hands out the whole tr
 - **One level, one page**: what is directly in a storage, or directly below a volume, 50 rows a page (200 at most), sorted by name; each row carries the group's names, my effective access, how many volumes are below it, and whether I pinned it.
 - **Search**: with `q` the search goes through every level below `parent` (the whole storage when `parent` is left out) and matches name, path, and the group's id and name, whatever the case. `mine=1` keeps only volumes of groups I am in (member, owner or admin).
 - **The volume page**: a path bar (the storage and every level above) replaces the whole tree; contents, access and settings, import and repair, and archive are a tab each, the last three only for those who manage the volume.
+- **No looking inside what does not let you in** (v0.39): as on the nodes and in the file browser (§10.10).
+  - A volume with others: none shows only its name (`enters: false`, 0 volumes below) to anybody but its project group's members, owner and admins. It cannot be opened: its page, the level below it and its jobs answer 403, and it cannot be pinned.
+  - No level below it shows in lists, searches or group pages, and opening one answers 404.
+  - The exception: volumes of groups one is in stay there, even when a volume above was closed after they were made.
+  - Team admins and reviewers (those who see every group) are not limited.
 - **The overview only holds what concerns me**: the volumes of the groups I am in, and the ones I **pinned** (somebody else's public dataset, say). Pins are kept on the server, per account. Its size follows one's own projects, not the size of the site.
-- **Creating**: walk to the level it belongs in and press "Create here"; "Create volume" on a project group's page takes that group along while the place is chosen. There is no drop-down of every place any more.
+- **Creating**: walk to the level it belongs in and press "Create here"; "Create volume" on a project group's page takes that group along while the place is chosen. There is no drop-down of every place any more. While a place is chosen for a project group or a draft, the button does not show inside another group's volume with others: none, which the project's members could not reach (§10.2, "must be reachable").
 - **Indexes**: `volumes(parent_id)`, `volumes(group_id)`. Building the list for the nodes takes time proportional to the number of volumes (it was quadratic before v0.15). Measured with 10,000 projects (30,000 volumes, 10,000 groups): creating one takes 7 ms, the database is 8 MB.
 - **Not done yet**: any change in a team makes every machine fetch the whole list again and go through every directory. With tens of thousands of volumes this has to become work on what changed only.
 
 ```
 GET    /storages/{s}/volumes?parent=&q=&mine=1&archived=1&limit=&offset=
-                                                 # {items, total, limit, offset}; an item is a volume plus group, group_label, access, child_count, pinned
+                                                 # {items, total, limit, offset}; an item is a volume plus group, group_label, access, enters, child_count, pinned
 GET    /volumes/{v}                              # the same fields, plus storage and crumbs (id and name of every level above); no list of what is below
 GET    /storages/{s}                             # plus volume_count, archived_count; no list of all volumes
 PUT/DELETE /volumes/{v}/pin                      # keep it on my overview / take it off

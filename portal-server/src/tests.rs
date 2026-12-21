@@ -1902,6 +1902,10 @@ async fn storages_volumes_and_the_node_list() {
         names(&own.body["items"], "path"),
         ["Dataset/Audio/imagenet/preprocessed/carol-224px"]
     );
+    // hers to look after, though imagenet was closed to others above it since (§10.9)
+    let carols = own.body["items"][0]["id"].as_i64().unwrap();
+    t.get(&format!("/api/v1/volumes/{carols}"), &carol_s).await.ok();
+    t.get(&format!("{list}?parent={pre}"), &carol_s).await.is(404);
     let page = t
         .get(&format!("{list}?q=imagenet&limit=2&offset=1"), &alice_s)
         .await
@@ -1913,8 +1917,10 @@ async fn storages_volumes_and_the_node_list() {
     assert_eq!(page.body["items"][0]["path"], "Dataset/Audio/imagenet/preprocessed");
     t.get(&format!("{list}?parent=999999"), &alice_s).await.is(404);
     t.get(&list, &outsider).await.is(403);
-    // one volume: where it is in the tree, without the list of what is below
-    let one = t.get(&format!("/api/v1/volumes/{pre}"), &carol_s).await.ok();
+    // one volume: where it is in the tree, without the list of what is below; not for
+    // carol, whom imagenet above it does not let in (§10.9)
+    t.get(&format!("/api/v1/volumes/{pre}"), &carol_s).await.is(404);
+    let one = t.get(&format!("/api/v1/volumes/{pre}"), &team_admin).await.ok();
     assert_eq!(names(&one.body["crumbs"], "name"), ["Dataset", "Audio", "imagenet"]);
     assert_eq!(
         (
@@ -8301,4 +8307,93 @@ async fn passkeys() {
     )
     .await
     .is(401);
+}
+
+#[tokio::test]
+async fn closed_volumes_are_not_looked_into() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let (_, carol_s) = t.member(team, "carol").await;
+    let ta = t.account("ta").await;
+    t.put(
+        &format!("/api/v1/teams/{team}/admins"),
+        &t.root,
+        json!({ "accounts": ["ta"] }),
+    )
+    .await
+    .ok();
+    let storage = t
+        .post(
+            &format!("/api/v1/teams/{team}/storages"),
+            &t.root,
+            json!({ "name": "nas07", "nfs_host": "10.0.0.7", "nfs_path": "/mnt/Storage" }),
+        )
+        .await
+        .is(201)
+        .id();
+    let groups = format!("/api/v1/teams/{team}/groups");
+    let secret = t
+        .post(&groups, &alice_s, json!({ "name": "secret", "visibility": "private" }))
+        .await
+        .ok()
+        .id();
+    let open = t.post(&groups, &t.root, json!({ "name": "open" })).await.ok().id();
+    let root = format!("/api/v1/storages/{storage}/volumes");
+    let sec = t
+        .volume(&root, &t.root, json!({ "name": "Secret", "group": secret }))
+        .await;
+    let _pub = t.volume(&root, &t.root, json!({ "name": "Pub", "group": open })).await;
+    let inner = t
+        .volume(
+            &format!("/api/v1/volumes/{sec}/children"),
+            &alice_s,
+            json!({ "name": "inner", "group": secret }),
+        )
+        .await;
+    let row = |body: &Value, name: &str| -> Value {
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == name)
+            .cloned()
+            .unwrap()
+    };
+
+    // somebody else in the team: the name, not what is in or below it, like on the NAS
+    let top = t.get(&root, &carol_s).await.ok().body;
+    assert_eq!(names(&top["items"], "name"), ["Pub", "Secret"]);
+    assert_eq!(
+        (
+            row(&top, "Secret")["enters"].clone(),
+            row(&top, "Secret")["child_count"].clone()
+        ),
+        (json!(false), json!(0))
+    );
+    assert_eq!(row(&top, "Pub")["enters"], true);
+    let found = t.get(&format!("{root}?q=inner"), &carol_s).await.ok().body;
+    assert_eq!(found["total"], 0);
+    t.get(&format!("/api/v1/volumes/{sec}"), &carol_s).await.is(403);
+    t.get(&format!("{root}?parent={sec}"), &carol_s).await.is(403);
+    t.get(&format!("/api/v1/volumes/{sec}/jobs"), &carol_s).await.is(403);
+    t.put(&format!("/api/v1/volumes/{sec}/pin"), &carol_s, json!({}))
+        .await
+        .is(403);
+    t.get(&format!("/api/v1/volumes/{inner}"), &carol_s).await.is(404);
+
+    // its project's people and the team admins: everything
+    for who in [&alice_s, &ta] {
+        let top = t.get(&root, who).await.ok().body;
+        assert_eq!(
+            (
+                row(&top, "Secret")["enters"].clone(),
+                row(&top, "Secret")["child_count"].clone()
+            ),
+            (json!(true), json!(1))
+        );
+        assert_eq!(t.get(&format!("{root}?q=inner"), who).await.ok().body["total"], 1);
+        t.get(&format!("/api/v1/volumes/{inner}"), who).await.ok();
+        t.get(&format!("{root}?parent={sec}"), who).await.ok();
+    }
 }

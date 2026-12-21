@@ -198,7 +198,7 @@ impl JobService {
     /// Newest first.
     pub fn list(cx: &Cx<'_>, actor: &Actor, volume: VolumeId) -> Result<Vec<Job>> {
         let (volume, _, scope) = Self::load_for(cx, actor, volume)?;
-        authorize(actor, Action::ViewTeam(scope))?;
+        super::volume::VolumeService::check_inside(cx, actor, scope, &volume)?;
         cx.store.jobs_of_volume(volume.id, 10)
     }
 

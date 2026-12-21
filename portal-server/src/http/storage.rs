@@ -219,7 +219,15 @@ pub async fn template_delete(
 pub async fn volumes(State(app): State<AppRef>, headers: HeaderMap, Path(group): Path<i64>) -> Api {
     app.read_as(&headers, move |cx, who| {
         let list = VolumeService::list_for_group(cx, &who.actor, GroupId(group))?;
-        Ok(Json(list.iter().map(views::volume).collect()))
+        Ok(Json(
+            list.iter()
+                .map(|(v, enters)| {
+                    let mut v = views::volume(v);
+                    v["enters"] = json!(enters);
+                    v
+                })
+                .collect(),
+        ))
     })
     .await
 }
@@ -327,6 +335,7 @@ fn listed(l: &Listed) -> Value {
         g.display_name.as_str()
     }));
     v["access"] = json!(views::access(l.access));
+    v["enters"] = json!(l.enters);
     v["child_count"] = json!(l.children);
     v["pinned"] = json!(l.pinned);
     v

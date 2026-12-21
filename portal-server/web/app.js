@@ -2701,10 +2701,11 @@ function volumeTree(volumes, { showArchived, storages, groupName, names }) {
   const rows = [];
   const walk = (v, depth) => {
     if (v.archived_at && !showArchived) return;
-    rows.push(rowLink(`/volumes/${v.id}`,
+    const name = mono(depth || names ? v.name : v.path);
+    rows.push((v.enters === false ? closedRow : (...cells) => rowLink(`/volumes/${v.id}`, ...cells))(
       h('td', { class: 'name', vars: { '--depth': depth } },
         depth ? h('span', { class: 'twig' }, '└') : null,
-        link(`/volumes/${v.id}`, mono(depth || names ? v.name : v.path))),
+        v.enters === false ? closedName(name) : link(`/volumes/${v.id}`, name)),
       sName ? h('td', null, sName.get(v.storage_id) ?? `#${v.storage_id}`) : null,
       atServers ? h('td', { class: 'small muted' }, serverPath(sById.get(v.storage_id), v.path) ? [mono(serverPath(sById.get(v.storage_id), v.path)), ' ', copyButton(serverPath(sById.get(v.storage_id), v.path))] : '—') : null,
       groupName ? h('td', null, v.group_id ? groupName.get(v.group_id) ?? `#${v.group_id}` : '—') : null,
@@ -2720,6 +2721,10 @@ function volumeTree(volumes, { showArchived, storages, groupName, names }) {
 // ---- browsing volumes (DESIGN §10.9) -----------------------------------------------------
 
 const ACCESS_BADGE = { rw: [MODE.rw, 'ok'], ro: [MODE.ro, 'warn'], none: [tr('無權限', 'no access'), ''] };
+// A volume the machines would not let me into: its name shows, its page and what is
+// below it do not (DESIGN §10.9).
+const closedRow = (...cells) => h('tr', null, ...cells);
+const closedName = (name) => h('span', { title: tr('這個存放區不讓專案群組以外的人進入，所以看不到它的內容與下層', 'This volume lets nobody outside its project group in, so what is in and below it is not shown') }, name);
 const accessBadge = (a) => badge(tr(`我：${ACCESS_BADGE[a][0]}`, `me: ${ACCESS_BADGE[a][0]}`), ACCESS_BADGE[a][1]);
 
 function copyButton(text) {
@@ -2784,12 +2789,16 @@ function levelPanel({ t, storage, parent, groups, templates, canCreate }) {
   } }, v.pinned ? '★' : '☆');
   const draw = () => {
     const searching = !!state.q;
-    const rows = state.items.map((v) => rowLink(`/volumes/${v.id}`,
-      h('td', null, link(`/volumes/${v.id}`, mono(searching ? v.path : v.name)), v.archived_at ? [' ', badge(tr('已封存', 'archived'), 'danger')] : null),
-      h('td', null, v.group_label || '—'),
-      h('td', null, v.archived_at ? '—' : badge(ACCESS_BADGE[v.access][0], ACCESS_BADGE[v.access][1])),
-      h('td', { class: 'num' }, v.child_count || ''),
-      h('td', { class: 'actions' }, star(v))));
+    const rows = state.items.map((v) => {
+      const name = mono(searching ? v.path : v.name);
+      const open = v.enters !== false;
+      return (open ? (...cells) => rowLink(`/volumes/${v.id}`, ...cells) : closedRow)(
+        h('td', null, open ? link(`/volumes/${v.id}`, name) : closedName(name), v.archived_at ? [' ', badge(tr('已封存', 'archived'), 'danger')] : null),
+        h('td', null, v.group_label || '—'),
+        h('td', null, v.archived_at ? '—' : badge(ACCESS_BADGE[v.access][0], ACCESS_BADGE[v.access][1])),
+        h('td', { class: 'num' }, v.child_count || ''),
+        h('td', { class: 'actions' }, open ? star(v) : null));
+    });
     const empty = searching || state.mine ? tr('沒有符合的存放區。', 'No volumes match.') : tr('這一層還沒有存放區。', 'Nothing at this level yet.');
     list.replaceChildren(...[table([searching ? tr('路徑', 'Path') : tr('名稱', 'Name'), tr('專案群組', 'Project group'), tr('我的權限', 'My access'), tr('下層', 'Below'), ''], rows, empty),
       state.items.length < state.total ? h('div', { class: 'panel-foot' }, h('button', { type: 'button', onclick: () => load(true) }, tr(`載入更多（還有 ${state.total - state.items.length} 個）`, `Load more (${state.total - state.items.length} left)`))) : null].filter(Boolean));
@@ -2800,8 +2809,11 @@ function levelPanel({ t, storage, parent, groups, templates, canCreate }) {
   mine.addEventListener('change', () => { state.mine = mine.checked; load(); });
   archived.addEventListener('change', () => { state.archived = archived.checked; load(); });
   const want = creatingFor;
-  // A project yet to be made could never reach a volume below one that lets nobody else in.
-  const closed = !!(want && want.draft && parent && parent.other_mode === 'none');
+  // Below a volume that lets nobody else in, a project's volume could never be reached,
+  // unless it is of the same project (DESIGN §10.2). A user group may be one of its
+  // members': the server says.
+  const closed = !!(want && parent && parent.other_mode === 'none'
+    && (want.draft || (want.group && want.group.kind !== 'user' && want.group.id !== parent.group_id)));
   const create = canCreate && !closed ? h('button', { class: 'primary', type: 'button', onclick: () => {
     const place = { storage, volume: parent };
     const done = (path) => { creatingFor = null; go(path); };
@@ -2814,8 +2826,11 @@ function levelPanel({ t, storage, parent, groups, templates, canCreate }) {
   } }, want && want.draft ? tr('規劃在這裡', 'Plan it here') : tr('在這裡建立', 'Create here')) : null;
   load();
   return panel(parent ? tr('下層', 'Below') : tr('第一層', 'Top level'), { flush: true, actions: create,
-    sub: closed && canCreate ? tr('這個存放區不讓其他人進入（其他人：無），專案成員會進不去，不能把專案的存放區規劃在這裡；請換個位置，或先把它的「其他人」改成唯讀',
-      'This volume lets nobody else in (others: none), so the project\'s members could not reach a volume below it; plan it elsewhere, or let others read it first')
+    sub: closed && canCreate ? (want.draft
+      ? tr('這個存放區不讓其他人進入（其他人：無），專案成員會進不去，不能把專案的存放區規劃在這裡；請換個位置，或先把它的「其他人」改成唯讀',
+        'This volume lets nobody else in (others: none), so the project\'s members could not reach a volume below it; plan it elsewhere, or let others read it first')
+      : tr(`這個存放區不讓其他人進入（其他人：無），「${groupLabel(want.group)}」的成員會進不去，不能建在這裡；請換個位置，或先把它的「其他人」改成唯讀`,
+        `This volume lets nobody else in (others: none), so the members of "${groupLabel(want.group)}" could not reach a volume below it; create it elsewhere, or let others read it first`))
       : canCreate ? null : tr('這一層沒有開放你建立；往下找有開放的分類', 'Creating is not open to you at this level; look further down for a category that is') },
     h('div', { class: 'toolbar' }, search,
       h('label', { class: 'check small' }, mine, h('span', null, tr('只看我的專案', 'My projects only'))),

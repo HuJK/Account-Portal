@@ -46,6 +46,10 @@ pub struct VolumeQuery {
     /// Only places a project's volume can be created in by more than its managers.
     pub open: bool,
     pub archived: bool,
+    /// Leave out what is below a volume others may not enter (`other_mode` none), at any
+    /// depth, unless that volume is of one of these groups; volumes of these groups stay
+    /// wherever they are. `None`: leave nothing out.
+    pub looked_into: Option<Vec<GroupId>>,
     pub limit: usize,
     pub offset: usize,
 }

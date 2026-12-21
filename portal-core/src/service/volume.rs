@@ -469,7 +469,10 @@ pub struct Listed {
     pub group: Option<Group>,
     /// What this person may do in it on the NAS.
     pub access: Access,
-    /// Live volumes directly below it.
+    /// Whether they may look inside it in the portal: its page, what is below it. Team
+    /// admins and reviewers may wherever the NAS would not let them in.
+    pub enters: bool,
+    /// Live volumes directly below it; 0 for one they may not look inside.
     pub children: u64,
     pub pinned: bool,
 }
@@ -539,6 +542,84 @@ impl Membership {
             Some(g) if !volume.is_archived() => effective_access(self.has(g), volume.group_mode, volume.other_mode),
             _ => Access::None,
         }
+    }
+}
+
+/// Which volumes the asker may look inside, on their page and in lists: the ones the
+/// machines would let them into (DESIGN §10.9), like the file browser (§10.10). Whoever
+/// sees every group of the team (team admins, reviewers) looks inside all of them;
+/// anybody else inside those others may enter and those of the groups they are in, own or
+/// run. A volume that lets them in shows its name; what is below one that does not is
+/// not there for them.
+struct Inside {
+    all: bool,
+    groups: BTreeSet<GroupId>,
+}
+
+impl Inside {
+    fn of(cx: &Cx<'_>, actor: &Actor, scope: TeamScope) -> Result<Self> {
+        let all = GroupService::sees_all(actor, scope);
+        let mut groups: BTreeSet<GroupId> = actor
+            .member_of
+            .iter()
+            .chain(&actor.owner_of)
+            .chain(&actor.admin_of)
+            .copied()
+            .collect();
+        if !all {
+            // Their own user group and the group of their primary gid, as Membership.
+            for (team, id) in &actor.posix_users {
+                let user = cx.store.user_get(*id)?;
+                for gid in [user.gid, crate::vo::Gid(user.uid.0)] {
+                    if let Some(g) = cx.store.group_find_by_gid(*team, gid)? {
+                        if g.gid == user.gid || matches!(g.kind, GroupKind::User { user_id } if user_id == *id) {
+                            groups.insert(g.id);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self { all, groups })
+    }
+
+    fn enters(&self, v: &Volume) -> bool {
+        self.all || v.other_mode != OtherMode::None || v.group.is_some_and(|g| self.groups.contains(&g))
+    }
+
+    /// Whether `v` is there for them at all: every volume above it lets them in, or it is
+    /// of a group they are in, own or run (theirs to look after even where a volume above
+    /// was closed after it was made).
+    fn reaches(&self, cx: &Cx<'_>, v: &Volume) -> Result<bool> {
+        if v.group.is_some_and(|g| self.groups.contains(&g)) {
+            return Ok(true);
+        }
+        let mut next = v.parent;
+        while let Some(p) = next.filter(|_| !self.all) {
+            let parent = cx.store.volume_get(p)?;
+            if !self.enters(&parent) {
+                return Ok(false);
+            }
+            next = parent.parent;
+        }
+        Ok(true)
+    }
+
+    /// A volume's page, or the level below it: 404 when it is not there for them, 403
+    /// when they may not look inside.
+    fn check(&self, cx: &Cx<'_>, v: &Volume) -> Result<()> {
+        if !self.reaches(cx, v)? {
+            return Err(DomainError::NotFound(format!("volume {}", v.id.0)));
+        }
+        if !self.enters(v) {
+            return Err(DomainError::Forbidden);
+        }
+        Ok(())
+    }
+
+    /// What the store leaves out below the volumes others may not enter: those of these
+    /// groups are looked into still. `None`: nothing is left out.
+    fn query(&self) -> Option<Vec<GroupId>> {
+        (!self.all).then(|| self.groups.iter().copied().collect())
     }
 }
 
@@ -711,16 +792,19 @@ impl VolumeService {
         Ok(changed)
     }
 
-    /// Every volume of the group, archived ones included.
-    pub fn list_for_group(cx: &Cx<'_>, actor: &Actor, group: GroupId) -> Result<Vec<Volume>> {
+    /// Every volume of the group, archived ones included, and whether the actor may look
+    /// inside it; not the ones below a volume they may not (DESIGN §10.9).
+    pub fn list_for_group(cx: &Cx<'_>, actor: &Actor, group: GroupId) -> Result<Vec<(Volume, bool)>> {
         let g = cx.store.group_get(group)?;
         let scope = cx.scope(g.team_id)?;
         authorize(actor, Action::ViewTeam(scope))?;
         GroupService::check_visible(actor, scope, &g)?;
+        let inside = Inside::of(cx, actor, scope)?;
         let mut out = Vec::new();
         for v in cx.store.volumes_of_group(group)? {
-            if !MountService::hidden(cx, actor, &cx.store.storage_get(v.storage)?)? {
-                out.push(v);
+            if !MountService::hidden(cx, actor, &cx.store.storage_get(v.storage)?)? && inside.reaches(cx, &v)? {
+                let enters = inside.enters(&v);
+                out.push((v, enters));
             }
         }
         Ok(out)
@@ -728,8 +812,14 @@ impl VolumeService {
 
     pub fn get(cx: &Cx<'_>, actor: &Actor, id: VolumeId) -> Result<(Volume, Storage)> {
         let (volume, storage, scope) = Self::load_for(cx, actor, id)?;
-        authorize(actor, Action::ViewTeam(scope))?;
+        Self::check_inside(cx, actor, scope, &volume)?;
         Ok((volume, storage))
+    }
+
+    /// The actor is in the team and may look inside the volume (DESIGN §10.9).
+    pub(crate) fn check_inside(cx: &Cx<'_>, actor: &Actor, scope: TeamScope, volume: &Volume) -> Result<()> {
+        authorize(actor, Action::ViewTeam(scope))?;
+        Inside::of(cx, actor, scope)?.check(cx, volume)
     }
 
     /// Whether `actor` could create a volume called `name` at `place` of `team` right now
@@ -1214,7 +1304,9 @@ impl VolumeService {
     /// One level of a storage, or a search through it, a page at a time (DESIGN §10.9).
     pub fn page(cx: &Cx<'_>, actor: &Actor, storage: ResourceId, ask: Browse) -> Result<Page> {
         let storage = StorageService::load_for(cx, actor, storage)?;
-        authorize(actor, Action::ViewTeam(cx.scope(storage.team_id)?))?;
+        let scope = cx.scope(storage.team_id)?;
+        authorize(actor, Action::ViewTeam(scope))?;
+        let inside = Inside::of(cx, actor, scope)?;
         let text = ask.text.as_deref().map(str::trim).filter(|t| !t.is_empty());
         let place = match (ask.parent, text) {
             (None, None) if ask.open => VolumePlace::Anywhere,
@@ -1225,6 +1317,7 @@ impl VolumeService {
                 if parent.storage != storage.id {
                     return Err(DomainError::NotFound(format!("volume {}", p.0)));
                 }
+                inside.check(cx, &parent)?;
                 match found {
                     None => VolumePlace::Children(p),
                     Some(_) => VolumePlace::Under(parent.path),
@@ -1247,6 +1340,7 @@ impl VolumeService {
             groups: ask.mine.then_some(groups),
             open: ask.open,
             archived: ask.archived,
+            looked_into: inside.query(),
             limit: ask.limit.clamp(1, MAX_PAGE),
             offset: ask.offset,
         })?;
@@ -1257,12 +1351,16 @@ impl VolumeService {
         };
         let items = rows
             .into_iter()
-            .map(|r| Listed {
-                access: mine.access(&r.volume, r.group.as_ref()),
-                pinned: pins.contains(&r.volume.id),
-                children: r.children,
-                group: r.group,
-                volume: r.volume,
+            .map(|r| {
+                let enters = inside.enters(&r.volume);
+                Listed {
+                    access: mine.access(&r.volume, r.group.as_ref()),
+                    enters,
+                    pinned: pins.contains(&r.volume.id),
+                    children: if enters { r.children } else { 0 },
+                    group: r.group,
+                    volume: r.volume,
+                }
             })
             .collect();
         Ok(Page { items, total })
@@ -1272,7 +1370,7 @@ impl VolumeService {
     /// level first.
     pub fn one(cx: &Cx<'_>, actor: &Actor, id: VolumeId) -> Result<(Listed, Storage, Vec<Volume>)> {
         let (volume, storage, scope) = Self::load_for(cx, actor, id)?;
-        authorize(actor, Action::ViewTeam(scope))?;
+        Self::check_inside(cx, actor, scope, &volume)?;
         let mut above = Vec::new();
         let mut next = volume.parent;
         while let Some(p) = next {
@@ -1297,6 +1395,7 @@ impl VolumeService {
         };
         let listed = Listed {
             access: Membership::of(cx, actor)?.access(&volume, group.as_ref()),
+            enters: true,
             pinned,
             children,
             group,
@@ -1307,10 +1406,11 @@ impl VolumeService {
 
     /// Keeps a volume on the asker's overview, or takes it off again.
     pub fn pin(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId, on: bool) -> Result<()> {
-        let (_, _, scope) = Self::load_for(cx, actor, id)?;
+        let (volume, _, scope) = Self::load_for(cx, actor, id)?;
         authorize(actor, Action::ViewTeam(scope))?;
         let account = actor.account_id.ok_or(DomainError::Unauthenticated)?;
         if on {
+            Inside::of(cx, actor, scope)?.check(cx, &volume)?;
             cx.store.pin_set(account, id, cx.now)
         } else {
             cx.store.pin_unset(account, id)
@@ -1341,10 +1441,11 @@ impl VolumeService {
         }
         for id in &pins {
             if !volumes.iter().any(|v| v.id == *id) {
-                // A pin on a volume of a team the actor has left is not shown.
+                // A pin on a volume of a team the actor has left, or one they may no
+                // longer look inside, is not shown.
                 if let Ok(v) = cx.store.volume_get(*id) {
                     let team = cx.store.storage_get(v.storage)?.team_id;
-                    if authorize(actor, Action::ViewTeam(cx.scope(team)?)).is_ok() {
+                    if Self::check_inside(cx, actor, cx.scope(team)?, &v).is_ok() {
                         volumes.push(v);
                     }
                 }
@@ -1364,6 +1465,7 @@ impl VolumeService {
                 storage: cx.store.storage_get(volume.storage)?,
                 listed: Listed {
                     access: membership.access(&volume, group.as_ref()),
+                    enters: true,
                     pinned: pins.contains(&volume.id),
                     children: 0,
                     group,

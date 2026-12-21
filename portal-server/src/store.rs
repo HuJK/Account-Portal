@@ -1855,6 +1855,23 @@ impl Store for SqliteStore<'_> {
             let ids: Vec<i64> = groups.iter().map(|g| g.0).collect();
             args.push(Value::Text(serde_json::to_string(&ids).unwrap_or_default()));
         }
+        if let Some(groups) = &q.looked_into {
+            // Everything below the closed volumes, found down the parent links; their own
+            // groups' volumes stay.
+            wher.push(
+                "(v.group_id IN (SELECT value FROM json_each(?)) OR v.id NOT IN (WITH RECURSIVE below(id) AS ( \
+                   SELECT c.id FROM volumes c JOIN volumes a ON a.id = c.parent_id \
+                   WHERE a.resource_id = ? AND a.other_mode = 'none' \
+                     AND (a.group_id IS NULL OR a.group_id NOT IN (SELECT value FROM json_each(?))) \
+                   UNION ALL SELECT c.id FROM volumes c JOIN below b ON c.parent_id = b.id) \
+                 SELECT id FROM below))"
+                    .into(),
+            );
+            let ids = serde_json::to_string(&groups.iter().map(|g| g.0).collect::<Vec<_>>()).unwrap_or_default();
+            args.push(Value::Text(ids.clone()));
+            args.push(Value::Integer(q.storage.0));
+            args.push(Value::Text(ids));
+        }
         let from = format!(
             "FROM volumes v LEFT JOIN groups g ON g.id = v.group_id WHERE {}",
             wher.join(" AND ")
