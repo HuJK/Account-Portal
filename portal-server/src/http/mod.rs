@@ -473,6 +473,14 @@ fn management() -> Router<AppRef> {
         .route("/teams/{team}/roles", get(roles::bindings))
         .route("/teams/{team}/roles/{role}", put(roles::set))
         .route("/groups/{group}/members", put(people::group_members))
+        .route("/groups/{group}/invitations", post(people::group_invite))
+        .route(
+            "/groups/{group}/invitations/{username}",
+            axum::routing::delete(people::group_uninvite),
+        )
+        .route("/me/invitations", get(people::my_invitations))
+        .route("/me/invitations/{group}/accept", post(people::invitation_accept))
+        .route("/me/invitations/{group}/decline", post(people::invitation_decline))
         .route("/groups/{group}/admins", put(people::group_admins))
         .route("/groups/{group}/planners", put(people::group_planners))
         .route("/groups/{group}/owner", put(people::group_owner))

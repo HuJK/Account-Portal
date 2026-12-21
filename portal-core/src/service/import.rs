@@ -319,7 +319,7 @@ impl ImportService {
                     list.push(m);
                 }
             }
-            GroupService::set_members(cx, actor, group.id, &list)?;
+            GroupService::import_members(cx, actor, group.id, &list)?;
             if matches!(plan.ops.get(id), Some(Op::Group(g)) if g.existing) {
                 out.updated_groups.push(name);
             }

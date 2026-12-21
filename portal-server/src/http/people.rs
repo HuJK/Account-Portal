@@ -527,6 +527,71 @@ pub async fn group_members(
     .await
 }
 
+/// Asks people into the group; they join once they say yes (DESIGN §2.4).
+pub async fn group_invite(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<UsersReq>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        Ok(Json(views::group_detail(&GroupService::invite(
+            cx,
+            &who.actor,
+            GroupId(id),
+            &req.users,
+        )?)))
+    })
+    .await
+}
+
+pub async fn group_uninvite(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path((id, username)): Path<(i64, String)>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        Ok(Json(views::group_detail(&GroupService::cancel_invitation(
+            cx,
+            &who.actor,
+            GroupId(id),
+            &username,
+        )?)))
+    })
+    .await
+}
+
+/// The project groups the asker is invited into.
+pub async fn my_invitations(State(app): State<AppRef>, headers: HeaderMap) -> Api {
+    app.read_as(&headers, move |cx, who| {
+        let items: Vec<Value> = GroupService::my_invitations(cx, &who.actor)?
+            .iter()
+            .map(|i| {
+                let mut g = views::group(&i.group);
+                g["team"] = json!(i.team.name);
+                json!({ "group": g, "by": i.by, "at": i.at })
+            })
+            .collect();
+        Ok(Json(json!({ "invitations": items })))
+    })
+    .await
+}
+
+pub async fn invitation_accept(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i64>) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        Ok(Json(views::group(&GroupService::accept(cx, &who.actor, GroupId(id))?)))
+    })
+    .await
+}
+
+pub async fn invitation_decline(State(app): State<AppRef>, headers: HeaderMap, Path(id): Path<i64>) -> Api<StatusCode> {
+    app.write_as(&headers, move |cx, who| {
+        GroupService::decline(cx, &who.actor, GroupId(id))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
 /// Members who may ask for the group's plans besides its owner and admins (§11.2).
 pub async fn group_planners(
     State(app): State<AppRef>,

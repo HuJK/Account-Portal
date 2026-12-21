@@ -1130,6 +1130,44 @@ impl Store for SqliteStore<'_> {
         }
         Ok(())
     }
+    fn invitation_insert(&mut self, group: GroupId, user: UserId, by: Option<AccountId>, now: i64) -> Result<()> {
+        self.exec(
+            "INSERT OR IGNORE INTO group_invitations (group_id, user_id, invited_by, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![group.0, user.0, by.map(|a| a.0), now],
+        )?;
+        Ok(())
+    }
+    fn invitation_get(&self, group: GroupId, user: UserId) -> Result<Option<Invitation>> {
+        Ok(self
+            .rows(
+                "SELECT group_id, user_id, invited_by, created_at FROM group_invitations WHERE group_id = ?1 AND user_id = ?2",
+                [group.0, user.0],
+                invitation,
+            )?
+            .pop())
+    }
+    fn invitation_delete(&mut self, group: GroupId, user: UserId) -> Result<bool> {
+        Ok(self.exec(
+            "DELETE FROM group_invitations WHERE group_id = ?1 AND user_id = ?2",
+            [group.0, user.0],
+        )? > 0)
+    }
+    fn invitations_of_group(&self, group: GroupId) -> Result<Vec<Invitation>> {
+        self.rows(
+            "SELECT i.group_id, i.user_id, i.invited_by, i.created_at FROM group_invitations i \
+             JOIN users u ON u.id = i.user_id WHERE i.group_id = ?1 ORDER BY u.username",
+            [group.0],
+            invitation,
+        )
+    }
+    fn invitations_of_user(&self, user: UserId) -> Result<Vec<Invitation>> {
+        self.rows(
+            "SELECT group_id, user_id, invited_by, created_at FROM group_invitations \
+             WHERE user_id = ?1 ORDER BY created_at, group_id",
+            [user.0],
+            invitation,
+        )
+    }
     fn group_admins(&self, id: GroupId) -> Result<Vec<UserId>> {
         let ids = self.ids(
             "SELECT m.user_id FROM group_admins m JOIN users u ON u.id = m.user_id WHERE m.group_id = ?1 ORDER BY u.username",
@@ -2852,6 +2890,15 @@ fn ssh_key(r: &Row<'_>) -> rusqlite::Result<SshKey> {
         user_id: UserId(r.get(1)?),
         key: r.get(2)?,
         comment: r.get(3)?,
+    })
+}
+
+fn invitation(r: &Row<'_>) -> rusqlite::Result<Invitation> {
+    Ok(Invitation {
+        group: GroupId(r.get(0)?),
+        user: UserId(r.get(1)?),
+        invited_by: r.get::<_, Option<i64>>(2)?.map(AccountId),
+        created_at: r.get(3)?,
     })
 }
 

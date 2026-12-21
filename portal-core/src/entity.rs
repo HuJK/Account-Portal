@@ -563,6 +563,15 @@ pub struct QuotaOverride {
     pub bytes: Option<u64>,
 }
 
+/// Somebody asked into a project group, waiting for their yes (DESIGN §2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invitation {
+    pub group: GroupId,
+    pub user: UserId,
+    pub invited_by: Option<AccountId>,
+    pub created_at: i64,
+}
+
 /// One thing a person was told (DESIGN §2.10).
 #[derive(Debug, Clone)]
 pub struct Notification {

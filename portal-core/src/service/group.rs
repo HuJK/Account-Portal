@@ -92,6 +92,18 @@ pub struct GroupDetail {
     pub members: Vec<String>,
     /// Members given the entitlement `plans` (DESIGN §11.2); the owner and admins have it anyway.
     pub planners: Vec<String>,
+    /// Asked in, not yet answered (DESIGN §2.4).
+    pub invited: Vec<String>,
+}
+
+/// An invitation as the person asked sees it.
+#[derive(Debug, Clone)]
+pub struct MyInvitation {
+    pub group: Group,
+    pub team: Team,
+    /// The login of whoever asked.
+    pub by: Option<String>,
+    pub at: i64,
 }
 
 /// The entitlement to ask for a group's plans and look after them (DESIGN §11.2).
@@ -171,9 +183,18 @@ impl GroupService {
     }
 
     pub fn get(cx: &Cx<'_>, actor: &Actor, id: GroupId) -> Result<GroupDetail> {
-        let (group, _, scope) = Self::load(cx, id)?;
+        let (group, team, scope) = Self::load(cx, id)?;
         authorize(actor, Action::ViewTeam(scope))?;
-        Self::check_visible(actor, scope, &group)?;
+        // Whoever is asked in sees what they are asked into, a private group too.
+        let asked = || -> Result<bool> {
+            Ok(match actor.user_in(team.id) {
+                Some(me) => cx.store.invitation_get(id, me)?.is_some(),
+                None => false,
+            })
+        };
+        if Self::check_visible(actor, scope, &group).is_err() && !asked()? {
+            return Err(DomainError::NotFound(format!("group {}", id.0)));
+        }
         let name = |id: UserId| cx.store.user_get(id).map(|u| u.username.as_str().to_string());
         // team-everyone's owner is root, nobody of the team: none here, `kind` says which.
         let owner = match group.kind {
@@ -187,6 +208,7 @@ impl GroupService {
             admins: names(cx.store.group_admins(id)?)?,
             members: names(cx.store.group_members(id)?)?,
             planners: names(cx.store.group_entitled(id, PLANS)?)?,
+            invited: names(cx.store.invitations_of_group(id)?.into_iter().map(|i| i.user).collect())?,
             group,
         })
     }
@@ -494,7 +516,9 @@ impl GroupService {
         Self::get(cx, actor, id)
     }
 
-    /// Replaces the member list. With `max_groups_per_user` set, nobody is added past it
+    /// Replaces the member list. Taking people out is for whoever manages the members;
+    /// putting people in without asking them takes `groups.add_members` (team admins), the
+    /// others invite (DESIGN §2.4). With `max_groups_per_user` set, nobody is added past it
     /// (the fallback for NFS servers that only see 16 groups, DESIGN §10.5).
     pub fn set_members(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, usernames: &[String]) -> Result<GroupDetail> {
         let (group, team, scope) = Self::load(cx, id)?;
@@ -502,19 +526,63 @@ impl GroupService {
         Self::check_not_special(&group)?;
         let users = Self::resolve(cx, team.id, usernames)?;
         let before = cx.store.group_members(id)?;
-        if let Some(limit) = team.max_groups_per_user {
-            let mut over = Vec::new();
-            for user in users.iter().filter(|u| !before.contains(&u.id)) {
-                if cx.store.memberships_count(user.id)? >= limit {
-                    over.push(user.username.as_str().to_string());
-                }
-            }
-            if !over.is_empty() {
-                return conflict(format!(
-                    "a user may be in at most {limit} groups in this team; already there: {over:?}"
-                ));
+        let adds: Vec<&str> = users
+            .iter()
+            .filter(|u| !before.contains(&u.id))
+            .map(|u| u.username.as_str())
+            .collect();
+        if !adds.is_empty() && authorize(actor, Action::AddMembers(scope)).is_err() {
+            return Err(DomainError::Conflict(format!(
+                "joining takes their yes: invite them instead (POST /groups/{}/invitations): {adds:?}",
+                id.0
+            )));
+        }
+        Self::write_members(cx, actor, &group, &team, scope, &users)?;
+        Self::get(cx, actor, id)
+    }
+
+    /// The members a bulk import gives a group: whoever may import puts them in (DESIGN §5).
+    pub(super) fn import_members(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, usernames: &[String]) -> Result<()> {
+        let (group, team, scope) = Self::load(cx, id)?;
+        authorize(actor, Action::Import(scope))?;
+        Self::check_not_special(&group)?;
+        let users = Self::resolve(cx, team.id, usernames)?;
+        Self::write_members(cx, actor, &group, &team, scope, &users)
+    }
+
+    fn check_room(cx: &Cx<'_>, team: &Team, users: &[&User]) -> Result<()> {
+        let Some(limit) = team.max_groups_per_user else {
+            return Ok(());
+        };
+        let mut over = Vec::new();
+        for user in users {
+            if cx.store.memberships_count(user.id)? >= limit {
+                over.push(user.username.as_str().to_string());
             }
         }
+        if !over.is_empty() {
+            return conflict(format!(
+                "a user may be in at most {limit} groups in this team; already there: {over:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_members(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        group: &Group,
+        team: &Team,
+        scope: TeamScope,
+        users: &[User],
+    ) -> Result<()> {
+        let id = group.id;
+        let before = cx.store.group_members(id)?;
+        Self::check_room(
+            cx,
+            team,
+            &users.iter().filter(|u| !before.contains(&u.id)).collect::<Vec<_>>(),
+        )?;
         let ids: Vec<UserId> = users.iter().map(|u| u.id).collect();
         cx.store.group_set_members(id, &ids)?;
         let names = |pick: &dyn Fn(&UserId) -> bool| -> Result<Vec<String>> {
@@ -541,10 +609,7 @@ impl GroupService {
                     .map(|u| (*u, "member.removed")),
             )
             .collect();
-        let by = match actor.account_id {
-            Some(a) => cx.store.account_get(a).map(|a| a.login).unwrap_or_default(),
-            None => String::new(),
-        };
+        let by = Self::login_of(cx, actor.account_id);
         for (user, kind) in changes {
             let to = NoticeService::account_of(cx, user)?;
             NoticeService::send(
@@ -554,7 +619,7 @@ impl GroupService {
                 Notice {
                     kind,
                     team: Some(team.id),
-                    data: json!({ "team": team.name, "group": group.name.as_str(), "label": Self::label(&group),
+                    data: json!({ "team": team.name, "group": group.name.as_str(), "label": Self::label(group),
                                   "by": by }),
                     link: format!("/groups/{}", id.0),
                 },
@@ -564,10 +629,182 @@ impl GroupService {
             actor,
             AuditScope::Team(scope),
             "group.set_members",
-            Self::target(&team, group.name.as_str()),
+            Self::target(team, group.name.as_str()),
             json!({ "added": added, "removed": removed }),
+        )
+    }
+
+    fn login_of(cx: &Cx<'_>, account: Option<AccountId>) -> String {
+        account
+            .and_then(|a| cx.store.account_get(a).ok())
+            .map(|a| a.login)
+            .unwrap_or_default()
+    }
+
+    /// Asks people into the group (DESIGN §2.4): whoever manages its members, or may put
+    /// people in anyway. They join once they say yes; somebody already asked stays asked.
+    pub fn invite(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, usernames: &[String]) -> Result<GroupDetail> {
+        let (group, team, scope) = Self::load(cx, id)?;
+        if authorize(actor, Action::AddMembers(scope)).is_err() {
+            authorize(actor, Action::EditMembers { scope, group: id })?;
+        }
+        Self::check_not_special(&group)?;
+        let users = Self::resolve(cx, team.id, usernames)?;
+        let members = cx.store.group_members(id)?;
+        let already: Vec<&str> = users
+            .iter()
+            .filter(|u| members.contains(&u.id))
+            .map(|u| u.username.as_str())
+            .collect();
+        if !already.is_empty() {
+            return conflict(format!("already members: {already:?}"));
+        }
+        let ids: Vec<UserId> = users.iter().map(|u| u.id).collect();
+        Self::send_invitations(cx, Some(actor), actor.account_id, &group, &team, &ids)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "group.invite",
+            Self::target(&team, group.name.as_str()),
+            json!({ "users": users.iter().map(|u| u.username.as_str()).collect::<Vec<_>>() }),
         )?;
         Self::get(cx, actor, id)
+    }
+
+    /// Writes the invitations and tells each person, once: asking again changes nothing.
+    pub(super) fn send_invitations(
+        cx: &mut Cx<'_>,
+        actor: Option<&Actor>,
+        by: Option<AccountId>,
+        group: &Group,
+        team: &Team,
+        users: &[UserId],
+    ) -> Result<()> {
+        let login = Self::login_of(cx, by);
+        for user in users {
+            if cx.store.invitation_get(group.id, *user)?.is_some() {
+                continue;
+            }
+            cx.store.invitation_insert(group.id, *user, by, cx.now)?;
+            let to = NoticeService::account_of(cx, *user)?;
+            NoticeService::send(
+                cx,
+                actor,
+                to,
+                Notice {
+                    kind: "group.invited",
+                    team: Some(team.id),
+                    data: json!({ "team": team.name, "group": group.name.as_str(), "label": Self::label(group),
+                                  "by": login }),
+                    link: "/todo".into(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Takes an invitation back, before it is answered.
+    pub fn cancel_invitation(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, username: &str) -> Result<GroupDetail> {
+        let (group, team, scope) = Self::load(cx, id)?;
+        if authorize(actor, Action::AddMembers(scope)).is_err() {
+            authorize(actor, Action::EditMembers { scope, group: id })?;
+        }
+        let user = Self::resolve(cx, team.id, &[username.to_string()])?.remove(0);
+        if !cx.store.invitation_delete(id, user.id)? {
+            return Err(DomainError::NotFound(format!("invitation of {username}")));
+        }
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "group.uninvite",
+            Self::target(&team, group.name.as_str()),
+            json!({ "user": username }),
+        )?;
+        Self::get(cx, actor, id)
+    }
+
+    /// What the asker's users are asked into, oldest first.
+    pub fn my_invitations(cx: &Cx<'_>, actor: &Actor) -> Result<Vec<MyInvitation>> {
+        let mut out = Vec::new();
+        for (team, user) in &actor.posix_users {
+            let team = cx.store.team_get(*team)?;
+            for i in cx.store.invitations_of_user(*user)? {
+                out.push(MyInvitation {
+                    group: cx.store.group_get(i.group)?,
+                    team: team.clone(),
+                    by: i.invited_by.map(|a| Self::login_of(cx, Some(a))),
+                    at: i.created_at,
+                });
+            }
+        }
+        out.sort_by_key(|i| i.at);
+        Ok(out)
+    }
+
+    /// The asker's own invitation into `id`, and their user it is for.
+    fn my_invitation(cx: &Cx<'_>, actor: &Actor, id: GroupId) -> Result<(Group, Team, TeamScope, User, Invitation)> {
+        let (group, team, scope) = Self::load(cx, id)?;
+        let missing = || DomainError::NotFound(format!("invitation into group {}", id.0));
+        let me = actor.user_in(team.id).ok_or_else(missing)?;
+        let invitation = cx.store.invitation_get(id, me)?.ok_or_else(missing)?;
+        Ok((group, team, scope, cx.store.user_get(me)?, invitation))
+    }
+
+    /// Says yes: the asker joins (DESIGN §2.4). Their running containers restart to take the
+    /// group's gid (§11.3); the page says so before they press it.
+    pub fn accept(cx: &mut Cx<'_>, actor: &Actor, id: GroupId) -> Result<Group> {
+        let (group, team, scope, me, invitation) = Self::my_invitation(cx, actor, id)?;
+        Self::check_not_special(&group)?;
+        Self::check_room(cx, &team, &[&me])?;
+        let mut members = cx.store.group_members(id)?;
+        members.push(me.id);
+        cx.store.group_set_members(id, &members)?;
+        Self::answered(cx, actor, &group, &team, &me, &invitation, "invitation.accepted")?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "group.join",
+            Self::target(&team, group.name.as_str()),
+            json!({ "user": me.username.as_str(), "invited_by": invitation.invited_by.map(|a| a.0) }),
+        )?;
+        cx.store.group_get(id)
+    }
+
+    /// Says no: the invitation goes, and whoever asked hears of it.
+    pub fn decline(cx: &mut Cx<'_>, actor: &Actor, id: GroupId) -> Result<()> {
+        let (group, team, scope, me, invitation) = Self::my_invitation(cx, actor, id)?;
+        cx.store.invitation_delete(id, me.id)?;
+        Self::answered(cx, actor, &group, &team, &me, &invitation, "invitation.declined")?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "group.decline",
+            Self::target(&team, group.name.as_str()),
+            json!({ "user": me.username.as_str() }),
+        )
+    }
+
+    fn answered(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        group: &Group,
+        team: &Team,
+        me: &User,
+        invitation: &Invitation,
+        kind: &'static str,
+    ) -> Result<()> {
+        NoticeService::send(
+            cx,
+            Some(actor),
+            invitation.invited_by,
+            Notice {
+                kind,
+                team: Some(team.id),
+                data: json!({ "team": team.name, "group": group.name.as_str(), "label": Self::label(group),
+                              "user": me.username.as_str() }),
+                link: format!("/groups/{}", group.id.0),
+            },
+        )
     }
 
     /// Who is in a special group, and who owns it, nobody changes (DESIGN §2.4): a user group

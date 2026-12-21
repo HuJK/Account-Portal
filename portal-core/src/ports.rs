@@ -269,6 +269,16 @@ pub trait Store {
     fn group_set_members(&mut self, id: GroupId, members: &[UserId]) -> Result<()>;
     fn group_admins(&self, id: GroupId) -> Result<Vec<UserId>>;
     fn group_set_admins(&mut self, id: GroupId, admins: &[UserId]) -> Result<()>;
+    /// Invitations into a group (DESIGN §2.4); asking again keeps the first one. Becoming a
+    /// member takes the invitation away.
+    fn invitation_insert(&mut self, group: GroupId, user: UserId, by: Option<AccountId>, now: i64) -> Result<()>;
+    fn invitation_get(&self, group: GroupId, user: UserId) -> Result<Option<Invitation>>;
+    /// Whether there was one.
+    fn invitation_delete(&mut self, group: GroupId, user: UserId) -> Result<bool>;
+    /// By username.
+    fn invitations_of_group(&self, group: GroupId) -> Result<Vec<Invitation>>;
+    /// Oldest first.
+    fn invitations_of_user(&self, user: UserId) -> Result<Vec<Invitation>>;
     /// Members given an entitlement of the group (DESIGN §11.2), and setting them: only
     /// members; leaving the group takes it away.
     fn group_entitled(&self, id: GroupId, entitlement: &str) -> Result<Vec<UserId>>;

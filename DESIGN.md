@@ -230,7 +230,7 @@ PUT    /nodes/{n}/host-groups/{docker|sudo}      # {users: [username]}：整份�
   - 建立草稿的帳號已經不在。
 - **兩份草稿搶同一個名稱或位置**：先通過的那份建好之後，第二份在同意時會被擋下。審核的人可以直接改草稿（改 id、改存放區名稱、移除某個存放區），或退回讓申請人自己改。
 - **通過或建立之後**，依序：
-  1. 分配 gid，建立專案群組（主人是 owner 與第一個成員，加上草稿裡的成員）；
+  1. 分配 gid，建立專案群組（主人是 owner 與第一個成員）；草稿裡的其他成員收到邀請，接受才加入（v0.38，見下方「加入專案群組要本人同意」）；
   2. 以**建立草稿的人**的身分建立每個存放區，模板照套；
   3. 刪除草稿。
 
@@ -251,7 +251,7 @@ GET    /teams/{team}/drafts                      # 看得到的草稿
 GET    /drafts/{d}                               # 草稿、規劃的存放區、problems: [{volume?, code, detail}]、
                                                  #   may: {edit, submit, withdraw, create, decide, delete}
 PATCH  /drafts/{d}                               # {name?, display_name?, visibility?, description?, quota?}
-PUT    /drafts/{d}/members                       # {users: [username]}：主人以外的成員
+PUT    /drafts/{d}/members                       # {users: [username]}：主人以外的成員；建立時邀請他們（v0.38）
 POST   /drafts/{d}/volumes                       # {storage | parent, name, template?}：不給 = 位置的預設模板，"" = 不用
 PATCH  /drafts/{d}/volumes/{v}                   # {name}
 DELETE /drafts/{d}/volumes/{v}
@@ -281,6 +281,38 @@ DELETE /drafts/{d}
 - 這是 portal 上的可見度，不是機密：節點上的 `/etc/group` 列出所有群組與成員（`getent group` 看得到），NAS 上的目錄名稱照目錄權限、`ls -l` 也顯示群組名稱。不能讓人知道的名稱不要拿來當群組名稱。
 - 草稿照它自己的規則（見上）：主人、管理群組的人，以及提交後審核的人看得到。
 
+**加入專案群組要本人同意（v0.38）**
+
+- **邀請**：管理成員的人（owner、admin、team admin）邀請 team 裡的 user。對方收到通知（`group.invited`），待辦多一項「專案群組的邀請」（§2.10），按「接受」才成為成員；拒絕的話，邀請的人會收到通知。
+  - 回覆之前，管理成員的人可以撤回邀請。
+  - 已經邀請過的人再邀一次不會重複通知；已經是成員的人不能再邀請。
+- **直接加入**：有 `groups.add_members` 的人可以不經同意，把人加進 team 裡任何專案群組（`PUT /groups/{g}/members` 裡多出來的人）。目前只有 team admin 有這個權限，之後也可以放進角色（§3.1）。
+  - 其他人用這個 API 加人一律 409，訊息請他改用邀請。
+  - 批量匯入（§5）照舊直接寫入成員：那是有 `import.run` 的人在做。
+- **移出不需要同意**：管理成員的人照舊可以把人移出，立即生效。
+- **草稿的成員**（§2.9）：專案建立時只有主人是成員，草稿裡的其他人收到邀請，邀請人記為建立草稿的帳號。
+- **私密群組**：被邀請、還沒回覆的人看得到這個群組的頁面（名稱、說明、成員），看不到它的存放區與計畫；拒絕或被撤回之後就又看不到了。
+- **人數上限**：`max_groups_per_user`（§10.5）在接受的那一刻檢查。
+- **容器要重啟**（§11.3）：容器裡對應的群組 id 是啟動那一刻的，所以群組變動要重啟才生效。
+  - **被移出**：運行中的容器**立刻**重啟。否則容器裡的 root 仍能拿舊群組的權限碰到它的檔案。
+  - **加入**（接受邀請或被直接加入）：和 GPU 變動一樣，寬限 5 分鐘再重啟，hub 會通知使用者。接受前的確認視窗會先說明。
+- **主機上**：群組成員在登入時才生效（§6.3），已經開著的 ssh session 要重新登入才會變。
+
+```
+POST   /groups/{g}/invitations                   # {users: [username]}：邀請；已是成員 409。回傳群組，多了 invited: [username]
+DELETE /groups/{g}/invitations/{username}        # 撤回
+GET    /me/invitations                           # {invitations: [{group, by, at}]}：我被邀請加入的
+POST   /me/invitations/{g}/accept                # 接受：成為成員，回傳群組
+POST   /me/invitations/{g}/decline               # 拒絕：204
+PUT    /groups/{g}/members                       # 移出照舊；多出來的人要 groups.add_members，否則 409
+
+CREATE TABLE group_invitations (group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+                                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                                invited_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                                created_at INTEGER NOT NULL, PRIMARY KEY (group_id, user_id)) STRICT;
+-- trigger：邀請的人與群組同 team；成為成員時刪掉邀請（直接加入也一樣）
+```
+
 **專案須知（v0.25）**
 
 - team 可以寫一份給成員看的專案須知（`teams.project_notes`），例如怎麼取名、存放區怎麼分類、舊資料怎麼搬。
@@ -299,7 +331,8 @@ GET    /teams/{team}                             # 多了 project_notes
 側邊欄多了「待辦」與「通知」，各帶一個數字；換頁時與每分鐘更新一次。
 
 - **待辦**（有權決定的人才看得到：team admin、審核員）：等待審核的註冊申請與專案草稿（v0.25 起是草稿，§2.9）。不另外存一份，每次從申請本身算出來，所以任何一位審核的人決定之後，所有人的待辦都一起消失。專案草稿可以直接在待辦頁同意（可改容量上限）或退回，也可以打開草稿頁看規劃的存放區與問題；註冊申請連到 team 的「註冊審核」分頁，在那裡可以改帳號名稱與 uid。
-- **通知**（每個 portal 帳號一份，存在 `notifications`）：我的註冊被同意或退回（附原因）；我提交的專案草稿被同意（審核時改了容量會註明，連到建好的群組）或退回（附原因，連到草稿）；我被加進或移出某個專案群組（註明是誰）；我要求的 NAS 工作（改名、刪除、封存、還原、永久刪除、匯入、修正權限）完成、失敗或取消。自動排的「計算大小」不通知。
+  - **專案群組的邀請**（v0.38，§2.9）：被邀請的人自己的待辦，可以直接接受或拒絕。所以側邊欄的「待辦」在有權決定的人以外，只要有待辦也會出現。
+- **通知**（每個 portal 帳號一份，存在 `notifications`）：我的註冊被同意或退回（附原因）；我提交的專案草稿被同意（審核時改了容量會註明，連到建好的群組）或退回（附原因，連到草稿）；我被加進或移出某個專案群組（註明是誰）；我被邀請加入專案群組（`group.invited`），以及我邀請的人接受或拒絕（`invitation.accepted`、`invitation.declined`，v0.38）；我要求的 NAS 工作（改名、刪除、封存、還原、永久刪除、匯入、修正權限）完成、失敗或取消。自動排的「計算大小」不通知。
 - **有東西等著審核時，通知能審的人**（v0.33）：註冊申請（`registration.asked`）、送審的專案草稿（`group.asked`）、身分申請（`identity.asked`）、沒有自動核准的 GPU 計畫或變更（`gpu.asked`，只給看得到整個計畫的人）。對象和待辦用同一套權限檢查（每個帳號照它的權限算一次），申請人自己不通知。
 - **不通知自己做的事**：例如審核的人不會收到自己退回的通知。
 - 每則有已讀／未讀；點了就標為已讀並前往相關頁面，也可以全部標為已讀。每個帳號只保留最近 200 則。
@@ -314,7 +347,7 @@ GET    /teams/{team}                             # 多了 project_notes
 
 ```
 GET  /me/badges                                   # {unread, todo}：側邊欄的兩個數字
-GET  /me/todo                                     # {items: [{kind: registration|group, team, id, name, by, at, detail, link}]}
+GET  /me/todo                                     # {items: [{kind: registration|group|invitation, team, id, name, by, at, detail, link}]}
 GET  /me/notifications?limit=50&before=<id>      # {unread, items: [{id, kind, data, link, created_at, read}]}，新的在前
 POST /me/notifications/read                       # {ids?}：不給 ids 就是全部；回 {unread}
 GET  /push/key                                    # {key}：server 的 VAPID 公鑰（base64url），給瀏覽器訂閱用
@@ -443,7 +476,9 @@ CREATE UNIQUE INDEX identity_requests_pending ON identity_requests(identity_id, 
 | 設定 user 的 docker / sudo 屬性（§2.8） | ✅ | ✅ | ✅ | | | |
 | resource.group_id 重新指派（group 懸空後） | ✅ | ✅ | ✅ | | | |
 | 管理 group admins 名單 | ✅ | ✅ | ✅ | ✅ | | |
-| 管理 group members | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| 邀請成員、撤回邀請、移出成員（§2.9，v0.38） | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| 不經同意直接加入成員（`groups.add_members`） | ✅ | ✅ | ✅ | | | |
+| 接受或拒絕加入專案群組的邀請 | | | | | | ✅ |
 | 管理 group 的存放區：建立、改權限、封存、解除封存（§10.6） | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | 把存放區轉給別的 group | ✅ | ✅ | ✅ | ✅（兩邊都是 owner） | | |
 | 代表 group 申請、編輯、撤回、結束伺服器與 GPU 的計畫（§11.2） | ✅ | ✅ | ✅ | ✅ | ✅ | 自己的 user group；被給「申請計畫」的成員 |
@@ -467,7 +502,7 @@ range 是 org 分配給 team 的資源，讓 team admin 自己改等於沒有隔
 
 權限系統採用常見的三段式（Kubernetes RBAC、雲端 IAM 都是這個形狀）：**權限**是一件可以做的事；**角色**是一組權限加上名稱；**綁定**把角色交給某個 portal 帳號，並限定在一個範圍內（目前是 team）。
 
-- **權限**（寫死在程式裡，新增功能時新增）：`users.manage`、`users.host_groups`、`groups.manage`、`groups.approve`、`registrations.decide`、`tokens.manage`、`import.run`、`audit.view`，v0.27 起多了 `gpus.approve`（§11.2）。每個需要管理權的動作對應一個權限，判斷仍然集中在 `authorize` 一處。
+- **權限**（寫死在程式裡，新增功能時新增）：`users.manage`、`users.host_groups`、`groups.manage`、`groups.approve`、`registrations.decide`、`tokens.manage`、`import.run`、`audit.view`，v0.27 起多了 `gpus.approve`（§11.2），v0.38 起多了 `groups.add_members`（不經同意把人加進專案群組，§2.9）。每個需要管理權的動作對應一個權限，判斷仍然集中在 `authorize` 一處。
 - **原有的管理員不變**：system admin、org admin、team admin 仍然記在各自的表裡，等於在自己的範圍內擁有全部權限，不需要綁定。上表（§3）對他們照舊成立。
 - **角色**是資料列（`roles`），不是寫死的 enum。內建兩個：`reviewer`（審核員：`registrations.decide`、`groups.approve`）與 `auditor`（稽核員：`audit.view`）。之後要有「只能管 user」「只能管 token」之類的角色，新增一列就行，程式不用改。
 - **綁定**（`role_bindings`）：角色、帳號、team。由 team admin 指派；角色本身不能指派角色。帳號不必是那個 team 的 user：綁了角色就看得到那個 team。
@@ -529,6 +564,7 @@ GET/POST/PATCH/DELETE /teams/{team}/groups       # user group 拒絕 DELETE/改 
                                                  # kind：user | everyone | normal
                                                  # name = id（節點上的群組名稱，^[a-z_][a-z0-9_-]{0,31}$）；display_name = 名稱，可有大寫、空白、. 與中文，owner 也能改
 PUT    /groups/{g}/members  /groups/{g}/admins  /groups/{g}/owner   # user group 與 team-everyone 一律 422（v0.32）
+                                                 # members 加人要 groups.add_members，其他人用邀請（v0.38，§2.9）
 GET/POST/PATCH/DELETE /resources                 # 指派時檢查範圍鏈
 # storage、存放區、模板的端點見 §10.6
 GET/POST/DELETE /teams/{team}/tokens             # 機器 token，明文只顯示一次
@@ -912,7 +948,7 @@ server 升級不必重編 agent。
    取消屬性或刪除 user 後，下一輪同步就把那個人拿掉。
 5. 候選清單設成 `[]` 的屬性，agent 不處理，並把先前加過的人移除。
 
-群組成員在登入時才生效：新增要重新登入，移除不影響已開啟的 session。
+群組成員在登入時才生效：新增要重新登入，移除不影響已開啟的 session。容器不同：群組變動會重啟運行中的容器（v0.38，§2.9、§11.3）。
 agent 不寫 sudoers；`sudo` 屬性靠發行版預設的 `%sudo` / `%wheel` 規則生效，sudo 時輸入的是 user 自己的密碼。
 
 ### 6.4 新使用者的 home
@@ -2244,6 +2280,7 @@ portal 給節點的不是「現在每個人有什麼」，而是**規則與資�
 - **GPU 名稱照節點的 NVIDIA CDI spec**：較新的 `nvidia-ctk` 用編號命名，舊版（例如 1.13）只用 UUID；`conf_gpu.py` 讀 hub 的 `nvidia-cdi.json`，有編號用編號、否則用 UUID。所以 team-everyone 的計畫給的就是原本 `"all"` 給的那幾張，接手時不會有容器被判定「GPU 被收走」而重啟。
 - `watch_gpus(hub)`：每 2 秒看一次檔案，變了就交給 `cshub-policy-watch`（`hub.snapshot`），由它重算、照 `restart_policy` 重啟。
 - `restart_policy`（v0.33 起）：**GPU 有任何變動**（多了或少了）以及掛載被收回時，寬限 5 分鐘再重啟（存 checkpoint，hub 會通知使用者）。容器只看得到啟動時給的 GPU，多給的不重啟就一直看不到（以前「只是多了不重啟」，使用者會以為沒拿到）。使用者第一次拿到配置時不重啟。換規則只影響之後的變動：hub 只在配置變化的那一刻判斷。
+- **群組也算配置**（v0.38）：容器對應的群組 id 是啟動時的（hub 的 `podman_idmap.py`），所以 hub 把使用者的群組也算進配置，`cshub-policy-watch` 每 2 秒看一次 `/etc/group` 與 `/etc/passwd`，內容變了就重算所有人。`restart_policy` 看到 `gids_removed`（被移出）時**立刻**重啟，看到 `gids_added`（加入）時和 GPU 一樣寬限 5 分鐘（§2.9）。舊的配置沒有群組欄位，算成沒變，所以更新 hub 的那一刻不會重啟任何人。
 - **安裝**：節點安裝指令（`install/node.sh`）在節點上有 `/etc/code-server-hub`、而且還沒有 `conf_gpu.py` 時放一份，不覆蓋已經有的。hub 只接受 root 擁有、群組與其他人不可寫的設定檔與目錄。
 
 **主機上的 GPU**（v0.33，`portal-agent` 的 `hostgpu`）：容器外也照計畫給，和容器裡一致。

@@ -414,9 +414,9 @@ function secretDialog(title, secret, note) {
 }
 
 // One text box and a button on one line, for adding a name to a list.
-function inlineAdd({ placeholder, list, label, onAdd }) {
+function inlineAdd({ placeholder, list, label, onAdd, buttonText = tr('加入', 'Add') }) {
   const input = h('input', { type: 'text', placeholder, list, autocomplete: 'off', spellcheck: 'false', 'aria-label': label });
-  const button = h('button', { type: 'submit' }, tr('加入', 'Add'));
+  const button = h('button', { type: 'submit' }, buttonText);
   const form = h('form', { class: 'inline-add', novalidate: true }, input, button);
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -472,7 +472,8 @@ const ROLE_NAME = { reviewer: tr('審核員', 'Reviewer'), auditor: tr('稽核�
 const ROLE_NOTE = { reviewer: tr('審核註冊申請與新專案群組的申請。', 'Decides registration requests and requests for new project groups.'), auditor: tr('可以看這個 team 的稽核紀錄。', 'Reads the team\'s audit log.') };
 const PERMISSION = { 'users.manage': tr('管理 user', 'manage users'), 'users.host_groups': tr('設定 docker / sudo', 'set docker / sudo'), 'groups.manage': tr('管理專案群組與存放區', 'manage project groups and volumes'),
   'groups.approve': tr('審核新專案群組', 'approve new project groups'), 'registrations.decide': tr('審核註冊', 'decide registrations'), 'tokens.manage': tr('管理機器 token', 'manage machine tokens'),
-  'import.run': tr('批量匯入', 'bulk import'), 'audit.view': tr('看稽核紀錄', 'read the audit log'), 'gpus.approve': tr('審核 GPU 申請', 'approve GPU requests') };
+  'import.run': tr('批量匯入', 'bulk import'), 'audit.view': tr('看稽核紀錄', 'read the audit log'), 'gpus.approve': tr('審核 GPU 申請', 'approve GPU requests'),
+  'groups.add_members': tr('直接把人加進專案群組（不必對方同意）', 'put people in project groups without asking them') };
 
 async function team(id) {
   if (!teamCache.has(id)) teamCache.set(id, await api('GET', `/teams/${id}`));
@@ -739,6 +740,7 @@ async function refreshBadges() {
     el.textContent = n > 99 ? '99+' : String(n);
     el.hidden = n === 0;
   }
+  for (const el of document.querySelectorAll('[data-todo-link]')) el.hidden = !mayDecide() && !badgeCounts.todo;
   clearTimeout(badgeTimer);
   badgeTimer = setTimeout(refreshBadges, 60000);
 }
@@ -751,7 +753,7 @@ function badgeItem(p, label, key) {
 const gib = (b) => `${Math.round((b / 1024 ** 3) * 10) / 10} GB`;
 /** What a notification says, in the reader's language. */
 function noticeText(n) { return noticeTextFor(LANG, n); }
-const noticeTone = (n) => (/rejected|failed|removed|ended/.test(n.kind) ? 'danger' : /ending/.test(n.kind) ? 'warn' : /approved|done|added/.test(n.kind) ? 'ok' : '');
+const noticeTone = (n) => (/rejected|failed|removed|ended|declined/.test(n.kind) ? 'danger' : /ending/.test(n.kind) ? 'warn' : /approved|done|added|accepted/.test(n.kind) ? 'ok' : '');
 
 // ---- browser notifications (Web Push, DESIGN §2.10) --------------------------------------
 // The browser's maker runs the push service: a notification reaches the browser wherever it is,
@@ -859,9 +861,23 @@ async function pageNotifications() {
     box);
 }
 
+/** Saying yes to a project group (DESIGN §2.4): the containers restart to take its gid. */
+function acceptInvitation(groupId, label) {
+  confirmAction({
+    title: tr(`加入「${label}」？`, `Join "${label}"?`), confirmText: tr('接受並加入', 'Accept and join'),
+    message: tr('加入後，你在各伺服器上運行中的個人容器會在 5 分鐘後重啟，才拿得到這個群組的權限；請先存檔。沒有運行中的容器就沒有影響。',
+      'Once you join, your running personal containers on the servers restart in 5 minutes to get this group\'s access; save your work first. Nothing happens to containers that are not running.'),
+    onConfirm: () => act(async () => { await api('POST', `/me/invitations/${groupId}/accept`, {}); refreshBadges(); go(`/groups/${groupId}`); },
+      tr(`已加入「${label}」`, `Joined "${label}"`)),
+  });
+}
+const declineInvitation = (groupId, label) => act(async () => { await api('POST', `/me/invitations/${groupId}/decline`, {}); refreshBadges(); go('/todo'); },
+  tr(`已拒絕「${label}」的邀請`, `Declined "${label}"`));
+
 async function pageTodo() {
   const { items } = await api('GET', '/me/todo');
   refreshBadges();
+  const invites = items.filter((x) => x.kind === 'invitation');
   const regs = items.filter((x) => x.kind === 'registration');
   const groups = items.filter((x) => x.kind === 'group');
   const idents = items.filter((x) => x.kind === 'identity');
@@ -870,6 +886,17 @@ async function pageTodo() {
   return h('div', { class: 'page' },
     pageHead(tr('待辦', 'To do')),
     items.length ? null : h('p', { class: 'muted' }, tr('沒有等你決定的事。', 'Nothing waits for you.')),
+    invites.length ? panel(tr('專案群組的邀請', 'Invitations to project groups'), { flush: true, sub: tr('接受才會加入；加入後運行中的容器會重啟', 'You join only if you accept; running containers restart once you join') },
+      table(['Team', tr('專案群組', 'Project group'), tr('邀請人', 'Invited by'), tr('時間', 'When'), ''],
+        invites.map((x) => h('tr', null,
+          h('td', null, x.team),
+          h('td', null, link(x.link, x.name), h('div', { class: 'muted small' }, mono(x.detail.group)),
+            x.detail.description ? h('div', { class: 'muted small pre-wrap' }, x.detail.description) : null),
+          h('td', null, x.by || '—'),
+          h('td', null, fmtTime(x.at)),
+          h('td', { class: 'actions' },
+            h('button', { class: 'small primary', type: 'button', onclick: () => acceptInvitation(x.id, x.name) }, tr('接受', 'Accept')),
+            h('button', { class: 'small', type: 'button', onclick: () => declineInvitation(x.id, x.name) }, tr('拒絕', 'Decline'))))))) : null,
     groups.length ? panel(tr('等待審核的專案群組', 'Project groups waiting for approval'), { flush: true },
       table(['Team', tr('專案群組', 'Project group'), tr('申請人', 'Asked by'), tr('用途說明', 'What it is for'), { label: tr('容量上限', 'Quota'), class: 'num' }, ''],
         groups.map((x) => h('tr', null,
@@ -947,7 +974,13 @@ async function sidebar(path) {
         h('a', { href: '#/browse', class: path === '/browse' || path.startsWith('/browse/') || path.startsWith('/volumes/') ? 'active' : null }, h('span', null, tr('存放區', 'Volumes'))),
         item('/files', tr('檔案', 'Files')),
         badgeItem('/notifications', tr('通知', 'Notifications'), 'unread'),
-        mayDecide() ? badgeItem('/todo', tr('待辦', 'To do'), 'todo') : null,
+        // Those who decide, and anybody asked into a project group (DESIGN §2.4).
+        (() => {
+          const a = badgeItem('/todo', tr('待辦', 'To do'), 'todo');
+          a.dataset.todoLink = '';
+          a.hidden = !mayDecide() && !badgeCounts.todo;
+          return a;
+        })(),
         item('/me', tr('個人設定', 'My settings'))),
       teamLinks.length ? h('nav', { class: 'nav nav-group' }, h('div', { class: 'nav-label' }, 'Team'), teamLinks) : null,
       admin.length ? h('nav', { class: 'nav nav-group' }, h('div', { class: 'nav-label' }, tr('管理', 'Admin')), admin) : null,
@@ -2369,9 +2402,13 @@ async function projectPage({ g, d }) {
   const isEveryone = !!g && g.kind === 'everyone';
   const owner = d ? d.may.edit : admin || me.owner_of.includes(g.id);
   const manager = d ? d.may.edit : owner || me.admin_of.includes(g.id);
+  // Asked into a private group they are not in yet (DESIGN §2.4): what it is and who is in
+  // it, not what only its people see.
+  const mine = g ? myUserIn(g.team_id) : null;
+  const onlyAsked = !!g && g.visibility === 'private' && !!mine && (g.invited || []).includes(mine.username) && !manager;
   const [users, volumes, usage, storages] = await Promise.all([
     !d || d.may.edit ? api('GET', `/teams/${t.id}/users`).catch(() => []) : [],
-    g ? api('GET', `/groups/${g.id}/volumes`) : null,
+    g ? api('GET', `/groups/${g.id}/volumes`).catch((e) => { if (onlyAsked) return null; throw e; }) : null,
     g ? api('GET', `/groups/${g.id}/usage`).catch(() => null) : null,
     g ? api('GET', `/teams/${t.id}/storages`).catch(() => []) : null,
   ]);
@@ -2389,7 +2426,7 @@ async function projectPage({ g, d }) {
   if (d) out.push(...draftNotices(d));
   const actions = d ? draftActions(d, t) : groupActions(g, t, admin);
   if (actions.length) out.push(h('div', { class: 'row' }, ...actions));
-  out.push(h('div', { class: 'grid2' }, projectSettings({ g, d, t, admin, owner }), projectMembers({ g, d, manager, dl })));
+  out.push(h('div', { class: 'grid2' }, projectSettings({ g, d, t, admin, owner }), projectMembers({ g, d, t, manager, dl })));
   // Who manages a special group nobody changes (DESIGN §2.4).
   if (g && g.kind === 'normal') {
     const memberEditor = (title, list, editable, path, sub) => panel(title, { sub },
@@ -2413,10 +2450,10 @@ async function projectPage({ g, d }) {
         },
       })) : h('div')));
   }
-  out.push(projectVolumes({ g, d, volumes, storages, manager }));
+  if (d || volumes) out.push(projectVolumes({ g, d, volumes, storages, manager }));
   if (usage) out.push(groupUsagePanel(g, t, usage));
   if (g) {
-    const gpus = await groupPlansPanel(g, t, manager || plansFor(t, g.id));
+    const gpus = await groupPlansPanel(g, t, manager || plansFor(t, g.id)).catch((e) => { if (onlyAsked) return null; throw e; });
     if (gpus) out.push(gpus);
   }
   return h('div', { class: 'page' }, ...out);
@@ -2548,26 +2585,30 @@ function projectSettings({ g, d, t, admin, owner }) {
     save ? makeForm({ columns: 1, fields, onSubmit: async (v) => { await save(v); toast(tr('已儲存', 'Saved')); await refresh(); } }) : null);
 }
 
-/** Who is in it: the owner first. A draft's members become the group's when it is made.
- *  Nobody changes who is in a special group (DESIGN §2.4): team-everyone has everybody of
- *  the team, kept so by the portal, and a user group nobody but its user. */
-function projectMembers({ g, d, manager, dl }) {
+/** Who is in it: the owner first. Joining takes the person's yes (DESIGN §2.4): the managers
+ *  invite, those who may (team admins) also put people in directly; a draft's members are
+ *  invited once it is made. Nobody changes who is in a special group: team-everyone has
+ *  everybody of the team, kept so by the portal, and a user group nobody but its user. */
+function projectMembers({ g, d, t, manager, dl }) {
   const everyone = !!g && g.kind === 'everyone';
   const ownerName = (g || d).owner;
   const list = d ? [d.owner, ...d.members] : g.members;
-  const editable = d ? d.may.edit : manager && g.kind === 'normal';
+  const normal = !!g && g.kind === 'normal';
+  const forces = normal && !!t && can(t, 'groups.add_members');
+  const editable = d ? d.may.edit : manager && normal;
+  const removeMember = (name) => confirmAction({
+    title: tr(`把 ${name} 移出「${groupLabel(g)}」？`, `Take ${name} out of "${groupLabel(g)}"?`), confirmText: tr('移出', 'Take out'),
+    message: tr('立即生效：對方在各伺服器上運行中的個人容器會馬上重啟，之後就碰不到這個群組的檔案。', 'At once: their running personal containers on the servers restart right away, and the group\'s files are out of their reach from then on.'),
+    onConfirm: () => act(() => api('PUT', `/groups/${g.id}/members`, { users: g.members.filter((x) => x !== name) }), tr(`已移除 ${name}`, `Removed ${name}`)),
+  });
   const chips = h('div', { class: 'chips' }, list.length ? list.map((name) => {
     const fixed = d && name === d.owner;
     return h('span', { class: 'chip' + (editable && !fixed ? '' : ' static') }, name,
       name === ownerName ? h('span', { class: 'muted small' }, ' owner') : null,
-      editable && !fixed ? h('button', { type: 'button', title: tr('移除', 'Remove'), onclick: () => act(() => (d
-        ? api('PUT', `/drafts/${d.id}/members`, { users: d.members.filter((x) => x !== name) })
-        : api('PUT', `/groups/${g.id}/members`, { users: g.members.filter((x) => x !== name) })), tr(`已移除 ${name}`, `Removed ${name}`)) }, '×') : null);
+      editable && !fixed ? h('button', { type: 'button', title: tr('移除', 'Remove'), onclick: () => (d
+        ? act(() => api('PUT', `/drafts/${d.id}/members`, { users: d.members.filter((x) => x !== name) }), tr(`已移除 ${name}`, `Removed ${name}`))
+        : removeMember(name)) }, '×') : null);
   }) : h('span', { class: 'muted' }, tr('（沒有人）', '(nobody)')));
-  const add = editable ? inlineAdd({ placeholder: 'username', list: dl, label: tr('加入 user', 'Add user'),
-    onAdd: (name) => act(() => (d
-      ? api('PUT', `/drafts/${d.id}/members`, { users: [...d.members, name] })
-      : api('PUT', `/groups/${g.id}/members`, { users: [...g.members, name] })), tr(`已加入 ${name}`, `Added ${name}`)) }) : null;
   const n = list.length;
   if (everyone) {
     return panel(tr('成員', 'Members'), {
@@ -2581,10 +2622,38 @@ function projectMembers({ g, d, manager, dl }) {
         `Only ${g.owner}; nobody else is added. To share with others, create a project group.`),
     }, h('div', { class: 'chips' }, [g.owner, ...list.filter((x) => x !== g.owner)].map((name) => h('span', { class: 'chip static' }, name))));
   }
+  if (d) {
+    const add = editable ? inlineAdd({ placeholder: 'username', list: dl, label: tr('加入 user', 'Add user'),
+      onAdd: (name) => act(() => api('PUT', `/drafts/${d.id}/members`, { users: [...d.members, name] }), tr(`已加入 ${name}`, `Added ${name}`)) }) : null;
+    return panel(tr('成員', 'Members'), {
+      sub: tr(`${n} 人；建立後主人以外的人會收到邀請，接受才成為成員`, `${n} ${n === 1 ? 'person' : 'people'}; once it is made, everybody but the owner is invited and joins on accepting`),
+    }, chips, add);
+  }
+  // Asked in, not yet answered; whoever manages the members may take an invitation back.
+  const invited = g.invited || [];
+  const mine = myUserIn(g.team_id);
+  const askedMe = !!mine && invited.includes(mine.username);
+  const inviting = manager || forces;
+  const invitedChips = invited.length ? h('div', { class: 'stack' },
+    h('div', { class: 'muted small' }, tr('邀請中（還沒回覆）：', 'Invited, not yet answered:')),
+    h('div', { class: 'chips' }, invited.map((name) => h('span', { class: 'chip' + (inviting ? '' : ' static') }, name,
+      inviting ? h('button', { type: 'button', title: tr('撤回邀請', 'Take the invitation back'),
+        onclick: () => act(() => api('DELETE', `/groups/${g.id}/invitations/${encodeURIComponent(name)}`), tr(`已撤回 ${name} 的邀請`, `Took back the invitation of ${name}`)) }, '×') : null)))) : null;
+  const invite = inviting ? inlineAdd({ placeholder: 'username', list: dl, label: tr('邀請 user', 'Invite user'), buttonText: tr('邀請', 'Invite'),
+    onAdd: (name) => act(() => api('POST', `/groups/${g.id}/invitations`, { users: [name] }), tr(`已邀請 ${name}：對方接受後加入`, `Invited ${name}: they join once they accept`)) }) : null;
+  const force = forces ? inlineAdd({ placeholder: tr('username（不經邀請）', 'username (no invitation)'), list: dl, label: tr('直接加入', 'Add directly'), buttonText: tr('直接加入', 'Add directly'),
+    onAdd: (name) => confirmAction({
+      title: tr(`不經同意把 ${name} 加進「${groupLabel(g)}」？`, `Put ${name} in "${groupLabel(g)}" without asking?`), confirmText: tr('直接加入', 'Add directly'),
+      message: tr('一般請用邀請。直接加入不必對方同意；對方在各伺服器上運行中的個人容器會在 5 分鐘後重啟。', 'Inviting is the usual way. Adding directly does not ask them; their running personal containers on the servers restart in 5 minutes.'),
+      onConfirm: () => act(() => api('PUT', `/groups/${g.id}/members`, { users: [...g.members, name] }), tr(`已加入 ${name}`, `Added ${name}`)),
+    }) }) : null;
+  const answer = askedMe ? h('div', { class: 'row' },
+    h('span', null, tr('你被邀請加入這個專案群組。', 'You are invited to this project group.')),
+    h('button', { class: 'small primary', type: 'button', onclick: () => acceptInvitation(g.id, groupLabel(g)) }, tr('接受', 'Accept')),
+    h('button', { class: 'small', type: 'button', onclick: () => declineInvitation(g.id, groupLabel(g)) }, tr('拒絕', 'Decline'))) : null;
   return panel(tr('成員', 'Members'), {
-    sub: d ? tr(`${n} 人；建立後成為節點上這個群組的成員`, `${n} ${n === 1 ? 'member' : 'members'}; members of the group on the nodes once it is made`)
-      : tr(`${n} 人；節點上這個群組的成員`, `${n} ${n === 1 ? 'member' : 'members'}; members of this group on the nodes`),
-  }, chips, add);
+    sub: tr(`${n} 人；節點上這個群組的成員。加入要對方接受邀請`, `${n} ${n === 1 ? 'member' : 'members'}; members of this group on the nodes. People join by accepting an invitation`),
+  }, answer, chips, invitedChips, invite, force);
 }
 
 /** The volumes: a draft's planned ones, a group's real ones; the same way to add one. */

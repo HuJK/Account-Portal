@@ -46,10 +46,13 @@ pub enum Permission {
     ImportRun,
     AuditView,
     GpusApprove,
+    /// Put somebody in a project group without asking them (DESIGN §2.4); everybody else
+    /// who manages members invites.
+    GroupsAddMembers,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 9] = [
+    pub const ALL: [Permission; 10] = [
         Permission::UsersManage,
         Permission::UsersHostGroups,
         Permission::GroupsManage,
@@ -59,6 +62,7 @@ impl Permission {
         Permission::ImportRun,
         Permission::AuditView,
         Permission::GpusApprove,
+        Permission::GroupsAddMembers,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -72,6 +76,7 @@ impl Permission {
             Permission::ImportRun => "import.run",
             Permission::AuditView => "audit.view",
             Permission::GpusApprove => "gpus.approve",
+            Permission::GroupsAddMembers => "groups.add_members",
         }
     }
 
@@ -157,10 +162,13 @@ pub enum Action {
         scope: TeamScope,
         group: GroupId,
     },
+    /// Invite into the group and take members out (DESIGN §2.4).
     EditMembers {
         scope: TeamScope,
         group: GroupId,
     },
+    /// Put people in any project group of the team without asking them.
+    AddMembers(TeamScope),
     ManageVolumes {
         scope: TeamScope,
         group: GroupId,
@@ -228,6 +236,7 @@ pub fn authorize(actor: &Actor, action: Action) -> Result<()> {
         Action::DecideRegistration(s) => may(&s, Permission::RegistrationsDecide),
         Action::ViewAudit(s) => may(&s, Permission::AuditView),
         Action::ApproveGpus(s) => may(&s, Permission::GpusApprove),
+        Action::AddMembers(s) => may(&s, Permission::GroupsAddMembers),
         Action::ManageNodes(s) => team_admin(&s),
         Action::ApproveGroups(s) => may(&s, Permission::GroupsApprove),
         Action::ManageRoles(s) => team_admin(&s),
@@ -381,6 +390,11 @@ mod tests {
             (&group_admin, Action::TransferVolume { scope, group: g }, false),
             (&member, Action::ManageVolumes { scope, group: g }, false),
             (&member, Action::EditMembers { scope, group: g }, false),
+            // adding without asking: team admins, not the group's own managers (§2.4)
+            (&team_admin, Action::AddMembers(scope), true),
+            (&team_admin, Action::AddMembers(other), false),
+            (&group_owner, Action::AddMembers(scope), false),
+            (&group_admin, Action::AddMembers(scope), false),
             // plans: owner, admins, team admins, and a member given the entitlement
             (&group_owner, Action::ManagePlans { scope, group: g }, true),
             (&group_admin, Action::ManagePlans { scope, group: g }, true),

@@ -33,7 +33,7 @@ pub struct Notice {
 /// Something waiting for the asker's decision.
 #[derive(Debug, Clone)]
 pub struct TodoItem {
-    /// `registration` or `group`.
+    /// `registration`, `group`, `invitation` (or, from the HTTP layer, `identity` and `gpu`).
     pub kind: &'static str,
     pub team_id: TeamId,
     pub team: String,
@@ -182,6 +182,24 @@ impl NoticeService {
     /// What waits for the asker's decision, in every team where they may decide.
     pub fn todo(cx: &Cx<'_>, actor: &Actor) -> Result<Vec<TodoItem>> {
         let mut out = Vec::new();
+        // Project groups the asker is invited into (DESIGN §2.4): theirs alone to answer.
+        for i in super::group::GroupService::my_invitations(cx, actor)? {
+            out.push(TodoItem {
+                kind: "invitation",
+                team_id: i.team.id,
+                team: i.team.name.clone(),
+                id: i.group.id.0,
+                name: if i.group.display_name.is_empty() {
+                    i.group.name.as_str().to_string()
+                } else {
+                    i.group.display_name.clone()
+                },
+                by: i.by.unwrap_or_default(),
+                at: Some(i.at),
+                detail: json!({ "group": i.group.name.as_str(), "description": i.group.description }),
+                link: format!("/groups/{}", i.group.id.0),
+            });
+        }
         for team in cx.store.team_list(None)? {
             let scope = cx.scope(team.id)?;
             if authorize(actor, Action::DecideRegistration(scope)).is_ok() {

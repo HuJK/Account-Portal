@@ -35,6 +35,9 @@ function noticeTextFor(lang, n) {
     case 'group.rejected': return tr(`專案群組「${g}」沒有通過${d.reason ? `：${d.reason}` : ''}`, `Project group "${g}" was not approved${d.reason ? `: ${d.reason}` : ''}`);
     case 'member.added': return tr(`${d.by || '管理員'} 把你加進了專案群組「${g}」`, `${d.by || 'An admin'} added you to project group "${g}"`);
     case 'member.removed': return tr(`${d.by || '管理員'} 把你移出了專案群組「${g}」`, `${d.by || 'An admin'} removed you from project group "${g}"`);
+    case 'group.invited': return tr(`${d.by || '有人'} 邀請你加入專案群組「${g}」（${d.team}），等你決定`, `${d.by || 'Somebody'} invites you to project group "${g}" (${d.team}); yours to decide`);
+    case 'invitation.accepted': return tr(`${d.user} 接受了邀請，加入專案群組「${g}」`, `${d.user} accepted and joined project group "${g}"`);
+    case 'invitation.declined': return tr(`${d.user} 拒絕了加入專案群組「${g}」的邀請`, `${d.user} declined to join project group "${g}"`);
     case 'job.done': case 'job.failed': case 'job.cancelled': {
       const what = `${JOB_KIND[d.job] || d.job}「${d.job === 'rename' || d.job === 'restore' ? vol : d.volume}」`;
       const how = n.kind === 'job.done' ? tr('完成了', 'is done') : n.kind === 'job.cancelled' ? tr('已取消', 'was cancelled') : tr('沒有完成', 'did not finish');

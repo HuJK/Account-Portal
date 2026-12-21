@@ -1037,7 +1037,7 @@ async fn groups_and_their_roles() {
     let (alice, alice_s) = t.member(team, "alice").await;
     let (_, bob_s) = t.member(team, "bob").await;
     let (_, carol_s) = t.member(team, "carol").await;
-    t.member(team, "dave").await;
+    let (_, dave_s) = t.member(team, "dave").await;
 
     // a project of one's own: owned by the creator, gid allocated, capped (§10.1)
     let g = t.post(&groups, &alice_s, json!({ "name": "llm-proj" })).await.ok();
@@ -1096,20 +1096,45 @@ async fn groups_and_their_roles() {
     t.put(&format!("{proj}/admins"), &bob_s, json!({ "users": ["bob", "carol"] }))
         .await
         .is(403);
+    // putting people in takes their yes: the managers invite (§2.4)
     let r = t
         .put(
             &format!("{proj}/members"),
+            &bob_s,
+            json!({ "users": ["carol", "dave"] }),
+        )
+        .await
+        .is(409);
+    assert!(r.body["error"].as_str().unwrap().contains("invite"));
+    let r = t
+        .post(
+            &format!("{proj}/invitations"),
             &bob_s,
             json!({ "users": ["carol", "dave", "carol"] }),
         )
         .await
         .ok();
-    assert_eq!(r.body["members"], json!(["carol", "dave"]));
+    assert_eq!(
+        (r.body["members"].clone(), r.body["invited"].clone()),
+        (json!(["alice"]), json!(["carol", "dave"]))
+    );
     assert_eq!(
         (r.body["owner"].as_str(), r.body["admins"].clone()),
         (Some("alice"), json!(["bob"]))
     );
+    let answer = |what: &str| format!("/api/v1/me/invitations/{}/{what}", g.id());
+    t.post(&answer("accept"), &carol_s, json!({})).await.ok();
+    t.post(&answer("decline"), &dave_s, json!({})).await.is(204);
+    t.post(&answer("accept"), &dave_s, json!({})).await.is(404);
+    let r = t.get(&proj, &bob_s).await.ok();
+    assert_eq!(
+        (r.body["members"].clone(), r.body["invited"].clone()),
+        (json!(["alice", "carol"]), json!([]))
+    );
     t.put(&format!("{proj}/members"), &carol_s, json!({ "users": [] }))
+        .await
+        .is(403);
+    t.post(&format!("{proj}/invitations"), &carol_s, json!({ "users": ["dave"] }))
         .await
         .is(403);
     t.put(&format!("{proj}/members"), &alice_s, json!({ "users": ["ghost"] }))
@@ -3247,7 +3272,7 @@ async fn visibility_and_creating_below() {
         .id();
     t.put(
         &format!("/api/v1/groups/{closed}/members"),
-        &alice_s,
+        &t.root,
         json!({ "users": ["alice", "bob"] }),
     )
     .await
@@ -3291,7 +3316,7 @@ async fn visibility_and_creating_below() {
     let carols = t.post(&groups, &carol_s, json!({ "name": "carols" })).await.ok().id();
     t.put(
         &format!("/api/v1/groups/{carols}/members"),
-        &carol_s,
+        &t.root,
         json!({ "users": ["carol", "bob"] }),
     )
     .await
@@ -3483,7 +3508,7 @@ async fn projects_on_the_spot_admins_restore_and_forget() {
     // an admin of the group does what its owner does with volumes, short of handing them over
     t.put(
         &format!("/api/v1/groups/{llama}/members"),
-        &alice_s,
+        &t.root,
         json!({ "users": ["alice", "bob", "carol"] }),
     )
     .await
@@ -3563,7 +3588,7 @@ async fn creating_below_is_apart_from_write() {
         .id();
     t.put(
         &format!("/api/v1/groups/{proj}/members"),
-        &alice_s,
+        &t.root,
         json!({ "users": ["alice", "bob"] }),
     )
     .await
@@ -3644,7 +3669,7 @@ async fn volume_jobs() {
         .id();
     t.put(
         &format!("/api/v1/groups/{proj}/members"),
-        &alice_s,
+        &t.root,
         json!({ "users": ["alice", "bob"] }),
     )
     .await
@@ -4524,7 +4549,7 @@ async fn private_groups_and_usage() {
     // once bob is in it, it is there for him too; nobody outside the team sees anything
     t.put(
         &format!("/api/v1/groups/{secret}/members"),
-        &alice_s,
+        &t.root,
         json!({ "users": ["alice", "bob"] }),
     )
     .await
@@ -5446,6 +5471,165 @@ async fn jobs_of(t: &T, volume: i64, token: &str) -> Vec<(String, String, bool)>
             )
         })
         .collect()
+}
+
+/// Joining a project group takes the person's yes (§2.4): its managers invite, the person
+/// accepts or declines; a team admin may put people in anyway; leaving needs nobody's yes.
+#[tokio::test]
+async fn joining_takes_a_yes() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let (_, bob_s) = t.member(team, "bob").await;
+    let (_, carol_s) = t.member(team, "carol").await;
+    let groups = format!("/api/v1/teams/{team}/groups");
+    let id = t
+        .post(&groups, &alice_s, json!({ "name": "hush", "visibility": "private" }))
+        .await
+        .ok()
+        .id();
+    let g = format!("/api/v1/groups/{id}");
+    let invite = format!("{g}/invitations");
+    let answer = |what: &str| format!("/api/v1/me/invitations/{id}/{what}");
+    let kinds = |v: &Value| -> Vec<String> { names(&v["items"], "kind") };
+
+    // asked: told, on the to-do list, and the private group is there for them to look at
+    t.get(&g, &bob_s).await.is(404);
+    t.post(&invite, &alice_s, json!({ "users": ["bob"] })).await.ok();
+    t.post(&invite, &alice_s, json!({ "users": ["alice"] })).await.is(409);
+    let told = t.get("/api/v1/me/notifications", &bob_s).await.ok().body;
+    assert_eq!(kinds(&told), ["group.invited"]);
+    assert_eq!(
+        (told["items"][0]["data"]["by"].clone(), told["items"][0]["link"].clone()),
+        (json!("alice"), json!("/todo"))
+    );
+    let todo = t.get("/api/v1/me/todo", &bob_s).await.ok().body;
+    assert_eq!(kinds(&todo), ["invitation"]);
+    assert_eq!(
+        (todo["items"][0]["id"].as_i64(), todo["items"][0]["by"].clone()),
+        (Some(id), json!("alice"))
+    );
+    assert_eq!(t.get("/api/v1/me/badges", &bob_s).await.ok().body["todo"], 1);
+    let mine = t.get("/api/v1/me/invitations", &bob_s).await.ok().body;
+    assert_eq!(mine["invitations"][0]["group"]["name"], "hush");
+    assert_eq!(t.get(&g, &bob_s).await.ok().body["invited"], json!(["bob"]));
+    // asking again changes nothing and tells nobody twice
+    t.post(&invite, &alice_s, json!({ "users": ["bob"] })).await.ok();
+    assert_eq!(
+        kinds(&t.get("/api/v1/me/notifications", &bob_s).await.ok().body).len(),
+        1
+    );
+    // nobody answers for somebody else
+    t.post(&answer("accept"), &carol_s, json!({})).await.is(404);
+
+    // declined: gone, the group hidden again, whoever asked is told
+    t.post(&answer("decline"), &bob_s, json!({})).await.is(204);
+    t.get(&g, &bob_s).await.is(404);
+    assert_eq!(
+        kinds(&t.get("/api/v1/me/notifications", &alice_s).await.ok().body),
+        ["invitation.declined"]
+    );
+
+    // taken back before an answer
+    t.post(&invite, &alice_s, json!({ "users": ["bob", "carol"] }))
+        .await
+        .ok();
+    t.delete(&format!("{invite}/carol"), &bob_s).await.is(403);
+    let r = t.delete(&format!("{invite}/carol"), &alice_s).await.ok();
+    assert_eq!(r.body["invited"], json!(["bob"]));
+    t.delete(&format!("{invite}/carol"), &alice_s).await.is(404);
+    t.post("/api/v1/me/invitations/0/accept", &carol_s, json!({}))
+        .await
+        .is(404);
+
+    // accepted: a member, whoever asked is told; a team's group limit still holds
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "max_groups_per_user": 1 }),
+    )
+    .await
+    .ok();
+    t.post(&answer("accept"), &bob_s, json!({})).await.is(409);
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "max_groups_per_user": null }),
+    )
+    .await
+    .ok();
+    t.post(&answer("accept"), &bob_s, json!({})).await.ok();
+    let r = t.get(&g, &bob_s).await.ok();
+    assert_eq!(
+        (r.body["members"].clone(), r.body["invited"].clone()),
+        (json!(["alice", "bob"]), json!([]))
+    );
+    assert_eq!(
+        kinds(&t.get("/api/v1/me/notifications", &alice_s).await.ok().body),
+        ["invitation.accepted", "invitation.declined"]
+    );
+    assert_eq!(t.get("/api/v1/me/todo", &bob_s).await.ok().body["items"], json!([]));
+
+    // a team admin puts people in anyway, and their pending invitation goes with it
+    t.post(&invite, &alice_s, json!({ "users": ["carol"] })).await.ok();
+    let r = t
+        .put(
+            &format!("{g}/members"),
+            &t.root,
+            json!({ "users": ["alice", "bob", "carol"] }),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        (r.body["members"].clone(), r.body["invited"].clone()),
+        (json!(["alice", "bob", "carol"]), json!([]))
+    );
+    assert_eq!(
+        kinds(&t.get("/api/v1/me/notifications", &carol_s).await.ok().body)[0],
+        "member.added"
+    );
+    // leaving takes nobody's yes
+    t.put(
+        &format!("{g}/members"),
+        &alice_s,
+        json!({ "users": ["alice", "carol"] }),
+    )
+    .await
+    .ok();
+    assert_eq!(
+        kinds(&t.get("/api/v1/me/notifications", &bob_s).await.ok().body)[0],
+        "member.removed"
+    );
+
+    // a draft's members are asked once the project is made; only the owner is in at first
+    let d = t
+        .post(
+            &format!("/api/v1/teams/{team}/drafts"),
+            &alice_s,
+            json!({ "name": "later" }),
+        )
+        .await
+        .is(201)
+        .id();
+    t.put(
+        &format!("/api/v1/drafts/{d}/members"),
+        &alice_s,
+        json!({ "users": ["bob"] }),
+    )
+    .await
+    .ok();
+    let made = t
+        .post(&format!("/api/v1/drafts/{d}/create"), &alice_s, json!({}))
+        .await
+        .ok();
+    let made = made.body["id"].as_i64().unwrap();
+    let r = t.get(&format!("/api/v1/groups/{made}"), &alice_s).await.ok();
+    assert_eq!(
+        (r.body["members"].clone(), r.body["invited"].clone()),
+        (json!(["alice"]), json!(["bob"]))
+    );
+    let todo = t.get("/api/v1/me/todo", &bob_s).await.ok().body;
+    assert_eq!(todo["items"][0]["id"].as_i64(), Some(made));
 }
 
 /// Handing a volume to another group: what is in it still carries the old group, so a
@@ -6419,7 +6603,7 @@ async fn gpus_plans_and_the_node_plan() {
         .id();
     t.put(
         &format!("/api/v1/groups/{g}/members"),
-        &alice,
+        &t.root,
         json!({ "users": ["alice", "bob"] }),
     )
     .await
@@ -6800,7 +6984,7 @@ async fn request_rules_and_tags() {
     .is(422);
     t.put(
         &format!("/api/v1/groups/{speech_id}/members"),
-        &alice,
+        &t.root,
         json!({ "users": ["alice", "bob", "carol"] }),
     )
     .await
@@ -6972,7 +7156,7 @@ async fn gpus_allocated_with_no_end() {
         .id();
     t.put(
         &format!("/api/v1/groups/{g}/members"),
-        &alice,
+        &t.root,
         json!({ "users": ["alice", "bob"] }),
     )
     .await

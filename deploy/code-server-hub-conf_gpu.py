@@ -93,10 +93,21 @@ def watch_gpus(hub):
 
 
 def restart_policy(change):
-    # Any change of GPUs, more or fewer, and mounts taken away: the container restarts after
-    # five minutes, time to save a checkpoint (the hub tells the user). A container only
-    # sees the GPUs it started with, so GPUs given while it runs would otherwise wait,
-    # unseen, for its next start. Not for a user's very first allocation.
-    if (change.added and not change.first) or change.removed or change.mounts_removed:
+    # A group taken away (the user left a project, or was taken out): right away. The
+    # container maps the group ids its user had when it started, so its root could still
+    # reach the group's files until it restarts (DESIGN §2.4).
+    #
+    # Any change of GPUs, more or fewer, a group joined, and mounts taken away: the
+    # container restarts after five minutes, time to save a checkpoint (the hub tells the
+    # user). A container only sees the GPUs and groups it started with, so what is given
+    # while it runs would otherwise wait, unseen, for its next start. Joining a group is the
+    # user's own yes, and the page says the container restarts. Not for a user's very first
+    # allocation.
+    #
+    # Hubs before the group tracking have no gids_* on the change.
+    if getattr(change, "gids_removed", None):
+        return 0
+    if ((change.added or getattr(change, "gids_added", None)) and not change.first) \
+            or change.removed or change.mounts_removed:
         return 300
     return None

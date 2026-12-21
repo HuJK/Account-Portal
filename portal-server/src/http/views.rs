@@ -101,6 +101,7 @@ pub fn group_detail(d: &GroupDetail) -> Value {
     v["admins"] = json!(d.admins);
     v["members"] = json!(d.members);
     v["planners"] = json!(d.planners);
+    v["invited"] = json!(d.invited);
     v
 }
 

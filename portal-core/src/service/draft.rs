@@ -604,11 +604,13 @@ impl DraftService {
     ) -> Result<Group> {
         Self::sound(cx, &d)?;
         let name = GroupName::new(d.name.clone())?;
-        let mut members = vec![d.owner];
+        // The owner is its first member; the others the draft names are asked in and join
+        // once they say yes (DESIGN §2.4). Somebody who left the team since is not asked.
+        let members = vec![d.owner];
+        let mut invited = Vec::new();
         for u in &d.members {
-            // Somebody who left the team since is simply not added.
-            if cx.store.user_get(*u).is_ok_and(|x| x.team_id == team.id) && !members.contains(u) {
-                members.push(*u);
+            if cx.store.user_get(*u).is_ok_and(|x| x.team_id == team.id) && *u != d.owner && !invited.contains(u) {
+                invited.push(*u);
             }
         }
         let limit = quota.unwrap_or(d.quota);
@@ -624,6 +626,8 @@ impl DraftService {
             &d.description,
             limit,
         )?;
+        let made = cx.store.group_get(id)?;
+        GroupService::send_invitations(cx, Some(actor), d.account, &made, team, &invited)?;
         let volumes = cx.store.draft_volumes(d.id)?;
         if !volumes.is_empty() {
             // As whoever drafted them, now that the group is theirs.
@@ -663,7 +667,7 @@ impl DraftService {
             format!("team:{}/group:{}", team.name, name.as_str()),
             json!({ "gid": g.gid.0, "display_name": d.display_name, "visibility": d.visibility.as_str(),
                     "owner": d.owner.0, "from_draft": d.id.0, "volumes": volumes.len(),
-                    "approved": d.status != DraftStatus::Draft, "quota": limit }),
+                    "approved": d.status != DraftStatus::Draft, "quota": limit, "invited": invited.len() }),
         )?;
         Ok(g)
     }

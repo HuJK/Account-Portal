@@ -282,7 +282,7 @@ A project is made in two steps (since v0.25): first a **draft**, then it is **cr
   - the account that drafted it is gone.
 - **Two drafts wanting the same name or place**: once the first is approved and made, approving the second is stopped. Whoever decides may mend the draft (another id, another volume name, drop a volume) or send it back for whoever asked to change.
 - **Once approved or created**, in this order:
-  1. a gid is given and the project group made (the owner as owner and first member, plus the draft's members);
+  1. a gid is given and the project group made (the owner as owner and first member); the draft's other members are invited and join on accepting (v0.38, see "Joining a project group takes the person's yes" below);
   2. each volume is created as **whoever drafted it**, templates and all;
   3. the draft is deleted.
 
@@ -303,7 +303,7 @@ GET    /teams/{team}/drafts                      # the drafts one may see
 GET    /drafts/{d}                               # the draft, its planned volumes, problems: [{volume?, code, detail}],
                                                  #   may: {edit, submit, withdraw, create, decide, delete}
 PATCH  /drafts/{d}                               # {name?, display_name?, visibility?, description?, quota?}
-PUT    /drafts/{d}/members                       # {users: [username]}: members besides the owner
+PUT    /drafts/{d}/members                       # {users: [username]}: members besides the owner; invited when it is made (v0.38)
 POST   /drafts/{d}/volumes                       # {storage | parent, name, template?}: left out = the place's default, "" = none
 PATCH  /drafts/{d}/volumes/{v}                   # {name}
 DELETE /drafts/{d}/volumes/{v}
@@ -333,6 +333,38 @@ DELETE /drafts/{d}
 - This is what the portal shows, not a secret: `/etc/group` on the nodes lists every group and its members (`getent group`), directory names on the NAS go by the directories' modes, and `ls -l` shows group names. Do not put what nobody may know into a group's name.
 - Drafts go by their own rule (above): their owner, whoever manages groups, and once submitted whoever decides.
 
+**Joining a project group takes the person's yes (v0.38)**
+
+- **Invitations**: whoever manages the members (the owner, admins, team admins) invites users of the team. The person is told (`group.invited`), and their to-do list has an item "Invitations to project groups" (§2.10). They become a member only by pressing "Accept"; if they decline, whoever invited them is told.
+  - Until it is answered, whoever manages the members may take an invitation back.
+  - Inviting somebody already invited tells nobody twice; somebody already a member cannot be invited.
+- **Adding directly**: whoever has `groups.add_members` may put people in any project group of the team without asking them (the people `PUT /groups/{g}/members` adds). For now only team admins have it; a role may carry it later (§3.1).
+  - Anybody else gets 409 for adding people through that API, with a message to invite them instead.
+  - A bulk import (§5) still writes members directly: that is done by whoever has `import.run`.
+- **Taking out takes nobody's yes**: whoever manages the members may still take people out, at once.
+- **A draft's members** (§2.9): when the project is made only its owner is a member. The others the draft names are invited, as invited by the account that drafted it.
+- **Private groups**: somebody invited and not yet answering sees the group's page (name, description, members), but not its volumes and plans. Once they decline or the invitation is taken back, it is hidden from them again.
+- **The group limit**: `max_groups_per_user` (§10.5) is checked when they accept.
+- **Containers restart** (§11.3): a container maps the group ids its user had when it started, so a change of groups only takes effect when it restarts.
+  - **Taken out**: running containers restart **at once**. Otherwise root in the container could still reach the group's files through the old group.
+  - **Joined** (by accepting, or added directly): like a change of GPUs, five minutes of grace, and the hub tells the user. The confirmation before accepting says so.
+- **On the host**: group membership takes effect at login (§6.3), so ssh sessions already open change only after logging in again.
+
+```
+POST   /groups/{g}/invitations                   # {users: [username]}: invite; 409 for members. Returns the group, with invited: [username]
+DELETE /groups/{g}/invitations/{username}        # take it back
+GET    /me/invitations                           # {invitations: [{group, by, at}]}: where I am invited
+POST   /me/invitations/{g}/accept                # accept: become a member; returns the group
+POST   /me/invitations/{g}/decline               # decline: 204
+PUT    /groups/{g}/members                       # taking out as before; people added take groups.add_members, else 409
+
+CREATE TABLE group_invitations (group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+                                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                                invited_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                                created_at INTEGER NOT NULL, PRIMARY KEY (group_id, user_id)) STRICT;
+-- triggers: the user and the group in the same team; becoming a member removes the invitation (adding directly too)
+```
+
 **Project notes (v0.25)**
 
 - A team may write notes on projects for its people (`teams.project_notes`): how to name them, how volumes are filed, how old data moves over.
@@ -351,7 +383,8 @@ GET    /teams/{team}                             # also has project_notes
 The sidebar has "To do" and "Notifications", each with a count, refreshed on every page and once a minute.
 
 - **To do** (only for those who may decide: team admins, reviewers): registrations and project drafts waiting for a decision (drafts since v0.25, §2.9). It is not stored but worked out from the requests each time, so once any reviewer decided it is gone for all of them. Project drafts can be approved (with another quota if wanted) or sent back right on the to-do page, or opened to see their planned volumes and problems; registrations link to the team's Registrations tab, where the username and uid can be changed.
-- **Notifications** (per portal account, kept in `notifications`): my registration approved or rejected (with the reason); a project draft I submitted approved (saying so if the quota was changed; it leads to the group made) or sent back (with the reason; it leads to the draft); I was added to or removed from a project group (saying by whom); NAS work I asked for (rename, remove, archive, restore, purge, import, repair) done, failed or cancelled. The automatic measuring is not reported.
+  - **Invitations to project groups** (v0.38, §2.9): the to-do of the person invited, accepted or declined right there. So "To do" shows in the sidebar for anybody who has something on it, not only for those who decide.
+- **Notifications** (per portal account, kept in `notifications`): my registration approved or rejected (with the reason); a project draft I submitted approved (saying so if the quota was changed; it leads to the group made) or sent back (with the reason; it leads to the draft); I was added to or removed from a project group (saying by whom); I was invited to a project group (`group.invited`), and somebody I invited accepted or declined (`invitation.accepted`, `invitation.declined`, v0.38); NAS work I asked for (rename, remove, archive, restore, purge, import, repair) done, failed or cancelled. The automatic measuring is not reported.
 - **Whoever may decide is told when something starts waiting** (v0.33): a registration (`registration.asked`), a project draft submitted for review (`group.asked`), an identity request (`identity.asked`), a GPU plan or change that did not go through on its own (`gpu.asked`, only to those who see the whole plan). By the same checks as the to-do list (worked out for every account from its permissions); whoever asked is not told.
 - **Nobody is told what they did themselves**: a reviewer does not hear of their own rejection, for one.
 - Each is read or unread; opening one marks it read and goes to the page it is about; all can be marked read at once. The newest 200 of an account are kept.
@@ -366,7 +399,7 @@ The sidebar has "To do" and "Notifications", each with a count, refreshed on eve
 
 ```
 GET  /me/badges                                   # {unread, todo}: the sidebar's two numbers
-GET  /me/todo                                     # {items: [{kind: registration|group, team, id, name, by, at, detail, link}]}
+GET  /me/todo                                     # {items: [{kind: registration|group|invitation, team, id, name, by, at, detail, link}]}
 GET  /me/notifications?limit=50&before=<id>      # {unread, items: [{id, kind, data, link, created_at, read}]}, newest first
 POST /me/notifications/read                       # {ids?}: without ids, all of them; answers {unread}
 GET  /push/key                                    # {key}: the server's VAPID public key (base64url), for a browser to subscribe
@@ -496,7 +529,9 @@ levels below within their scope.
 | Set a user's docker / sudo attributes (§2.8) | ✅ | ✅ | ✅ | | | |
 | Reassign resource.group_id (after dangling) | ✅ | ✅ | ✅ | | | |
 | Manage a group's admins list | ✅ | ✅ | ✅ | ✅ | | |
-| Manage group members | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| Invite members, take invitations back, take members out (§2.9, v0.38) | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| Add members without asking them (`groups.add_members`) | ✅ | ✅ | ✅ | | | |
+| Accept or decline an invitation to a project group | | | | | | ✅ |
 | Manage the group's volumes: create, change access, archive, restore (§10.6) | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | Hand a volume to another group | ✅ | ✅ | ✅ | ✅ (owner of both groups) | | |
 | Ask for, edit, withdraw and end the group's plans of servers and GPUs (§11.2) | ✅ | ✅ | ✅ | ✅ | ✅ | their own user group; members given "ask for plans" |
@@ -531,7 +566,7 @@ effect through the user → account link.
 
 Permissions follow the usual three-part model (the shape of Kubernetes RBAC and of cloud IAM): a **permission** is one thing that can be done; a **role** is a named set of permissions; a **binding** gives a role to a portal account within a scope (a team, for now).
 
-- **Permissions** (fixed in the code, added as features are): `users.manage`, `users.host_groups`, `groups.manage`, `groups.approve`, `registrations.decide`, `tokens.manage`, `import.run`, `audit.view`, and since v0.27 `gpus.approve` (§11.2). Every action that takes management rights maps to one, and the decision still sits in the one `authorize` function.
+- **Permissions** (fixed in the code, added as features are): `users.manage`, `users.host_groups`, `groups.manage`, `groups.approve`, `registrations.decide`, `tokens.manage`, `import.run`, `audit.view`, since v0.27 `gpus.approve` (§11.2), and since v0.38 `groups.add_members` (putting people in project groups without asking them, §2.9). Every action that takes management rights maps to one, and the decision still sits in the one `authorize` function.
 - **The admins there were stay as they are**: system, org and team admins are still kept in their own tables and hold every permission within their scope without a binding. The matrix above (§3) holds for them unchanged.
 - **Roles** are rows (`roles`), not a fixed enum. Two are built in: `reviewer` (`registrations.decide`, `groups.approve`) and `auditor` (`audit.view`). A role that may only manage users, or only tokens, is one more row and no change to the code.
 - **Bindings** (`role_bindings`): role, account, team. The team's admins hand roles out; a role cannot hand out roles. The account need not be a user of that team: holding a role there lets it see the team.
@@ -595,6 +630,7 @@ GET/POST/PATCH/DELETE /teams/{team}/groups       # user groups reject DELETE / g
                                                  # kind: user | everyone | normal
                                                  # name = the id (group name on the machines, ^[a-z_][a-z0-9_-]{0,31}$); display_name = free text with capitals, spaces, dots, CJK; the owner may change it
 PUT    /groups/{g}/members  /groups/{g}/admins  /groups/{g}/owner   # 422 for user groups and team-everyone (v0.32)
+                                                 # adding members takes groups.add_members; others invite (v0.38, §2.9)
 GET/POST/PATCH/DELETE /resources                 # assignment checks the scope chain
 # endpoints for storages, volumes and templates: see §10.6
 GET/POST/DELETE /teams/{team}/tokens             # machine tokens; plaintext shown once
@@ -1028,7 +1064,7 @@ Every user in the snapshot carries `host_groups` (§2.8). After writing passwd /
    once an attribute is cleared or the user deleted, the next sync takes that person out.
 5. For an attribute whose candidate list is `[]`, the agent does nothing and removes whoever it had added earlier.
 
-Group membership takes effect at login: an addition needs a fresh login, a removal does not affect sessions already open.
+Group membership takes effect at login: an addition needs a fresh login, a removal does not affect sessions already open. Containers differ: a change of groups restarts the running ones (v0.38, §2.9, §11.3).
 The agent does not write sudoers; the `sudo` attribute works through the distribution's default `%sudo` / `%wheel` rule, and sudo asks for the user's own password.
 
 ### 6.4 Homes of new users
@@ -2577,6 +2613,7 @@ Whether u may log in to node n (machines[n].only in the account snapshot, worked
 - **GPUs are named as the node's NVIDIA CDI spec names them**: newer `nvidia-ctk` by index, older ones (1.13, say) only by UUID. `conf_gpu.py` reads the hub's `nvidia-cdi.json` and uses the index when there is one, otherwise the UUID. So team-everyone's plans give exactly the GPUs `"all"` gave, and taking over restarts no container as "GPUs taken away".
 - `watch_gpus(hub)`: looks at the file every 2 seconds and, when it changed, hands it to `cshub-policy-watch` (`hub.snapshot`), which works it out again and restarts as `restart_policy` says.
 - `restart_policy` (since v0.33): **any change of GPUs** (more or fewer), and mounts taken away, restart the container after five minutes of grace (to save a checkpoint; the hub tells the user). A container only sees the GPUs it started with, so GPUs given while it runs stayed unseen until its next start (additions used to restart nothing, and people thought they had not got them). A user's very first allocation restarts nothing. A new rule only applies to changes after it: the hub decides at the moment the allocation changes.
+- **Groups count as allocation too** (v0.38): a container maps the group ids its user had when it started (the hub's `podman_idmap.py`), so the hub counts the user's groups in the allocation, and `cshub-policy-watch` looks at `/etc/group` and `/etc/passwd` every 2 seconds and works everybody out again when their content changed. `restart_policy` restarts **at once** on `gids_removed` (taken out) and after five minutes of grace, like GPUs, on `gids_added` (joined) (§2.9). An allocation from before has no groups and counts as unchanged, so updating the hub restarts nobody.
 - **Installing**: the node install command (`install/node.sh`) puts it in place when the node has `/etc/code-server-hub` and no `conf_gpu.py` yet; it never overwrites one. The hub only accepts settings files and directories owned by root and not writable by group or others.
 
 **GPUs on the host** (v0.33, `hostgpu` in `portal-agent`): outside containers too, by the plans, as inside them.
