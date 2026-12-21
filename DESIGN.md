@@ -2280,7 +2280,7 @@ portal 給節點的不是「現在每個人有什麼」，而是**規則與資�
 - **GPU 名稱照節點的 NVIDIA CDI spec**：較新的 `nvidia-ctk` 用編號命名，舊版（例如 1.13）只用 UUID；`conf_gpu.py` 讀 hub 的 `nvidia-cdi.json`，有編號用編號、否則用 UUID。所以 team-everyone 的計畫給的就是原本 `"all"` 給的那幾張，接手時不會有容器被判定「GPU 被收走」而重啟。
 - `watch_gpus(hub)`：每 2 秒看一次檔案，變了就交給 `cshub-policy-watch`（`hub.snapshot`），由它重算、照 `restart_policy` 重啟。
 - `restart_policy`（v0.33 起）：**GPU 有任何變動**（多了或少了）以及掛載被收回時，寬限 5 分鐘再重啟（存 checkpoint，hub 會通知使用者）。容器只看得到啟動時給的 GPU，多給的不重啟就一直看不到（以前「只是多了不重啟」，使用者會以為沒拿到）。使用者第一次拿到配置時不重啟。換規則只影響之後的變動：hub 只在配置變化的那一刻判斷。
-- **群組也算配置**（v0.38）：容器對應的群組 id 是啟動時的（hub 的 `podman_idmap.py`），所以 hub 把使用者的群組也算進配置，`cshub-policy-watch` 每 2 秒看一次 `/etc/group` 與 `/etc/passwd`，內容變了就重算所有人。`restart_policy` 看到 `gids_removed`（被移出）時**立刻**重啟，看到 `gids_added`（加入）時和 GPU 一樣寬限 5 分鐘（§2.9）。舊的配置沒有群組欄位，算成沒變，所以更新 hub 的那一刻不會重啟任何人。
+- **群組也算配置**（v0.38）：容器對應的群組是啟動當下的：hub 的 precreate hook（`podman_idmap_hook.py`）每次啟動都依使用者當時的群組重建 gid map。所以 hub 把容器會對應到的群組也算進配置，只算 `passthrough_ranges` 內的（gid 1000 以上），sudo 這類系統群組不算。`cshub-policy-watch` 每 2 秒看一次 `/etc/group` 與 `/etc/passwd`，內容變了就重算所有人。`restart_policy` 看到 `gids_removed`（被移出）時**立刻**重啟，看到 `gids_added`（加入）時和 GPU 一樣寬限 5 分鐘（§2.9）。舊的配置沒有群組欄位，算成沒變，所以更新 hub 的那一刻不會重啟任何人。
 - **安裝**：節點安裝指令（`install/node.sh`）在節點上有 `/etc/code-server-hub`、而且還沒有 `conf_gpu.py` 時放一份，不覆蓋已經有的。hub 只接受 root 擁有、群組與其他人不可寫的設定檔與目錄。
 
 **主機上的 GPU**（v0.33，`portal-agent` 的 `hostgpu`）：容器外也照計畫給，和容器裡一致。
