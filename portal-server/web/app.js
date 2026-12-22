@@ -256,6 +256,8 @@ field.n = 0;
 // A project has an id (the group name on the machines) and a display name (DESIGN §2.6).
 const GROUP_ID = /^[a-z_][a-z0-9_-]{0,31}$/;
 const groupLabel = (g) => g.display_name || g.name;
+/** A person as people know them: `alice(Alice Wang)`; the username alone without a full name. */
+const personLabel = (username, fullName) => (fullName ? `${username}(${fullName})` : username);
 const VISIBILITY = { public: tr('公開', 'Public'), public_read: tr('公開可讀', 'Public read'), private: tr('私密', 'Private') };
 const VIS_OPTIONS = [
   ['public_read', tr('公開可讀：其他人可以讀', 'Public read: others can read')],
@@ -479,6 +481,18 @@ const PERMISSION = { 'users.manage': tr('管理 user', 'manage users'), 'users.h
 async function team(id) {
   if (!teamCache.has(id)) teamCache.set(id, await api('GET', `/teams/${id}`));
   return teamCache.get(id);
+}
+
+// Full names by username of a team's users, for showing who somebody is; kept a minute, so
+// walking a file tree does not fetch them for every folder.
+const peopleCache = new Map();
+async function teamPeople(id) {
+  const hit = peopleCache.get(id);
+  if (hit && Date.now() - hit.at < 60000) return hit.names;
+  const users = await api('GET', `/teams/${id}/users`).catch(() => []);
+  const names = new Map(users.map((u) => [u.username, u.full_name || '']));
+  peopleCache.set(id, { at: Date.now(), names });
+  return names;
 }
 
 async function orgs() {
@@ -1759,7 +1773,7 @@ const draftBadge = (d) => badge(DRAFT_STATUS[d.status][0], DRAFT_STATUS[d.status
 async function teamGroups(t, admin) {
   const [groups, users, drafts] = await Promise.all([api('GET', `/teams/${t.id}/groups`), api('GET', `/teams/${t.id}/users`),
     api('GET', `/teams/${t.id}/drafts`).catch(() => [])]);
-  const names = new Map(users.map((u) => [u.id, u.username]));
+  const names = new Map(users.map((u) => [u.id, personLabel(u.username, u.full_name)]));
   const showUserGroups = h('input', { type: 'checkbox' });
   // One's own first, then those one is in, then those one only sees; team-everyone, which
   // has everybody in it, after one's projects. The server's order within each.
@@ -2421,12 +2435,14 @@ async function projectPage({ g, d }) {
   const mine = g ? myUserIn(g.team_id) : null;
   const onlyAsked = !!g && g.visibility === 'private' && !!mine && (g.invited || []).includes(mine.username) && !manager;
   const [users, volumes, usage, storages] = await Promise.all([
-    !d || d.may.edit ? api('GET', `/teams/${t.id}/users`).catch(() => []) : [],
+    api('GET', `/teams/${t.id}/users`).catch(() => []),
     g ? api('GET', `/groups/${g.id}/volumes`).catch((e) => { if (onlyAsked) return null; throw e; }) : null,
     g ? api('GET', `/groups/${g.id}/usage`).catch(() => null) : null,
     g ? api('GET', `/teams/${t.id}/storages`).catch(() => []) : null,
   ]);
   const dl = 'dl-project-users';
+  const fullNames = new Map(users.map((u) => [u.username, u.full_name]));
+  const who = (name) => personLabel(name, fullNames.get(name));
   const badges = d ? [draftBadge(d)]
     : [isUserGroup ? badge('user group') : isEveryone ? badge(tr('team-everyone：所有人', 'team-everyone: everybody'), 'ok') : badge(tr('專案', 'project'), 'accent'), statusBadge(g),
       owner ? badge(tr('你可以管理', 'you manage it'), 'accent') : manager ? badge(tr('你是 admin', 'you are admin'), 'accent')
@@ -2434,13 +2450,13 @@ async function projectPage({ g, d }) {
   const out = [
     h('datalist', { id: dl }, users.map((u) => h('option', { value: u.username }, u.full_name || ''))),
     pageHead(groupLabel(p), { crumbs: [link(`/teams/${t.id}`, t.name), link(`/teams/${t.id}/groups`, tr('專案群組', 'Project groups'))],
-      sub: [mono(p.name), g ? ` · gid ${g.gid}` : null, isEveryone ? tr(' · owner root', ' · owner root') : (p.owner ? tr(` · ${p.owner} 的專案`, ` · ${p.owner}'s project`) : null)],
+      sub: [mono(p.name), g ? ` · gid ${g.gid}` : null, isEveryone ? tr(' · owner root', ' · owner root') : (p.owner ? tr(` · ${who(p.owner)} 的專案`, ` · ${who(p.owner)}'s project`) : null)],
       actions: badges }),
   ];
   if (d) out.push(...draftNotices(d));
   const actions = d ? draftActions(d, t) : groupActions(g, t, admin);
   if (actions.length) out.push(h('div', { class: 'row' }, ...actions));
-  out.push(h('div', { class: 'grid2' }, projectSettings({ g, d, t, admin, owner }), projectMembers({ g, d, t, manager, dl })));
+  out.push(h('div', { class: 'grid2' }, projectSettings({ g, d, t, admin, owner, who }), projectMembers({ g, d, t, manager, dl, who })));
   // Who manages a special group nobody changes (DESIGN §2.4).
   if (g && g.kind === 'normal') {
     const memberEditor = (title, list, editable, path, sub) => panel(title, { sub },
@@ -2533,7 +2549,7 @@ function groupActions(g, t, admin) {
 }
 
 /** One panel for what a project is: the fields each may change as a form, the rest as facts. */
-function projectSettings({ g, d, t, admin, owner }) {
+function projectSettings({ g, d, t, admin, owner, who }) {
   const p = g || d;
   const isUserGroup = !!g && g.kind === 'user';
   const isEveryone = !!g && g.kind === 'everyone';
@@ -2555,7 +2571,7 @@ function projectSettings({ g, d, t, admin, owner }) {
       };
     }
   } else if (isUserGroup) {
-    fact(tr('種類', 'Kind'), tr(`${g.owner} 的 user group`, `user group of ${g.owner}`));
+    fact(tr('種類', 'Kind'), tr(`${who(g.owner)} 的 user group`, `user group of ${who(g.owner)}`));
     const hint = tr('預設 100；0 = 不限。這個群組 gid 的所有檔案都算，包括 home 與舊資料夾；只在設定為計入 user group 的掛載點生效，只有 team admin 能改',
       'Default 100; 0 = no limit. Every file with this group\'s gid counts, home and old folders included; only on mount points set to count user groups; only a team admin changes it');
     if (admin) {
@@ -2603,7 +2619,7 @@ function projectSettings({ g, d, t, admin, owner }) {
  *  invite, those who may (team admins) also put people in directly; a draft's members are
  *  invited once it is made. Nobody changes who is in a special group: team-everyone has
  *  everybody of the team, kept so by the portal, and a user group nobody but its user. */
-function projectMembers({ g, d, t, manager, dl }) {
+function projectMembers({ g, d, t, manager, dl, who }) {
   const everyone = !!g && g.kind === 'everyone';
   const ownerName = (g || d).owner;
   const list = d ? [d.owner, ...d.members] : g.members;
@@ -2632,8 +2648,8 @@ function projectMembers({ g, d, t, manager, dl }) {
   }
   if (g && g.kind === 'user') {
     return panel(tr('成員', 'Members'), {
-      sub: tr(`只有 ${g.owner} 自己，不能加入其他人；要和別人一起用，請建專案群組。`,
-        `Only ${g.owner}; nobody else is added. To share with others, create a project group.`),
+      sub: tr(`只有 ${who(g.owner)} 自己，不能加入其他人；要和別人一起用，請建專案群組。`,
+        `Only ${who(g.owner)}; nobody else is added. To share with others, create a project group.`),
     }, h('div', { class: 'chips' }, [g.owner, ...list.filter((x) => x !== g.owner)].map((name) => h('span', { class: 'chip static' }, name))));
   }
   if (d) {
@@ -3143,6 +3159,7 @@ async function pageFiles(mountId, rest) {
       h('p', { class: 'notice warn' }, code ? LIST_CODE[code] : describe(e)));
   }
   const t = await team(r.mount.team_id);
+  const people = await teamPeople(t.id);
   const crumbs = [link('/files', tr('檔案', 'Files')), link(fileLink(mountId, ''), `${r.mount.nfs_host}:${r.mount.nfs_path}`),
     ...segments.slice(0, -1).map((x, i) => link(fileLink(mountId, segments.slice(0, i + 1).join('/')), x))];
   const managed = r.zone === 'managed';
@@ -3158,7 +3175,7 @@ async function pageFiles(mountId, rest) {
     const cells = [
       h('td', null, name),
       h('td', null, kindCell(e)),
-      h('td', null, e.owner || h('span', { class: 'muted' }, e.uid === 0 ? 'root' : e.uid)),
+      h('td', null, e.owner ? personLabel(e.owner, people.get(e.owner)) : h('span', { class: 'muted' }, e.uid === 0 ? 'root' : e.uid)),
       h('td', null, e.group || h('span', { class: 'muted' }, e.gid === 0 ? 'root' : e.gid)),
       h('td', null, mono(modeText(e.kind, e.mode))),
       h('td', { class: 'num' }, e.kind === 'file' ? sizeText(e.size) : ''),
