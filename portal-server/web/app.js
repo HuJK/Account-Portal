@@ -1761,6 +1761,11 @@ async function teamGroups(t, admin) {
     api('GET', `/teams/${t.id}/drafts`).catch(() => [])]);
   const names = new Map(users.map((u) => [u.id, u.username]));
   const showUserGroups = h('input', { type: 'checkbox' });
+  // One's own first, then those one is in, then those one only sees; team-everyone, which
+  // has everybody in it, after one's projects. The server's order within each.
+  const rank = (g) => (me.owner_of.includes(g.id) ? 0 : me.admin_of.includes(g.id) ? 1 : g.kind === 'everyone' ? 3
+    : me.member_of.includes(g.id) ? 2 : 4);
+  groups.sort((a, b) => rank(a) - rank(b));
   const rows = groups.map((g) => {
     const row = rowLink(`/groups/${g.id}`,
       h('td', null, g.display_name ? [link(`/groups/${g.id}`, g.display_name), h('div', { class: 'muted small' }, mono(g.name))] : link(`/groups/${g.id}`, mono(g.name))),
@@ -2683,11 +2688,11 @@ function projectVolumes({ g, d, volumes, storages, manager }) {
           }) }, tr('改名', 'Rename')),
           h('button', { class: 'small danger', type: 'button', onclick: () => act(() => api('DELETE', `/drafts/${d.id}/volumes/${v.id}`), tr('已移除', 'Removed')) }, tr('移除', 'Remove'))] : null));
     });
-    const add = d.may.edit ? h('button', { class: 'primary', type: 'button', onclick: () => { creatingFor = { draft: d }; go('/browse'); } }, tr('規劃存放區', 'Plan a volume')) : null;
+    const add = d.may.edit ? h('button', { class: 'primary', type: 'button', onclick: () => { placing = { draft: d }; go('/browse'); } }, tr('規劃存放區', 'Plan a volume')) : null;
     return panel(tr('存放區', 'Volumes'), { flush: true, actions: add, sub: tr('專案建立時一起建立', 'Made together with the project') },
       table([tr('位置', 'Where'), tr('模板', 'Template'), tr('狀態', 'Status'), ''], rows, tr('還沒有規劃存放區。', 'No volumes planned yet.')));
   }
-  const add = manager ? [h('button', { class: 'primary', type: 'button', onclick: () => { creatingFor = { group: g }; go('/browse'); } }, tr('建立存放區', 'Create volume'))] : null;
+  const add = manager ? [h('button', { class: 'primary', type: 'button', onclick: () => { placing = { group: g }; go('/browse'); } }, tr('建立存放區', 'Create volume'))] : null;
   return volumesPanel({ g, volumes, storages, add });
 }
 
@@ -2760,10 +2765,28 @@ function tabbed(key, tabs) {
   return h('div', { class: 'stack' }, nav, body);
 }
 
-// Somebody pressed "create a volume" on a project's page, or "plan a volume" on a draft's:
-// `{ group }` or `{ draft }`, for when they have walked to the place, level by level, and
-// press the button there. Both ways go to the same place the same way (DESIGN §2.9).
-let creatingFor = null;
+// Somebody pressed "create a volume" on a project's page, "plan a volume" on a draft's, or
+// "move" on a volume's: `{ group }`, `{ draft }` or `{ moving: volume, group }`, for when they
+// have walked to the place, level by level, and press the button there. All ways go to the
+// same place the same way (DESIGN §2.9, §10.4).
+let placing = null;
+
+/** Moves a volume below `parent` (null: directly in the storage), maybe under another name. */
+function moveVolumeDialog(m, { storage, parent }) {
+  const where = placeLabel({ storage, volume: parent });
+  formDialog({
+    title: tr(`把 ${m.name} 移到 ${where}`, `Move ${m.name} to ${where}`), columns: 1, submitText: tr('移到這裡', 'Move here'),
+    intro: tr(`從 ${storage.name}:/${m.path} 移到 ${where}<名稱>，底下的存放區跟著搬。在 NAS 上只是改名，不複製，多大都是一瞬間。正在用舊路徑的程式和寫死路徑的腳本要跟著改。`,
+      `From ${storage.name}:/${m.path} to ${where}<name>, with the volumes below it. On the NAS this is a rename, nothing is copied, so size does not matter. Programs using the old path, and scripts that spell it out, have to follow.`),
+    fields: [{ name: 'name', label: tr('名稱', 'Name'), value: m.name, required: true, hint: tr('這一層已經有同名的就換一個', 'Take another one if this level has that name already') }],
+    onSubmit: async (f) => {
+      const job = await api('POST', `/volumes/${m.id}/rename`, { parent: parent ? parent.id : null, name: f.name });
+      placing = null;
+      go(`/volumes/${m.id}`);
+      followJob(m, job, { done: async () => { toast(tr(`已移到 ${job.target}`, `Moved to ${job.target}`)); await refresh(); } });
+    },
+  });
+}
 
 /**
  * One level of a storage, a page at a time: what is directly in the storage (`parent` null)
@@ -2817,15 +2840,21 @@ function levelPanel({ t, storage, parent, groups, templates, canCreate }) {
   search.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { state.q = search.value.trim(); load(); }, 250); });
   mine.addEventListener('change', () => { state.mine = mine.checked; load(); });
   archived.addEventListener('change', () => { state.archived = archived.checked; load(); });
-  const want = creatingFor;
+  const want = placing;
+  const m = want && want.moving;
+  // Where it is now, itself or below it: not a place to move to. Another storage is another
+  // dataset; a move is a rename on the NAS.
+  const nowhere = !!m && (storage.id !== m.storage.id || (parent ? parent.id : null) === (m.parent_id ?? null)
+    || (parent && (parent.id === m.id || parent.path.startsWith(`${m.path}/`))));
   // Below a volume that lets nobody else in, a project's volume could never be reached,
   // unless it is of the same project (DESIGN §10.2). A user group may be one of its
   // members': the server says.
   const closed = !!(want && parent && parent.other_mode === 'none'
     && (want.draft || (want.group && want.group.kind !== 'user' && want.group.id !== parent.group_id)));
-  const create = canCreate && !closed ? h('button', { class: 'primary', type: 'button', onclick: () => {
+  const create = m ? (canCreate && !closed && !nowhere ? h('button', { class: 'primary', type: 'button', onclick: () => moveVolumeDialog(m, { storage, parent }) }, tr('移到這裡', 'Move here')) : null)
+    : canCreate && !closed ? h('button', { class: 'primary', type: 'button', onclick: () => {
     const place = { storage, volume: parent };
-    const done = (path) => { creatingFor = null; go(path); };
+    const done = (path) => { placing = null; go(path); };
     if (want && want.draft) return draftVolumeDialog(want.draft, place, templates, () => done(`/drafts/${want.draft.id}`));
     const group = want && want.group && groups.find((x) => x.id === want.group.id);
     createVolumeDialog({ t, places: [place], groups, templates, group, onCreated: want && want.group ? (made) => {
@@ -2834,28 +2863,38 @@ function levelPanel({ t, storage, parent, groups, templates, canCreate }) {
     } : null });
   } }, want && want.draft ? tr('規劃在這裡', 'Plan it here') : tr('在這裡建立', 'Create here')) : null;
   load();
-  return panel(parent ? tr('下層', 'Below') : tr('第一層', 'Top level'), { flush: true, actions: create,
-    sub: closed && canCreate ? (want.draft
-      ? tr('這個存放區不讓其他人進入（其他人：無），專案成員會進不去，不能把專案的存放區規劃在這裡；請換個位置，或先把它的「其他人」改成唯讀',
-        'This volume lets nobody else in (others: none), so the project\'s members could not reach a volume below it; plan it elsewhere, or let others read it first')
+  const why = () => {
+    if (m && storage.id !== m.storage.id) return tr(`只能在 ${m.storage.name} 裡移動：在 NAS 上是改名，不複製`, `Only within ${m.storage.name}: on the NAS a move is a rename, nothing is copied`);
+    if (m && nowhere && (parent ? parent.id : null) === (m.parent_id ?? null)) return tr(`${m.name} 現在就在這一層`, `${m.name} is at this level now`);
+    if (m && nowhere) return tr(`不能移到 ${m.name} 自己底下`, `${m.name} cannot go below itself`);
+    if (!canCreate) return m ? tr('這一層沒有開放你移進來；往下找有開放的分類', 'Moving in is not open to you at this level; look further down for a category that is')
+      : tr('這一層沒有開放你建立；往下找有開放的分類', 'Creating is not open to you at this level; look further down for a category that is');
+    if (!closed) return null;
+    if (want.draft) return tr('這個存放區不讓其他人進入（其他人：無），專案成員會進不去，不能把專案的存放區規劃在這裡；請換個位置，或先把它的「其他人」改成唯讀',
+      'This volume lets nobody else in (others: none), so the project\'s members could not reach a volume below it; plan it elsewhere, or let others read it first');
+    return m ? tr(`這個存放區不讓其他人進入（其他人：無），「${groupLabel(want.group)}」的成員會進不去，不能移到這裡；請換個位置，或先把它的「其他人」改成唯讀`,
+      `This volume lets nobody else in (others: none), so the members of "${groupLabel(want.group)}" could not reach a volume below it; move it elsewhere, or let others read it first`)
       : tr(`這個存放區不讓其他人進入（其他人：無），「${groupLabel(want.group)}」的成員會進不去，不能建在這裡；請換個位置，或先把它的「其他人」改成唯讀`,
-        `This volume lets nobody else in (others: none), so the members of "${groupLabel(want.group)}" could not reach a volume below it; create it elsewhere, or let others read it first`))
-      : canCreate ? null : tr('這一層沒有開放你建立；往下找有開放的分類', 'Creating is not open to you at this level; look further down for a category that is') },
+        `This volume lets nobody else in (others: none), so the members of "${groupLabel(want.group)}" could not reach a volume below it; create it elsewhere, or let others read it first`);
+  };
+  return panel(parent ? tr('下層', 'Below') : tr('第一層', 'Top level'), { flush: true, actions: create, sub: why() },
     h('div', { class: 'toolbar' }, search,
       h('label', { class: 'check small' }, mine, h('span', null, tr('只看我的專案', 'My projects only'))),
       h('label', { class: 'check small' }, archived, h('span', null, tr('含已封存', 'With archived'))), count),
     list);
 }
 
-function creatingBanner() {
-  if (!creatingFor) return null;
-  const { group, draft } = creatingFor;
-  const back = draft ? `/drafts/${draft.id}` : `/groups/${group.id}`;
-  const text = draft
+function placingBanner() {
+  if (!placing) return null;
+  const { group, draft, moving } = placing;
+  const back = moving ? `/volumes/${moving.id}` : draft ? `/drafts/${draft.id}` : `/groups/${group.id}`;
+  const text = moving
+    ? tr(`正在為「${moving.name}」（${moving.storage.name}:/${moving.path}）找新位置：點進要移到的那一層，再按「移到這裡」。`, `Looking for a new place for "${moving.name}" (${moving.storage.name}:/${moving.path}): open the level it goes to, then press "Move here".`)
+    : draft
     ? tr(`正在為草稿「${groupLabel(draft)}」找位置：點進要放的分類，再按「規劃在這裡」。`, `Looking for a place for the draft "${groupLabel(draft)}": open the category it belongs in, then press "Plan it here".`)
     : tr(`正在為「${groupLabel(group)}」找位置：點進要放的分類，再按「在這裡建立」。`, `Looking for a place for "${groupLabel(group)}": open the category it belongs in, then press "Create here".`);
   return h('p', { class: 'notice' }, text, ' ',
-    h('button', { class: 'ghost small', type: 'button', onclick: () => { creatingFor = null; go(back); } }, tr('取消', 'Cancel')));
+    h('button', { class: 'ghost small', type: 'button', onclick: () => { placing = null; go(back); } }, tr('取消', 'Cancel')));
 }
 
 /** Every storage of the teams I can see; with only one there is nothing to choose. */
@@ -2865,7 +2904,7 @@ async function pageBrowse() {
   if (all.length === 1) return pageBrowseStorage(all[0][1].id);
   const rows = all.map(([t, x]) => rowLink(`/browse/${x.id}`,
     h('td', null, link(`/browse/${x.id}`, x.name)), h('td', null, t.name), h('td', { class: 'small muted' }, ...whereCell(x, ''))));
-  return h('div', { class: 'page' }, pageHead(tr('存放區', 'Volumes'), { sub: tr('選一個 storage 開始瀏覽。', 'Pick a storage to browse.') }), creatingBanner(),
+  return h('div', { class: 'page' }, pageHead(tr('存放區', 'Volumes'), { sub: tr('選一個 storage 開始瀏覽。', 'Pick a storage to browse.') }), placingBanner(),
     panel(null, { flush: true }, table(['Storage', 'Team', tr('伺服器上的位置', 'On the servers')], rows, tr('還沒有 storage。', 'No storage yet.'))));
 }
 
@@ -2876,7 +2915,7 @@ async function pageBrowseStorage(id) {
   return h('div', { class: 'page' },
     pageHead(s.name, { crumbs: [link('/browse', tr('存放區', 'Volumes'))], sub: h('span', null, ...whereCell(s, '')),
       actions: teamAdmin(t) ? link(`/storages/${s.id}`, tr('storage 設定', 'Storage settings')) : null }),
-    creatingBanner(),
+    placingBanner(),
     levelPanel({ t, storage: s, parent: null, groups, templates, canCreate: canCreateIn(t, { storage: s, volume: null }) }));
 }
 
@@ -3364,7 +3403,7 @@ const childPolicyOf = (f) => (f.others_create ? 'everyone' : f.members_create ? 
 // group and modes of what is in it. A machine running `portal-agent jobs` does it; the panel
 // shows how far it is and looks again every two seconds while a job is open.
 const JOB_KIND = { repair: tr('修正權限', 'Repair permissions'), import: tr('匯入舊資料夾', 'Import old folder'),
-  rename: tr('改名', 'Rename'), remove: tr('刪除', 'Remove'), archive: tr('搬進垃圾桶', 'Move to the trash'), restore: tr('從垃圾桶還原', 'Restore from the trash'),
+  rename: tr('改名或移動', 'Rename or move'), remove: tr('刪除', 'Remove'), archive: tr('搬進垃圾桶', 'Move to the trash'), restore: tr('從垃圾桶還原', 'Restore from the trash'),
   measure: tr('計算大小', 'Measure'), purge: tr('永久刪除', 'Delete for good') };
 
 /**
@@ -3527,7 +3566,7 @@ async function pageVolume(id) {
     actions: [v.archived_at ? badge(tr(`已封存 ${fmtTime(v.archived_at)}`, `archived ${fmtTime(v.archived_at)}`), 'danger') : accessBadge(v.access),
       s.mount_id && !v.archived_at ? h('a', { class: 'button', href: '#' + fileLink(s.mount_id, `${s.nfs_path.slice(s.mount_path.length)}/${v.path}`) }, tr('瀏覽檔案', 'Browse files')) : null,
       pin] })];
-  out.push(creatingBanner());
+  out.push(placingBanner());
   const content = [];
   const settings = [];
   const data = [];
@@ -3644,7 +3683,7 @@ async function pageVolume(id) {
   if (manager && !v.archived_at) {
     // A partition is renamed by a team admin only: many depend on its path.
     const mayRename = admin || !!v.parent_id;
-    archive.push(panel(tr('改名、刪除、封存', 'Rename, remove, archive'), { sub: tr('由掛著 NAS 的那台機器執行，通常一秒內完成', 'Carried out by the machine that mounts the NAS, usually within a second') },
+    archive.push(panel(tr('改名、移動、刪除、封存', 'Rename, move, remove, archive'), { sub: tr('由掛著 NAS 的那台機器執行，通常一秒內完成', 'Carried out by the machine that mounts the NAS, usually within a second') },
       mayRename ? h('div', { class: 'spread' },
         h('p', { class: 'muted' }, tr('改名：目錄在 NAS 上改名，底下的存放區跟著搬。正在用舊路徑的程式和寫死路徑的腳本要跟著改。',
           'Rename: the directory is renamed on the NAS and the volumes below move along. Programs using the old path, and scripts that spell it out, have to follow.')),
@@ -3656,6 +3695,10 @@ async function pageVolume(id) {
             followJob(v, job, { done: async () => { toast(tr('已改名', 'Renamed')); await refresh(); } });
           },
         }) }, tr('改名', 'Rename'))) : null,
+      mayRename ? h('div', { class: 'spread' },
+        h('p', { class: 'muted' }, tr(`移動：搬到 ${s.name} 裡的另一層，底下的存放區跟著搬。在 NAS 上只是改名，不複製，多大都是一瞬間。按下後一層一層點到要放的地方，再按「移到這裡」；那一層要開放你建立存放區。`,
+          `Move: to another level of ${s.name}, with the volumes below it. On the NAS this is a rename, nothing is copied, so size does not matter. Press it, open the levels down to where it goes, and press "Move here" there; that level has to let you create volumes.`)),
+        h('button', { type: 'button', onclick: () => { placing = { moving: v, group: g }; go(`/browse/${s.id}`); } }, tr('移動', 'Move'))) : null,
       h('div', { class: 'spread' },
         h('p', { class: 'muted' }, tr('刪除：只刪空的存放區（目錄與紀錄），裡面有任何東西就會被拒絕，請改用封存。底下有存放區時要先處理它們。',
           'Remove: only an empty volume (directory and record); anything in it and it is refused, archive it instead. Volumes below it go first.')),
@@ -3685,7 +3728,7 @@ async function pageVolume(id) {
     ['content', tr('內容', 'Contents'), content],
     ['settings', tr('權限與設定', 'Access & settings'), settings],
     ['data', tr('匯入與修正權限', 'Import & repair'), data],
-    ['archive', v.archived_at ? tr('垃圾桶', 'Trash') : tr('改名與封存', 'Rename & archive'), archive],
+    ['archive', v.archived_at ? tr('垃圾桶', 'Trash') : tr('改名、移動與封存', 'Rename, move & archive'), archive],
   ]));
   return h('div', { class: 'page' }, ...out);
 }

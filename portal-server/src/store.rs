@@ -1480,7 +1480,7 @@ impl Store for SqliteStore<'_> {
     fn volume_delete(&mut self, id: VolumeId) -> Result<()> {
         self.exec_one("DELETE FROM volumes WHERE id = ?1", [id.0], "volume", id.0)
     }
-    fn volume_move(&mut self, id: VolumeId, name: &str, path: &str) -> Result<()> {
+    fn volume_move(&mut self, id: VolumeId, parent: Option<VolumeId>, name: &str, path: &str) -> Result<()> {
         let v = self.volume_get(id)?;
         // Below it: by prefix, compared as text (a LIKE pattern would take % and _ in names).
         self.exec(
@@ -1489,8 +1489,8 @@ impl Store for SqliteStore<'_> {
             params![v.storage.0, v.path, path],
         )?;
         self.exec_one(
-            "UPDATE volumes SET name = ?2, path = ?3 WHERE id = ?1",
-            params![id.0, name, path],
+            "UPDATE volumes SET parent_id = ?2, name = ?3, path = ?4 WHERE id = ?1",
+            params![id.0, parent.map(|p| p.0), name, path],
             "volume",
             id.0,
         )

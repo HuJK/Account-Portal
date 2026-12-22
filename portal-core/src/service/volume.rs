@@ -1136,10 +1136,20 @@ impl VolumeService {
         }
     }
 
-    /// Another name for a volume; what is below it moves along. The machine renames the
-    /// directory, and the record follows once it has (DESIGN §10.4). A volume directly in
-    /// the storage (a partition) is renamed by a team admin only: many depend on its path.
-    pub fn rename(cx: &mut Cx<'_>, actor: &Actor, id: VolumeId, name: &str) -> Result<Job> {
+    /// Another name for a volume, another place in its storage, or both; what is below it
+    /// moves along. The machine renames the directory, one rename within the storage, and
+    /// the record follows once it has (DESIGN §10.4). A volume directly in the storage (a
+    /// partition) is renamed or moved by a team admin only: many depend on its path. Moving
+    /// takes what creating at the new place takes.
+    ///
+    /// `parent`: `None` stays where it is; `Some(None)` goes directly into the storage.
+    pub fn rename(
+        cx: &mut Cx<'_>,
+        actor: &Actor,
+        id: VolumeId,
+        name: Option<&str>,
+        parent: Option<Option<VolumeId>>,
+    ) -> Result<Job> {
         let (volume, storage, scope) = Self::load_for(cx, actor, id)?;
         let group = Self::live_group(&volume)?;
         if volume.parent.is_none() {
@@ -1147,21 +1157,69 @@ impl VolumeService {
         } else {
             authorize(actor, Action::ManageVolumes { scope, group })?;
         }
-        let name = name.trim();
-        let path = volume_path(&Self::parent_path(cx, &volume)?, name)?;
+        if name.is_none() && parent.is_none() {
+            return invalid("say where it goes: a new name, another parent, or both");
+        }
+        let moving = parent.is_some_and(|p| p != volume.parent);
+        let above = match parent {
+            Some(p) if moving => {
+                let spot = Self::spot(
+                    cx,
+                    match p {
+                        None => Place::Storage(storage.id),
+                        Some(p) => Place::Below(p),
+                    },
+                )?;
+                if spot.storage.id != storage.id {
+                    return invalid(
+                        "a volume moves only within its own storage: the directory is renamed on the NAS, nothing is copied",
+                    );
+                }
+                if spot.path == volume.path || spot.path.starts_with(&format!("{}/", volume.path)) {
+                    return invalid("a volume cannot go below itself");
+                }
+                authorize(
+                    actor,
+                    Action::CreateChildVolume {
+                        scope,
+                        group: spot.group,
+                        policy: spot.policy,
+                    },
+                )?;
+                if let Some(above) = spot.group {
+                    Self::check_reachable(cx, spot.other_mode, above, group)?;
+                }
+                spot.path
+            }
+            _ => Self::parent_path(cx, &volume)?,
+        };
+        let name = name.map(str::trim).unwrap_or(&volume.name);
+        let path = volume_path(&above, name)?;
         if path == volume.path {
-            return conflict("that is its name already");
+            return conflict("that is its name and place already");
         }
         Self::path_free(cx, &storage, &path)?;
         let job = JobService::enqueue(cx, actor, &volume, JobKind::Rename, Some(path.clone()))?;
         cx.audit(
             actor,
             AuditScope::Team(scope),
-            "volume.rename",
+            if moving { "volume.move" } else { "volume.rename" },
             Self::target(&storage, &volume.path),
             json!({ "to": path }),
         )?;
         Ok(job)
+    }
+
+    /// The live volume a path inside the storage goes into: `Ok(None)` directly in the
+    /// storage, `Err` when nothing is there any more.
+    pub(crate) fn above(cx: &Cx<'_>, storage: ResourceId, path: &str) -> Result<Option<VolumeId>> {
+        let Some((dir, _)) = path.rsplit_once('/') else {
+            return Ok(None);
+        };
+        match cx.store.volume_find_by_path(storage, dir)? {
+            Some(v) if !v.is_archived() => Ok(Some(v.id)),
+            _ => conflict(format!("{dir} is not there any more")),
+        }
     }
 
     /// Removes an empty volume: its directory and its record. The machine only removes an

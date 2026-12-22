@@ -339,6 +339,7 @@ DELETE /drafts/{d}
 - The usage page (§10.11) follows the same rule.
 - This is what the portal shows, not a secret: `/etc/group` on the nodes lists every group and its members (`getent group`), directory names on the NAS go by the directories' modes, and `ls -l` shows group names. Do not put what nobody may know into a group's name.
 - Drafts go by their own rule (above): their owner, whoever manages groups, and once submitted whoever decides.
+- **The order of the list** (v0.40): the team's "Project groups" tab shows first the groups one owns, then those one is an admin of, then those one is a member of, then team-everyone (everybody is in it), and last those one only sees; by name within each.
 
 **Joining a project group takes the person's yes (v0.38)**
 
@@ -1900,6 +1901,10 @@ After applying, the daemon reports the applied serial and any problems via
 **Rename, remove, trash (v0.21)**: volume directories are created, renamed, moved and removed only by the machine that runs `portal-agent jobs` (usually the portal's own host), as jobs (§10.8); the record follows once the NAS side is done.
 
 - **Rename** (`POST /volumes/{v}/rename {name}`): the directory is renamed on the NAS, the volumes below move along and their paths in the records follow. The group's owner and admins may rename; a partition directly in the storage is renamed by a team admin only. The new name is reserved from the request on, and the old one stays taken until it is done.
+- **Move** (v0.40; the same request with `parent`: `{parent, name?}`): to another level of the same storage (`parent` is the volume of that level, `null` the storage's top level), under another name if wanted. On the NAS it is one `rename` again, nothing is copied, so size does not matter; another storage is another dataset and cannot be moved to.
+  - Who may: whoever may rename it (a partition: a team admin only), and who may create a volume at the new place (that level's "may create below", §10.2). Into another group's volume with others: none, it must be reachable (§10.2). Never into itself or below itself.
+  - The job is still a `rename`, its target the new path. Once the machine is done, the record's parent becomes the volume at the new path's parent. If the place it was to go was renamed, moved or archived by the time a machine claims the job, the job is cancelled ("the place it was to go is not there any more") and nothing moves.
+  - In the page: "Move" on the volume's "Rename, move & archive" tab, then walk the volume browser level by level to where it goes and press "Move here" (§10.9); its own level, below itself and other storages have no such button. The audit log says `volume.move`; the notice says "Move "name" to the new parent".
 - **Remove** (`POST /volumes/{v}/remove`): only an empty volume, directory and record; the machine uses `rmdir`, which fails if anything is in it, so no data can be lost this way. Refused while there are volumes below it (in the trash included). The group's owner and admins may.
 - **Archive** (`DELETE /volumes/{v}`): the directory is set to `root:root 0700` and moved to `.trash/<id>-<name>` below the storage root; `.trash` itself is `root:root 0700`. The record's path becomes the place in the trash and the old name is free at once. Volume names never start with a `.`, so `.trash` never clashes with a volume. A "measure" job follows by itself and records the bytes used in `trash_bytes`.
 - **Restore** (`POST /volumes/{v}/restore {name?, group?}`): moved back from the trash below its parent, under another name if the old one is taken now; the jobs machine then sets owner and modes from the volume's settings. Into another group, permissions are repaired right after (§10.2).
@@ -1984,7 +1989,7 @@ PATCH  /volumes/{v}                              # {group?, group_mode?, other_m
                                                  #   another group: a repair is queued, or follows the open job (§10.2)
 DELETE /volumes/{v}                              # archive: into the trash (data is kept); what is below goes first. 202 with the job
 POST   /volumes/{v}/restore                      # {group?, name?}: back from the trash. Without group: its original group, whose managers may do it
-POST   /volumes/{v}/rename                       # {name}: rename; what is below moves along; partitions: team admin
+POST   /volumes/{v}/rename                       # {name?, parent?}: rename, or move to another level of the same storage (v0.40; parent null = top level); what is below moves along; partitions: team admin
 POST   /volumes/{v}/remove                       # remove an empty volume (directory and record)
 POST   /volumes/{v}/purge                        # delete a volume in the trash for good; team admin
 GET    /me/volumes                               # my effective access to every volume
@@ -2404,7 +2409,7 @@ There may be thousands of projects, so no page and no API hands out the whole tr
   - The exception: volumes of groups one is in stay there, even when a volume above was closed after they were made.
   - Team admins and reviewers (those who see every group) are not limited.
 - **The overview only holds what concerns me**: the volumes of the groups I am in, and the ones I **pinned** (somebody else's public dataset, say). Pins are kept on the server, per account. Its size follows one's own projects, not the size of the site.
-- **Creating**: walk to the level it belongs in and press "Create here"; "Create volume" on a project group's page takes that group along while the place is chosen. There is no drop-down of every place any more. While a place is chosen for a project group or a draft, the button does not show inside another group's volume with others: none, which the project's members could not reach (§10.2, "must be reachable").
+- **Creating**: walk to the level it belongs in and press "Create here"; "Create volume" on a project group's page takes that group along while the place is chosen. There is no drop-down of every place any more. While a place is chosen for a project group or a draft, the button does not show inside another group's volume with others: none, which the project's members could not reach (§10.2, "must be reachable"). Moving a volume (v0.40, §10.4) walks the same way, with "Move here" as the button.
 - **Indexes**: `volumes(parent_id)`, `volumes(group_id)`. Building the list for the nodes takes time proportional to the number of volumes (it was quadratic before v0.15). Measured with 10,000 projects (30,000 volumes, 10,000 groups): creating one takes 7 ms, the database is 8 MB.
 - **Not done yet**: any change in a team makes every machine fetch the whole list again and go through every directory. With tens of thousands of volumes this has to become work on what changed only.
 

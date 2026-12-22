@@ -5462,6 +5462,152 @@ async fn renaming_and_removing() {
     assert_eq!(jobs.body["jobs"][0]["status"], "cancelled");
 }
 
+/// Moving a volume (§10.4): a rename into another level of the same storage, taking what
+/// creating there takes; what is below it moves along and the record follows the machine.
+#[tokio::test]
+async fn moving_a_volume() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let (_, bob_s) = t.member(team, "bob").await;
+    let tree = t.tree(team).await;
+    let proj = t
+        .post(
+            &format!("/api/v1/teams/{team}/groups"),
+            &alice_s,
+            json!({ "name": "proj" }),
+        )
+        .await
+        .ok()
+        .id();
+    let made = t
+        .post(
+            &tree.audio,
+            &alice_s,
+            json!({ "name": "corpus", "group": proj, "template": "dataset" }),
+        )
+        .await
+        .is(201);
+    let vol = made.body[0]["id"].as_i64().unwrap();
+    let raw = made.body[1]["id"].as_i64().unwrap();
+    let id_of = |at: &str| at.split('/').nth(4).unwrap().parse::<i64>().unwrap();
+    let (audio, code) = (id_of(&tree.audio), id_of(&tree.code));
+    let rename = format!("/api/v1/volumes/{vol}/rename");
+
+    // only its managers; at the new place, what creating there takes
+    t.post(&rename, &bob_s, json!({ "parent": code })).await.is(403);
+    t.post(&rename, &alice_s, json!({ "parent": tree.dataset }))
+        .await
+        .is(403);
+    t.post(&rename, &alice_s, json!({ "parent": null })).await.is(403);
+    t.post(&rename, &alice_s, json!({})).await.is(422);
+    t.post(&rename, &alice_s, json!({ "parent": audio })).await.is(409);
+    t.post(&rename, &alice_s, json!({ "parent": raw })).await.is(422);
+    t.post(&rename, &alice_s, json!({ "parent": vol })).await.is(422);
+    // another storage is another dataset: nothing is copied
+    let other = t
+        .post(
+            &format!("/api/v1/teams/{team}/storages"),
+            &t.root,
+            json!({ "name": "nas08", "nfs_host": "10.0.0.8", "nfs_path": "/mnt/pool" }),
+        )
+        .await
+        .is(201)
+        .id();
+    let elsewhere = t
+        .volume(
+            &format!("/api/v1/storages/{other}/volumes"),
+            &t.root,
+            json!({ "name": "Else", "group": tree.lab }),
+        )
+        .await;
+    t.post(&rename, &t.root, json!({ "parent": elsewhere })).await.is(422);
+    // below a volume that lets nobody else in, a project's volume could not be reached
+    let closed = t
+        .volume(
+            &tree.code,
+            &t.root,
+            json!({ "name": "Closed", "group": tree.lab, "other_mode": "none" }),
+        )
+        .await;
+    t.post(&rename, &t.root, json!({ "parent": closed })).await.is(422);
+
+    let job = t.post(&rename, &alice_s, json!({ "parent": code })).await.is(202);
+    assert_eq!(job.body["target"], "Code/corpus");
+    // the new place is taken from now on
+    t.post(&tree.code, &alice_s, json!({ "name": "corpus", "group": proj }))
+        .await
+        .is(409);
+    t.work(team).await;
+    let v = t.get(&format!("/api/v1/volumes/{vol}"), &alice_s).await.ok();
+    assert_eq!(
+        (v.body["parent_id"].clone(), v.body["path"].clone()),
+        (json!(code), json!("Code/corpus"))
+    );
+    let v = t.get(&format!("/api/v1/volumes/{raw}"), &alice_s).await.ok();
+    assert_eq!(v.body["path"], "Code/corpus/raw");
+    let level = |p: i64| format!("/api/v1/storages/{}/volumes?parent={p}", tree.storage);
+    let names = |r: &Value| -> Vec<String> {
+        r["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert!(!names(&t.get(&level(audio), &alice_s).await.ok().body).contains(&"corpus".into()));
+    assert!(names(&t.get(&level(code), &alice_s).await.ok().body).contains(&"corpus".into()));
+    let machine = t.machine_token(team, "node").await;
+    let nodes = t.snapshot_nodes(&machine).await;
+    assert!(nodes.contains("Code/corpus/raw") && !nodes.contains("Dataset/Audio/corpus"));
+
+    // back, under another name; a team admin moves it to the top
+    t.post(&rename, &alice_s, json!({ "parent": audio, "name": "speech" }))
+        .await
+        .is(202);
+    t.work(team).await;
+    let v = t.get(&format!("/api/v1/volumes/{vol}"), &alice_s).await.ok();
+    assert_eq!(v.body["path"], "Dataset/Audio/speech");
+    t.post(&rename, &t.root, json!({ "parent": null })).await.is(202);
+    t.work(team).await;
+    let v = t.get(&format!("/api/v1/volumes/{vol}"), &alice_s).await.ok();
+    assert_eq!(
+        (v.body["parent_id"].clone(), v.body["path"].clone()),
+        (Value::Null, json!("speech"))
+    );
+    // now a partition: moving it on takes a team admin
+    t.post(&rename, &alice_s, json!({ "parent": code })).await.is(403);
+    t.post(&rename, &t.root, json!({ "parent": code })).await.is(202);
+    t.work(team).await;
+
+    // the place it was to go was renamed before the machine came to it: not moved
+    let target = t
+        .volume(&tree.code, &alice_s, json!({ "name": "target", "group": proj }))
+        .await;
+    t.post(
+        &format!("/api/v1/volumes/{target}/rename"),
+        &alice_s,
+        json!({ "name": "target2" }),
+    )
+    .await
+    .is(202);
+    t.post(&rename, &alice_s, json!({ "parent": target })).await.is(202);
+    t.work(team).await;
+    let jobs = t.get(&format!("/api/v1/volumes/{vol}/jobs"), &alice_s).await.ok();
+    assert_eq!(
+        (
+            jobs.body["jobs"][0]["status"].clone(),
+            jobs.body["jobs"][0]["message"].clone()
+        ),
+        (
+            json!("cancelled"),
+            json!("the place it was to go is not there any more")
+        )
+    );
+    let v = t.get(&format!("/api/v1/volumes/{vol}"), &alice_s).await.ok();
+    assert_eq!(v.body["path"], "Code/speech");
+}
+
 /// A volume's jobs, newest first: kind, status, and whether a repair follows.
 async fn jobs_of(t: &T, volume: i64, token: &str) -> Vec<(String, String, bool)> {
     let r = t.get(&format!("/api/v1/volumes/{volume}/jobs"), token).await.ok();

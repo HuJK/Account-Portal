@@ -346,8 +346,8 @@ pub trait Store {
     fn volume_archive(&mut self, id: VolumeId, now: i64, trash: &str) -> Result<()>;
     /// Removes the record of a volume; nothing on the NAS is touched.
     fn volume_delete(&mut self, id: VolumeId) -> Result<()>;
-    /// A new name and path, and the live volumes below it follow.
-    fn volume_move(&mut self, id: VolumeId, name: &str, path: &str) -> Result<()>;
+    /// A new place, name and path, and the live volumes below it follow.
+    fn volume_move(&mut self, id: VolumeId, parent: Option<VolumeId>, name: &str, path: &str) -> Result<()>;
     fn volume_set_trash_bytes(&mut self, id: VolumeId, bytes: u64) -> Result<()>;
     /// Keeps only the newest `keep` of the account.
     #[allow(clippy::too_many_arguments)]

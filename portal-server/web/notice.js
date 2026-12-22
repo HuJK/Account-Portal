@@ -39,7 +39,10 @@ function noticeTextFor(lang, n) {
     case 'invitation.accepted': return tr(`${d.user} 接受了邀請，加入專案群組「${g}」`, `${d.user} accepted and joined project group "${g}"`);
     case 'invitation.declined': return tr(`${d.user} 拒絕了加入專案群組「${g}」的邀請`, `${d.user} declined to join project group "${g}"`);
     case 'job.done': case 'job.failed': case 'job.cancelled': {
-      const what = `${JOB_KIND[d.job] || d.job}「${d.job === 'rename' || d.job === 'restore' ? vol : d.volume}」`;
+      // A rename into another directory is a move (DESIGN §10.4); `path` is where it was.
+      const dir = (p) => (p || '').split('/').slice(0, -1).join('/');
+      const moved = d.job === 'rename' && d.target && d.path && dir(d.target) !== dir(d.path);
+      const what = `${moved ? tr('移動', 'Move') : JOB_KIND[d.job] || d.job}「${d.job === 'rename' || d.job === 'restore' ? vol : d.volume}」${!moved ? '' : dir(d.target) ? tr(`到 ${dir(d.target)}`, ` to ${dir(d.target)}`) : tr('到最上層', ' to the top level')}`;
       const how = n.kind === 'job.done' ? tr('完成了', 'is done') : n.kind === 'job.cancelled' ? tr('已取消', 'was cancelled') : tr('沒有完成', 'did not finish');
       const more = n.kind === 'job.failed' && (d.message || d.problems) ? `：${d.message || tr(`${d.problems} 個問題`, `${d.problems} problems`)}` : '';
       return `${what} ${how}${more}`;

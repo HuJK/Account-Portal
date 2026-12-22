@@ -13,7 +13,7 @@ use crate::ports::NewJob;
 use crate::storage::nfs_target;
 
 use super::notice::{Notice, NoticeService};
-use super::volume::MountService;
+use super::volume::{MountService, VolumeService};
 use super::{AuditScope, Cx};
 
 /// A running job whose machine has been silent this long may be taken by another machine,
@@ -255,6 +255,15 @@ impl JobService {
                     Some("a volume was created below it before the job ran")
                 }
                 (_, JobKind::Remove) if !below.is_empty() => Some("a volume was created below it before the job ran"),
+                // Where it was to go was renamed, moved or archived in the meantime.
+                (false, JobKind::Rename)
+                    if job
+                        .target
+                        .as_deref()
+                        .is_some_and(|to| VolumeService::above(cx, volume.storage, to).is_err()) =>
+                {
+                    Some("the place it was to go is not there any more")
+                }
                 _ => None,
             };
             if let Some(why) = gone {
@@ -352,7 +361,11 @@ impl JobService {
         match job.kind {
             JobKind::Rename => {
                 let to = target()?;
-                cx.store.volume_move(job.volume, &last(&to), &to)?;
+                // Into whatever volume now has the place it went to: the same one unless it
+                // was moved (claiming checked that it is still there).
+                let volume = cx.store.volume_get(job.volume)?;
+                let parent = VolumeService::above(cx, volume.storage, &to)?;
+                cx.store.volume_move(job.volume, parent, &last(&to), &to)?;
             }
             JobKind::Remove | JobKind::Purge => cx.store.volume_delete(job.volume)?,
             JobKind::Archive => {

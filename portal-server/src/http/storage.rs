@@ -533,10 +533,14 @@ pub async fn volume_remove(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenameReq {
-    name: String,
+    name: Option<String>,
+    /// The volume it goes below, in the same storage; `null`: directly in the storage.
+    /// Left out: it stays where it is.
+    #[serde(default, deserialize_with = "present")]
+    parent: Option<Option<i64>>,
 }
 
-/// Another name; what is below it moves along.
+/// Another name, another place in the storage, or both; what is below it moves along.
 pub async fn volume_rename(
     State(app): State<AppRef>,
     headers: HeaderMap,
@@ -548,7 +552,8 @@ pub async fn volume_rename(
             cx,
             &who.actor,
             VolumeId(id),
-            &req.name,
+            req.name.as_deref(),
+            req.parent.map(|p| p.map(VolumeId)),
         )?))
     })
     .await
