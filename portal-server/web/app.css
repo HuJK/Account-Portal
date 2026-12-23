@@ -340,6 +340,16 @@ dialog .dlg-body > p { white-space: pre-line; }
 }
 .panel.folded .fold-chev { transform: rotate(-45deg); }
 .panel.folded > .panel-head { border-bottom: 0; }
+/* The group list's tree: a triangle folds a group's subgroups away. */
+.row.twisty { gap: 4px; align-items: flex-start; }
+.twist, .twist-gap { flex: none; width: 22px; height: 22px; }
+.twist {
+  padding: 0; border: 0; border-radius: 4px; background: none; color: var(--muted);
+  justify-content: center; font-size: 12px; font-weight: 400;
+}
+.twist:hover { background: var(--line); color: var(--text); }
+.twist > span { transition: transform .15s; }
+.twist[aria-expanded="true"] > span { transform: rotate(90deg); }
 /* What sits beside the title goes under it when both do not fit (a phone). */
 .panel.fold > .panel-head { flex-wrap: wrap; row-gap: 8px; }
 /* What a list says before it starts, and lists one under another. */

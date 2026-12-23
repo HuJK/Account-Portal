@@ -1088,14 +1088,13 @@ async function pageHome() {
   };
   const groupRows = [];
   for (const [teamId, gs] of groupsByTeam) {
-    for (const g of gs) {
-      if (!me.owner_of.includes(g.id) && !me.admin_of.includes(g.id) && !me.member_of.includes(g.id)) continue;
-      groupRows.push(rowLink(`/groups/${g.id}`,
-        h('td', null, link(`/groups/${g.id}`, groupLabel(g)), g.display_name ? h('div', { class: 'muted small' }, mono(g.name)) : null),
+    groupRows.push(...groupTree(gs.filter((g) => me.owner_of.includes(g.id) || me.admin_of.includes(g.id) || me.member_of.includes(g.id)), {
+      title: (g) => [link(`/groups/${g.id}`, groupLabel(g)), g.display_name ? h('div', { class: 'muted small' }, mono(g.name)) : null],
+      row: (g, name) => rowLink(`/groups/${g.id}`, name,
         h('td', { class: 'num' }, g.gid),
         h('td', null, teams.get(teamId)?.name ?? ''),
-        h('td', null, role(g))));
-    }
+        h('td', null, role(g))),
+    }).rows);
   }
 
   for (const d of drafts) {
@@ -1133,7 +1132,7 @@ async function pageHome() {
     managedPanel,
     me.users.length || (!managed.length && !regs.length) ? panel(tr('節點上的 user', 'Users on the nodes'), { flush: true }, users) : null,
     me.users.length ? panel(tr('我的專案群組', 'My project groups'), { flush: true, actions: newProject },
-      table([tr('專案群組', 'Project group'), 'gid', 'Team', tr('身分', 'Role')], groupRows, tr('還沒有加入任何專案群組。', 'You are not in any project group yet.'))) : null,
+      h('div', { class: 'tree' }, table([tr('專案群組', 'Project group'), 'gid', 'Team', tr('身分', 'Role')], groupRows, tr('還沒有加入任何專案群組。', 'You are not in any project group yet.')))) : null,
     ...quotas.filter((q) => q.rows.length).map((q) => panel(tr('我的用量', 'My usage'), { flush: true,
       sub: h('span', null, mono(`${q.mount.nfs_host}:${q.mount.nfs_path}`), q.mount.quota_mode === 'observe' ? tr(' · 上限還沒有套用到 NAS', ' · limits are not enforced on the NAS yet') : null) },
       table([tr('對象', 'Whose'), tr('用量', 'Used'), tr('上限', 'Limit')], q.rows.map((r) => h('tr', null,
@@ -1770,6 +1769,56 @@ function rejectDialog(d) {
 }
 const DRAFT_STATUS = { draft: [tr('草稿', 'draft'), ''], submitted: [tr('審核中', 'waiting for review'), 'warn'], rejected: [tr('已退回', 'sent back'), 'danger'] };
 const draftBadge = (d) => badge(DRAFT_STATUS[d.status][0], DRAFT_STATUS[d.status][1]);
+// Subgroups (DESIGN §2.12) right below the group above them, in the order given; one whose
+// group above is not on the list stands on its own. A group with subgroups gets a triangle
+// that folds them away (remembered on this browser, like the usage page's panels); the names
+// keep a column for it once any group on the list has one. `row(g, nameCell)` makes a row,
+// `hidden(g)` hides one for reasons of the caller's, asked again on every refresh().
+function groupTree(groups, { title, row, hidden = () => false }) {
+  const listed = new Set(groups.map((g) => g.id));
+  const under = new Map();
+  for (const g of groups) {
+    const p = listed.has(g.parent_id) ? g.parent_id : null;
+    if (!under.has(p)) under.set(p, []);
+    under.get(p).push(g);
+  }
+  const tree = [];
+  const walk = (p, ups) => { for (const g of under.get(p) || []) { tree.push([g, ups]); walk(g.id, [...ups, g.id]); } };
+  walk(null, []);
+  const trunk = under.size > 1;
+  const below = (id) => (under.get(id) || []).reduce((n, c) => n + 1 + below(c.id), 0);
+  const folded = new Set([...foldedKeys()].filter((k) => k.startsWith('group:')).map((k) => Number(k.slice(6))));
+  const parts = new Map();
+  const refresh = () => {
+    for (const [g, ups] of tree) {
+      const { tr: r, twist, count } = parts.get(g.id);
+      r.hidden = hidden(g) || ups.some((u) => folded.has(u));
+      if (twist) {
+        twist.setAttribute('aria-expanded', String(!folded.has(g.id)));
+        count.hidden = !folded.has(g.id);
+      }
+    }
+  };
+  const rows = tree.map(([g, ups]) => {
+    const n = below(g.id);
+    const many = tr(`${n} 個子群組`, `${n} subgroup${n > 1 ? 's' : ''}`);
+    const twist = n ? h('button', { type: 'button', class: 'twist', title: tr(`收合 / 展開 ${many}`, `Fold / unfold ${many}`),
+      onclick: () => {
+        if (folded.has(g.id)) folded.delete(g.id); else folded.add(g.id);
+        rememberFold(`group:${g.id}`, folded.has(g.id));
+        refresh();
+      } }, h('span', { 'aria-hidden': 'true' }, '▸')) : null;
+    const count = n ? h('div', { class: 'muted small' }, tr(`已收起 ${many}`, `${many} folded`)) : null;
+    const name = h('div', null, title(g), count);
+    const r = row(g, h('td', { class: 'name', vars: { '--depth': ups.length } },
+      trunk ? h('div', { class: 'row nowrap twisty' }, twist || h('span', { class: 'twist-gap' }), name) : name));
+    parts.set(g.id, { tr: r, twist, count });
+    return r;
+  });
+  refresh();
+  return { rows, refresh };
+}
+
 async function teamGroups(t, admin) {
   const [groups, users, drafts] = await Promise.all([api('GET', `/teams/${t.id}/groups`), api('GET', `/teams/${t.id}/users`),
     api('GET', `/teams/${t.id}/drafts`).catch(() => [])]);
@@ -1780,34 +1829,17 @@ async function teamGroups(t, admin) {
   const rank = (g) => (me.owner_of.includes(g.id) ? 0 : me.admin_of.includes(g.id) ? 1 : g.kind === 'everyone' ? 3
     : me.member_of.includes(g.id) ? 2 : 4);
   groups.sort((a, b) => rank(a) - rank(b));
-  // Subgroups (DESIGN §2.12) right below the group above them, indented, in the same order;
-  // one whose group above is not on the list stands on its own.
-  const listed = new Set(groups.map((g) => g.id));
-  const under = new Map();
-  for (const g of groups) {
-    const p = listed.has(g.parent_id) ? g.parent_id : null;
-    if (!under.has(p)) under.set(p, []);
-    under.get(p).push(g);
-  }
-  const tree = [];
-  const walk = (p, depth) => { for (const g of under.get(p) || []) { tree.push([g, depth]); walk(g.id, depth + 1); } };
-  walk(null, 0);
-  const rows = tree.map(([g, depth]) => {
-    const title = g.display_name ? [link(`/groups/${g.id}`, g.display_name), h('div', { class: 'muted small' }, mono(g.name))] : link(`/groups/${g.id}`, mono(g.name));
-    const row = rowLink(`/groups/${g.id}`,
-      h('td', depth ? { style: `padding-left: ${0.75 + depth * 1.5}rem` } : null, depth ? h('div', { class: 'row nowrap' }, h('span', { class: 'faint' }, '↳'), h('div', null, title)) : title),
+  const { rows, refresh } = groupTree(groups, {
+    title: (g) => (g.display_name ? [link(`/groups/${g.id}`, g.display_name), h('div', { class: 'muted small' }, mono(g.name))] : link(`/groups/${g.id}`, mono(g.name))),
+    hidden: (g) => g.kind === 'user' && !showUserGroups.checked,
+    row: (g, name) => rowLink(`/groups/${g.id}`, name,
       h('td', { class: 'num' }, g.gid),
       h('td', null, g.kind === 'user' ? badge('user group') : g.kind === 'everyone' ? badge(tr('team-everyone：所有人', 'team-everyone: everybody'), 'ok')
         : [badge(g.parent_id ? tr('子群組', 'subgroup') : tr('專案', 'project'), 'accent'), ' ', statusBadge(g), g.visibility === 'private' ? [' ', privateBadge()] : null]),
       h('td', null, g.kind === 'everyone' ? 'root' : g.owner_user_id ? names.get(g.owner_user_id) ?? `#${g.owner_user_id}` : h('span', { class: 'faint' }, '—')),
-      h('td', null, me.owner_of.includes(g.id) ? badge('owner', 'accent') : me.admin_of.includes(g.id) ? badge('admin', 'accent') : me.member_of.includes(g.id) ? badge(tr('成員', 'member')) : null));
-    row.dataset.user = g.kind === 'user' ? '1' : '';
-    row.hidden = g.kind === 'user';
-    return row;
+      h('td', null, me.owner_of.includes(g.id) ? badge('owner', 'accent') : me.admin_of.includes(g.id) ? badge('admin', 'accent') : me.member_of.includes(g.id) ? badge(tr('成員', 'member')) : null)),
   });
-  showUserGroups.addEventListener('change', () => {
-    for (const r of rows) if (r.dataset.user) r.hidden = !showUserGroups.checked;
-  });
+  showUserGroups.addEventListener('change', refresh);
   const projects = groups.filter((g) => g.kind !== 'user').length;
   let create = null;
   if (admin) {
@@ -1854,7 +1886,7 @@ async function teamGroups(t, admin) {
         h('label', { class: 'check' }, showUserGroups, h('span', null, tr(`也顯示 user group（每個 user 一個，共 ${groups.length - projects} 個）`,
           `Also show user groups (one per user, ${groups.length - projects} in all)`))),
         create ? h('div', { class: 'row nowrap' }, create) : null),
-      table([tr('專案群組', 'Project group'), { label: 'gid', class: 'num' }, tr('種類', 'Kind'), 'Owner', tr('你', 'You')], rows, tr('還沒有專案群組。', 'No project groups yet.'))));
+      h('div', { class: 'tree' }, table([tr('專案群組', 'Project group'), { label: 'gid', class: 'num' }, tr('種類', 'Kind'), 'Owner', tr('你', 'You')], rows, tr('還沒有專案群組。', 'No project groups yet.')))));
 }
 
 // Usage per mount point (DESIGN §10.11): the dataset as a whole, and each group the asker
