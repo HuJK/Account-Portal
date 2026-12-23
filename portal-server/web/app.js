@@ -559,7 +559,9 @@ const hashQuery = () => new URLSearchParams(location.hash.split('?')[1] || '');
 /** The page stays, without its `?…`: a redraw does not do the same thing again. */
 const dropHashQuery = () => history.replaceState(null, '', '#' + currentPath());
 
-async function render() {
+/** Draws the current page; `inPlace` (after an action) keeps the old one on screen until the
+ *  new one is built, so nothing flashes and the page keeps its height. */
+async function render(inPlace = false) {
   const mine = ++seq;
   const reg = /^\/register\/(\d+)$/.exec(currentPath());
   if (reg) {
@@ -593,7 +595,7 @@ async function render() {
   const main = h('main', { class: 'main' }, h('div', { class: 'loading' }, tr('載入中…', 'Loading…')));
   const side = await sidebar(path);
   if (mine !== seq) return;
-  app.replaceChildren(h('div', { class: 'shell' }, side, main));
+  if (!inPlace) app.replaceChildren(h('div', { class: 'shell' }, side, main));
   try {
     const node = await page(...params);
     if (mine !== seq) return;
@@ -602,12 +604,16 @@ async function render() {
     if (mine !== seq) return;
     main.replaceChildren(h('div', { class: 'page' }, h('h1', null, tr('無法顯示這一頁', 'Cannot show this page')), h('div', { class: 'notice warn' }, describe(e))));
   }
+  if (inPlace) {
+    app.replaceChildren(h('div', { class: 'shell' }, side, main));
+    paintBadges();
+  }
 }
 
 // Redraw the current page in place (after an action), keeping the scroll position.
 async function refresh() {
   const y = window.scrollY;
-  await render();
+  await render(true);
   window.scrollTo(0, y);
 }
 
@@ -746,16 +752,19 @@ const mayDecide = () => isSys() || me.org_admin_of.length > 0 || me.team_admin_o
 /** The sidebar's two numbers, asked for on every page and once a minute. */
 const badgeCounts = { unread: 0, todo: 0 };
 let badgeTimer = null;
-async function refreshBadges() {
-  try {
-    Object.assign(badgeCounts, await api('GET', '/me/badges'));
-  } catch { return; }
+function paintBadges() {
   for (const el of document.querySelectorAll('[data-badge]')) {
     const n = badgeCounts[el.dataset.badge] || 0;
     el.textContent = n > 99 ? '99+' : String(n);
     el.hidden = n === 0;
   }
   for (const el of document.querySelectorAll('[data-todo-link]')) el.hidden = !mayDecide() && !badgeCounts.todo;
+}
+async function refreshBadges() {
+  try {
+    Object.assign(badgeCounts, await api('GET', '/me/badges'));
+  } catch { return; }
+  paintBadges();
   clearTimeout(badgeTimer);
   badgeTimer = setTimeout(refreshBadges, 60000);
 }
@@ -1693,7 +1702,7 @@ async function teamUsers(t, admin) {
         const r = await api('POST', `/teams/${t.id}/users/bulk`, { action, users: [...picked] });
         toast(r.changed.length ? tr(`${done} ${r.changed.length} 人`, `${done} ${r.changed.length} ${r.changed.length === 1 ? 'user' : 'users'}`) : tr('沒有需要變更的人', 'Nobody needed a change'));
         teamCache.delete(t.id);
-        render();
+        await refresh();
       },
     });
   };
