@@ -156,6 +156,8 @@ pub struct Group {
     /// Bytes the project may use on a dataset unless a mount point says otherwise
     /// (DESIGN §10.11); `None`: no limit.
     pub quota: Option<u64>,
+    /// The project group it is a subgroup of (DESIGN §2.12): its members are in that one too.
+    pub parent: Option<GroupId>,
 }
 
 /// A project as it is being drafted (DESIGN §2.9): what the project group is to be and the

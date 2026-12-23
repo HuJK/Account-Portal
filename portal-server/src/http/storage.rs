@@ -275,11 +275,12 @@ fn create(
         (None, Some(g)) => GroupChoice::New(NewGroup {
             name: g.name,
             display_name: g.display_name,
-            visibility: g.visibility,
+            visibility: Some(g.visibility),
             gid: None,
             owner: None,
             description: g.description,
             quota: g.quota,
+            parent: None,
         }),
         (None, None) => GroupChoice::Default,
     };

@@ -94,7 +94,8 @@ pub fn group(g: &Group) -> Value {
             "gid": g.gid.0, "kind": kind, "owner_user_id": owner,
             "status": g.status.as_str(), "status_reason": g.status_reason,
             // 0: no limit
-            "description": g.description, "quota": g.quota.unwrap_or(0) })
+            "description": g.description, "quota": g.quota.unwrap_or(0),
+            "parent_id": g.parent.map(|p| p.0) })
 }
 
 pub fn group_detail(d: &GroupDetail) -> Value {
@@ -104,6 +105,9 @@ pub fn group_detail(d: &GroupDetail) -> Value {
     v["members"] = json!(d.members);
     v["planners"] = json!(d.planners);
     v["invited"] = json!(d.invited);
+    v["all_members"] = json!(d.all_members);
+    v["parent"] = d.parent.as_ref().map(group).unwrap_or(Value::Null);
+    v["subgroups"] = json!(d.subgroups.iter().map(group).collect::<Vec<_>>());
     v
 }
 

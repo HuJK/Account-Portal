@@ -401,9 +401,8 @@ pub struct GroupReq {
     /// Free text; may be left out.
     #[serde(default)]
     display_name: String,
-    /// `public`, `public_read` (default) or `private`.
-    #[serde(default)]
-    visibility: portal_types::storage::Visibility,
+    /// `public`, `public_read` or `private`; left out: that of `parent`, or public_read.
+    visibility: Option<portal_types::storage::Visibility>,
     gid: Option<u32>,
     /// Username of the owner.
     owner: Option<String>,
@@ -412,6 +411,8 @@ pub struct GroupReq {
     description: String,
     /// Bytes it may use; 0: no limit; left out: 1 TiB.
     quota: Option<u64>,
+    /// Id of the project group it is to be a subgroup of (DESIGN §2.12).
+    parent: Option<i64>,
 }
 
 pub async fn group_create(
@@ -429,6 +430,7 @@ pub async fn group_create(
             owner: req.owner,
             description: req.description,
             quota: req.quota,
+            parent: req.parent.map(GroupId),
         };
         let group = GroupService::create(cx, &who.actor, TeamId(team), new)?;
         Ok((StatusCode::CREATED, Json(views::group(&group))))
@@ -646,6 +648,30 @@ pub async fn group_owner(
             &who.actor,
             GroupId(id),
             req.user.as_deref(),
+        )?)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParentReq {
+    /// Id of the project group to go below, or null for the top (DESIGN §2.12).
+    parent: Option<i64>,
+}
+
+pub async fn group_parent(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Body(req): Body<ParentReq>,
+) -> Api {
+    app.write_as(&headers, move |cx, who| {
+        Ok(Json(views::group_detail(&GroupService::set_parent(
+            cx,
+            &who.actor,
+            GroupId(id),
+            req.parent.map(GroupId),
         )?)))
     })
     .await

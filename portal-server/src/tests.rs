@@ -5464,6 +5464,309 @@ async fn renaming_and_removing() {
 
 /// Moving a volume (§10.4): a rename into another level of the same storage, taking what
 /// creating there takes; what is below it moves along and the record follows the machine.
+/// DESIGN §2.12 (v0.42): a private project with two subgroups. Whoever is in a subgroup is in
+/// the project too, on the machines and in the portal; below the project's private volume each
+/// subgroup keeps a volume the other one does not reach.
+#[tokio::test]
+async fn subgroups() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice_s) = t.member(team, "alice").await;
+    let (_, bob_s) = t.member(team, "bob").await;
+    let (_, carol_s) = t.member(team, "carol").await;
+    let (_, dan_s) = t.member(team, "dan").await;
+    let (_, erin_s) = t.member(team, "erin").await;
+    let tree = t.tree(team).await;
+    let groups = format!("/api/v1/teams/{team}/groups");
+    let group = |id: i64| format!("/api/v1/groups/{id}");
+    let anti = t
+        .post(
+            &groups,
+            &alice_s,
+            json!({ "name": "antispoof", "visibility": "private" }),
+        )
+        .await
+        .ok()
+        .id();
+    t.put(
+        &format!("{}/members", group(anti)),
+        &t.root,
+        json!({ "users": ["alice", "bob", "erin"] }),
+    )
+    .await
+    .ok();
+    t.put(
+        &format!("{}/admins", group(anti)),
+        &alice_s,
+        json!({ "users": ["erin"] }),
+    )
+    .await
+    .ok();
+    let other = t.post(&groups, &alice_s, json!({ "name": "other" })).await.ok().id();
+    let top = t
+        .volume(&tree.code, &alice_s, json!({ "name": "Antispoof", "group": anti }))
+        .await;
+    let below = format!("/api/v1/volumes/{top}/children");
+    // a private volume: below it only its group, so far
+    t.post(&below, &alice_s, json!({ "name": "Other", "group": other }))
+        .await
+        .is(422);
+
+    // whoever manages the project makes subgroups, not reviewed where projects are
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "group_approval": true }),
+    )
+    .await
+    .ok();
+    t.post(&groups, &bob_s, json!({ "name": "anti-data", "parent": anti }))
+        .await
+        .is(403);
+    let made = t
+        .post(&groups, &alice_s, json!({ "name": "anti-data", "parent": anti }))
+        .await
+        .ok();
+    assert_eq!(
+        (
+            made.body["status"].clone(),
+            made.body["parent_id"].clone(),
+            made.body["visibility"].clone()
+        ),
+        (json!("active"), json!(anti), json!("private"))
+    );
+    let data = made.id();
+    let code = t
+        .post(&groups, &erin_s, json!({ "name": "anti-code", "parent": anti }))
+        .await
+        .ok()
+        .id();
+    // only below a project group
+    let everyone = t.everyone(team).await;
+    t.post(&groups, &t.root, json!({ "name": "x", "parent": everyone }))
+        .await
+        .is(422);
+    let all = t.get(&groups, &alice_s).await.ok();
+    let alices = all
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "alice")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    t.post(&groups, &alice_s, json!({ "name": "x", "parent": alices }))
+        .await
+        .is(422);
+    t.put(
+        &format!("{}/members", group(data)),
+        &t.root,
+        json!({ "users": ["alice", "carol"] }),
+    )
+    .await
+    .ok();
+    t.put(
+        &format!("{}/members", group(code)),
+        &t.root,
+        json!({ "users": ["erin", "dan"] }),
+    )
+    .await
+    .ok();
+
+    // the machines: the project has everybody of both subgroups
+    let machine = t.machine_token(team, "node").await;
+    let snap = t.snapshot(&machine).await;
+    let on_nodes = |name: &str| {
+        let mut m = snap.groups.iter().find(|g| g.name == name).unwrap().members.clone();
+        m.sort();
+        m
+    };
+    assert_eq!(on_nodes("antispoof"), ["alice", "bob", "carol", "dan", "erin"]);
+    assert_eq!(on_nodes("anti-data"), ["alice", "carol"]);
+    assert_eq!(on_nodes("anti-code"), ["dan", "erin"]);
+    // the page: its own members, everybody in it, its subgroups
+    let d = t.get(&group(anti), &alice_s).await.ok().body;
+    assert_eq!(d["members"], json!(["alice", "bob", "erin"]));
+    assert_eq!(d["all_members"], json!(["alice", "bob", "carol", "dan", "erin"]));
+    assert_eq!(names(&d["subgroups"], "name"), ["anti-code", "anti-data"]);
+    // carol is in the project through anti-data: she sees it and anti-data, not anti-code
+    let seen = t.get(&group(anti), &carol_s).await.ok().body;
+    assert_eq!(names(&seen["subgroups"], "name"), ["anti-data"]);
+    assert_eq!(
+        t.get(&group(data), &carol_s).await.ok().body["parent"]["name"],
+        "antispoof"
+    );
+    t.get(&group(code), &carol_s).await.is(404);
+    t.get(&group(data), &bob_s).await.is(404);
+    let me = t.get("/api/v1/me", &carol_s).await.ok().body;
+    assert!(me["member_of"].as_array().unwrap().contains(&json!(anti)));
+
+    // each subgroup gets a volume below the private one; another group still does not
+    let dvol = t
+        .volume(&below, &alice_s, json!({ "name": "Dataset", "group": data }))
+        .await;
+    let cvol = t
+        .volume(&below, &erin_s, json!({ "name": "Code", "group": code }))
+        .await;
+    t.post(&below, &alice_s, json!({ "name": "Other", "group": other }))
+        .await
+        .is(422);
+    t.get(&format!("/api/v1/volumes/{dvol}"), &carol_s).await.ok();
+    let listed = t
+        .get(
+            &format!("/api/v1/storages/{}/volumes?parent={top}", tree.storage),
+            &carol_s,
+        )
+        .await
+        .ok();
+    // the other subgroup's volume shows its name only, as `ls` on the NAS does (§10.9)
+    let enters = |v: &Value| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["name"].as_str().unwrap().to_string(), i["enters"].as_bool().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        enters(&listed.body),
+        [("Code".to_string(), false), ("Dataset".to_string(), true)]
+    );
+    t.get(&format!("/api/v1/volumes/{cvol}"), &carol_s).await.is(403);
+    t.get(
+        &format!("/api/v1/storages/{}/volumes?parent={cvol}", tree.storage),
+        &carol_s,
+    )
+    .await
+    .is(403);
+    let listed = t
+        .get(
+            &format!("/api/v1/storages/{}/volumes?parent={top}", tree.storage),
+            &dan_s,
+        )
+        .await
+        .ok();
+    assert_eq!(
+        enters(&listed.body),
+        [("Code".to_string(), true), ("Dataset".to_string(), false)]
+    );
+    // bob, in the project only, enters neither
+    let listed = t
+        .get(
+            &format!("/api/v1/storages/{}/volumes?parent={top}", tree.storage),
+            &bob_s,
+        )
+        .await
+        .ok();
+    assert_eq!(
+        enters(&listed.body),
+        [("Code".to_string(), false), ("Dataset".to_string(), false)]
+    );
+    // where the project lets its members create, a subgroup member does: for herself, and
+    // for the subgroup once she manages it
+    t.patch(
+        &format!("/api/v1/volumes/{top}"),
+        &alice_s,
+        json!({ "child_policy": "members" }),
+    )
+    .await
+    .ok();
+    let mine = t.get(&groups, &carol_s).await.ok();
+    let carols = mine
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "carol")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    t.post(&below, &carol_s, json!({ "name": "carol", "group": carols }))
+        .await
+        .is(201);
+    t.post(&below, &carol_s, json!({ "name": "More", "group": data }))
+        .await
+        .is(403);
+    t.put(
+        &format!("{}/admins", group(data)),
+        &erin_s,
+        json!({ "users": ["carol"] }),
+    )
+    .await
+    .ok();
+    t.post(&below, &carol_s, json!({ "name": "More", "group": data }))
+        .await
+        .is(201);
+    t.post(&below, &dan_s, json!({ "name": "More2", "group": data }))
+        .await
+        .is(403);
+
+    // the project's managers hand a subgroup to somebody; its own admin does not
+    t.put(&format!("{}/owner", group(data)), &carol_s, json!({ "user": "carol" }))
+        .await
+        .is(403);
+    let r = t
+        .put(&format!("{}/owner", group(data)), &erin_s, json!({ "user": "carol" }))
+        .await
+        .ok();
+    assert_eq!(r.body["owner"], "carol");
+    t.put(&format!("{}/owner", group(data)), &erin_s, json!({ "user": null }))
+        .await
+        .is(422);
+
+    // moving groups: team admins; never below itself; not while a volume would be cut off
+    let parent = |id: i64| format!("{}/parent", group(id));
+    t.put(&parent(other), &alice_s, json!({ "parent": anti })).await.is(403);
+    t.put(&parent(anti), &t.root, json!({ "parent": data })).await.is(422);
+    let r = t.put(&parent(data), &t.root, json!({ "parent": null })).await.is(409);
+    assert!(r.body["error"]
+        .as_str()
+        .unwrap()
+        .contains("Code/Antispoof/Dataset would become unreachable"));
+    let r = t.put(&parent(other), &t.root, json!({ "parent": anti })).await.ok();
+    assert_eq!(r.body["parent"]["name"], "antispoof");
+    t.post(&below, &alice_s, json!({ "name": "Other", "group": other }))
+        .await
+        .is(201);
+    // a project with subgroups is not deleted
+    let r = t.delete(&group(anti), &t.root).await.is(409);
+    assert!(r.body["error"].as_str().unwrap().contains("subgroups"));
+
+    // joining a subgroup is joining the groups above too (max_groups_per_user, §10.5)
+    let (_, _frank_s) = t.member(team, "frank").await;
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "max_groups_per_user": 2 }),
+    )
+    .await
+    .ok();
+    let r = t
+        .put(
+            &format!("{}/members", group(code)),
+            &t.root,
+            json!({ "users": ["erin", "dan", "frank"] }),
+        )
+        .await
+        .is(409);
+    assert!(r.body["error"].as_str().unwrap().contains("frank"));
+    t.patch(
+        &format!("/api/v1/teams/{team}"),
+        &t.root,
+        json!({ "max_groups_per_user": 3 }),
+    )
+    .await
+    .ok();
+    t.put(
+        &format!("{}/members", group(code)),
+        &t.root,
+        json!({ "users": ["erin", "dan", "frank"] }),
+    )
+    .await
+    .ok();
+}
+
 #[tokio::test]
 async fn moving_a_volume() {
     let t = T::new().await;

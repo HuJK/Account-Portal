@@ -27,6 +27,11 @@ MANY=$(seq -s, 20001 20040),20050,20060
 alice() { $SETPRIV --reuid 30001 --regid 30001 --groups "$MANY" -- "$@"; }
 bob() { $SETPRIV --reuid 30003 --regid 30003 --groups "$MANY" -- "$@"; }
 mallory() { $SETPRIV --reuid 30002 --regid 30002 --clear-groups -- "$@"; }
+# A private project (21000) with two subgroups, data (21001) and code (21002). The portal puts
+# whoever is in a subgroup in the project too: dan is in both, past the first 16. eve is in
+# data only, as she would be without that.
+dan() { $SETPRIV --reuid 30004 --regid 30004 --groups "$MANY,21000,21001" -- "$@"; }
+eve() { $SETPRIV --reuid 30005 --regid 30005 --groups 21001 -- "$@"; }
 # What the server has on disk, bypassing the client and its caches.
 srv() { stat -c '%u:%g %a' "/srv/exp/$1" 2>&1; }
 flush() { sync; echo 3 >/proc/sys/vm/drop_caches; }
@@ -45,6 +50,9 @@ nodes() {
 20050 rw none $1:/srv/exp/$2/Models
 20001 rw none $1:/srv/exp/$2/Code
 20060 rw rw $1:/srv/exp/$2/Other
+21000 rw none $1:/srv/exp/$2/Proj
+21001 rw none $1:/srv/exp/$2/Proj/data
+21002 rw none $1:/srv/exp/$2/Proj/code
 N
 }
 # Replaces the list in the module with the one on stdin, or with the lines given.
@@ -89,6 +97,12 @@ tree() {
 	chown 30001:30001 $b/Home/alice;   chmod 755 $b/Home/alice
 	chown 0:20050 $b/Home/shared;      chmod 0770 $b/Home/shared
 	chown 0:500 $b/plain;              chmod 0777 $b/plain
+	# The project and its subgroups' volumes below it, each closed to everybody else.
+	mkdir -p $b/Proj/data $b/Proj/code
+	chown 0:21000 $b/Proj;             chmod 3770 $b/Proj
+	chown 0:21001 $b/Proj/data;        chmod 2770 $b/Proj/data
+	chown 0:21002 $b/Proj/code;        chmod 2770 $b/Proj/code
+	echo data >$b/Proj/data/f;         chown 0:21001 $b/Proj/data/f; chmod 660 $b/Proj/data/f
 }
 
 run() {
@@ -210,6 +224,18 @@ run() {
 	no "$tag non-member cannot read a file" mallory cat $A/f
 	yes "$tag non-member reads where others may" mallory ls $V
 	no "$tag non-member cannot create there" mallory touch $V/x
+
+	echo "# subgroups: each step down is checked against that directory's group (DESIGN §2.12)"
+	yes "$tag a subgroup member, in the project too, reads the subgroup's volume" dan cat $M/Proj/data/f
+	yes "$tag and creates there" dan sh -c "umask 077; echo n >$M/Proj/data/n"
+	eq "$tag with the subgroup's group" "$(srv $tag/Proj/data/n)" "30004:21001 660"
+	no "$tag not into the other subgroup's volume" dan ls $M/Proj/code
+	no "$tag in the subgroup only, the project is in the way" eve cat $M/Proj/data/f
+	dan sh -c "cd $M/Proj/data && sleep 2 && cat f" >/tmp/bg 2>&1 &
+	pid=$!
+	sleep 1
+	flush
+	if wait $pid; then ok "$tag a shell inside the subgroup's volume, after caches drop"; else bad "$tag a shell inside the subgroup's volume, after caches drop: $(head -c 200 /tmp/bg)"; fi
 
 	echo "# a listed directory itself is not removed or renamed, by anyone"
 	# Video is empty and Dataset, above it, writable for alice: only the module is in the way.
@@ -345,6 +371,7 @@ yes "x and its list" only_v4
 # Finding the node must not depend on how many directories are listed.
 echo "== a long list"
 EXTRA=100000
+SHORT=$(nodes 127.0.0.1 x | wc -l | tr -d ' ')
 long() {
 	{
 		awk -v n=$EXTRA 'BEGIN { for (i = 0; i < n; i++)
@@ -364,18 +391,18 @@ measure() {
 measure short
 short_steps=$STEPS; short_took=$TOOK
 t0=$(centis)
-yes "x a list of $((EXTRA + 7)) directories" long
+yes "x a list of $((EXTRA + SHORT)) directories" long
 t1=$(centis)
-eq "x all of them read back" "$(wc -l <$NODES | tr -d ' ')" "$((EXTRA + 7))"
+eq "x all of them read back" "$(wc -l <$NODES | tr -d ' ')" "$((EXTRA + SHORT))"
 measure long
 eq "x 300 files made under each list" "$(ls /srv/exp/x/Dataset/Audio | grep -c -E '^(short|long)[0-9]+$')" "600"
 eq "x files still follow Audio" "$(alice sh -c "umask 077; echo b >/mnt/name/Dataset/Audio/big" 2>&1; srv x/Dataset/Audio/big)" "30001:20050 660"
 if [ "$STEPS" -le $((short_steps + 8)) ]; then
-	ok "x table entries examined per lookup: $short_steps with 7 directories, $STEPS with $((EXTRA + 7))"
+	ok "x table entries examined per lookup: $short_steps with $SHORT directories, $STEPS with $((EXTRA + SHORT))"
 else
-	bad "x table entries examined per lookup: $short_steps with 7 directories, $STEPS with $((EXTRA + 7))"
+	bad "x table entries examined per lookup: $short_steps with $SHORT directories, $STEPS with $((EXTRA + SHORT))"
 fi
-echo "# loading the long list took $((t1 - t0))0 ms; 300 creates took ${short_took}0 ms with 7 directories, ${TOOK}0 ms with $((EXTRA + 7))"
+echo "# loading the long list took $((t1 - t0))0 ms; 300 creates took ${short_took}0 ms with $SHORT directories, ${TOOK}0 ms with $((EXTRA + SHORT))"
 umount /mnt/name
 yes "x unload with the long list" rmmod portal_nfs
 

@@ -103,6 +103,8 @@ Team ──< Node ──< GPU（§11）；計畫（§11.2）屬於一個 group�
     **特殊 group 的規則**（user group 與 team-everyone）：成員、admin、owner 相關的功能都鎖住；
     資源相關的（存放區、伺服器與 GPU 的計畫、容量上限、可見度、說明）和一般 group 相同，權限檢查只有一套。
     語意上，只給一個人的資源綁他的 user group，給 team 裡所有人的綁 team-everyone。
+11. **子群組**（v0.42，§2.12）：子群組與它的上層群組都是同一個 team 的專案群組；每個群組最多一個上層；
+    不能在自己底下，隔幾層都一樣。有子群組的群組不能刪除。
 
 ### 2.5 刪除語意
 
@@ -287,7 +289,7 @@ DELETE /drafts/{d}
 - 用量頁（§10.11）照同一條規則。
 - 這是 portal 上的可見度，不是機密：節點上的 `/etc/group` 列出所有群組與成員（`getent group` 看得到），NAS 上的目錄名稱照目錄權限、`ls -l` 也顯示群組名稱。不能讓人知道的名稱不要拿來當群組名稱。
 - 草稿照它自己的規則（見上）：主人、管理群組的人，以及提交後審核的人看得到。
-- **清單的順序**（v0.40）：team 的「專案群組」分頁先列自己是 owner 的，再來是 admin、成員，接著是 team-everyone（每個人都在裡面），最後是看得到但不是成員的；同一類照名稱。
+- **清單的順序**（v0.40）：team 的「專案群組」分頁先列自己是 owner 的，再來是 admin、成員，接著是 team-everyone（每個人都在裡面），最後是看得到但不是成員的；同一類照名稱。子群組（v0.42，§2.12）縮排列在上層群組的正下方；上層群組不在清單上時，照自己的類別排。
 - **看得出是誰**（v0.41）：顯示 owner 的地方寫成 `username(全名)`，例如 `alice(Alice Wang)`；沒有全名就只寫 username。包括專案群組清單的 Owner 欄、草稿的申請人、專案頁標題的「X 的專案」、user group 頁，以及檔案瀏覽的擁有者欄。全名本來就在 team 的 user 清單上，team 裡每個人都看得到；學號、email、電話照舊不給一般成員看。
 
 **加入專案群組要本人同意（v0.38）**
@@ -468,6 +470,59 @@ CREATE TABLE identity_requests (id INTEGER PRIMARY KEY,
 CREATE UNIQUE INDEX identity_requests_pending ON identity_requests(identity_id, account_id) WHERE status = 'pending';
 ```
 
+### 2.12 子群組（v0.42）
+
+一個私密專案底下要再分幾組人、各組的資料互相看不到時，用子群組。例：私密專案 `antispoof` 底下有 dataset 與 code 兩組。兩組的人都進得去 `antispoof` 的存放區，但 dataset 的人進不了 code 的存放區，code 的人也進不了 dataset 的。
+
+```
+AITech/Project0001/Antispoof/      antispoof        其他人：無；成員 = 自己的成員 + 兩個子群組的成員
+├── Dataset/                       antispoof-data   其他人：無；只有 dataset 組
+└── Code/                          antispoof-code   其他人：無；只有 code 組
+```
+
+- **子群組就是專案群組**，只是多記一個上層群組（`group_parents`）。它有自己的 gid、成員、admin、owner、存放區與計畫，在節點上是一個普通的群組。
+- **成員往上併**：
+  - 子群組的成員也算上層群組的成員。上層再往上也一樣，不限層數。
+  - 節點上，`/etc/group` 裡上層那一行會列出他們，agent 不用改。
+  - portal 裡每一處都把他們算成員：存放區權限、在開放給成員建立的地方建立存放區、看不看得到私密群組、伺服器與 GPU 的計畫。
+  - 反過來不成立：上層群組自己的成員不會自動進子群組。要看子群組的資料，就把自己加進子群組。
+- **最多一個上層群組**，所以整體是一棵樹，也不能放到自己或自己的子群組底下（DB 的 trigger 擋）。
+  - 兩個上層或循環沒有意義：成員往上併，A、B 互為子群組就等於同一群人。
+  - 上層關係放在獨立的表。之後要允許多個上層，拿掉限制即可，不用搬資料。
+- **只有專案群組**：user group 與 team-everyone 不能有上層，也不能當上層。等待審核或被退回的群組不能開子群組。
+- **誰開子群組**：上層群組的 owner、admin，或 team admin。
+  - 開的人成為 owner 和第一個成員；team admin 開的照一般群組，可以另外指定 owner。
+  - **不用審核**：即使 team 開了專案審核（§2.9）也一樣，因為它屬於已經審過的專案。但仍然算進開的人的 `max_owned_groups`。
+  - 可見度預設和上層相同。
+- **誰管理子群組**：它自己的 owner 與 admin，加上上層群組的 owner 與 admin。
+  - 後者對子群組有 owner 的權限：管 admin、管成員、管存放區、轉移存放區。往下不限層數。
+  - 後者也能把子群組交給 team 裡另一個人當 owner，受那個人的 `max_owned_groups` 限制。不能讓子群組沒有 owner。
+- **存放區**：上層群組的「其他人：無」存放區底下，可以放子群組的存放區（§10.2「必須走得到」）。
+  - 子群組的成員都是上層的成員，所以走得到；子群組的存放區本身，只有子群組的成員進得去。
+  - 網頁上，其他子群組的人只看得到名稱、點不進去，和在 NAS 上 `ls` 的結果一樣（§10.9）。
+- **搬動**：team admin 可以把群組放到別的專案群組底下，或移回最上層。會讓某個存放區走不到時拒絕，例如子群組的存放區還在原本上層的私密存放區底下。
+- **刪除**：還有子群組的群組不能刪，要先刪掉或移走子群組。子群組刪掉後，它的成員不再經由它算上層的成員。
+- **群組數上限**：`max_groups_per_user`（§10.5）算的是展開後的群組數。加入子群組等於同時加入它的上層，一起算。
+- **節點與核心模組不用改**：
+  - 路徑由節點一層一層查，每一層核心模組都換上該目錄的 group 當主要 gid（§10.7），NAS 每次只檢查一個目錄或檔案。
+  - 所以即使專案與子群組都排在 16 個附加群組之外，照樣進得去。
+  - 只在子群組、不在專案的人會被專案的目錄擋住，這也是成員必須往上併的原因。
+  - 模組的測試（`kmod/portal_nfs/test/suite.sh`）包含這個情境，在核心 6.8 與 7.0 上通過。
+  - NAS 的匯出若開了 `subtree_check`，NAS 會另外檢查每一層上層目錄，群組超過 16 個的人可能被擋。Linux 預設不開；這個情況沒有測過。
+
+```
+POST   /teams/{team}/groups   {…, parent}        # parent：上層群組的 id，開子群組；沒給 visibility 時照上層
+PUT    /groups/{g}/parent     {parent: id|null}  # team admin：放到別的專案群組底下，或 null 回到最上層
+PUT    /groups/{g}/owner      {user}             # 子群組：上層群組的 owner 與 admin 也可以，不能給 null
+GET    /groups/{g}                               # 多了 parent_id、parent（看得到時）、subgroups（看得到的）、
+                                                 # all_members（自己的成員加上子群組的成員）；清單裡的每個群組都有 parent_id
+
+CREATE TABLE group_parents (group_id INTEGER PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+                            parent_id INTEGER NOT NULL REFERENCES groups(id)) STRICT;
+CREATE VIEW group_below (group_id, below_id) AS …       -- 每個群組與它底下的每一層，含自己
+CREATE VIEW group_members_all (group_id, user_id) AS …  -- 自己的成員加上所有子群組的成員；給節點的就是這個
+```
+
 ---
 
 ## 3. 角色與權限矩陣
@@ -486,6 +541,8 @@ CREATE UNIQUE INDEX identity_requests_pending ON identity_requests(identity_id, 
 | resource.group_id 重新指派（group 懸空後） | ✅ | ✅ | ✅ | | | |
 | 管理 group admins 名單 | ✅ | ✅ | ✅ | ✅ | | |
 | 邀請成員、撤回邀請、移出成員（§2.9，v0.38） | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| 開子群組、把子群組交給別人當 owner（§2.12，v0.42）；之後對子群組有 owner 的權限 | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| 把群組放到別的專案群組底下或移回最上層（§2.12） | ✅ | ✅ | ✅ | | | |
 | 不經同意直接加入成員（`groups.add_members`） | ✅ | ✅ | ✅ | | | |
 | 接受或拒絕加入專案群組的邀請 | | | | | | ✅ |
 | 管理 group 的存放區：建立、改權限、封存、解除封存（§10.6） | ✅ | ✅ | ✅ | ✅ | ✅ | |
@@ -574,6 +631,7 @@ GET/POST/PATCH/DELETE /teams/{team}/groups       # user group 拒絕 DELETE/改 
                                                  # kind：user | everyone | normal
                                                  # name = id（節點上的群組名稱，^[a-z_][a-z0-9_-]{0,31}$）；display_name = 名稱，可有大寫、空白、. 與中文，owner 也能改
 PUT    /groups/{g}/members  /groups/{g}/admins  /groups/{g}/owner   # user group 與 team-everyone 一律 422（v0.32）
+PUT    /groups/{g}/parent                        # {parent: id|null}：子群組的上層（v0.42，§2.12）；team admin
                                                  # members 加人要 groups.add_members，其他人用邀請（v0.38，§2.9）
 GET/POST/PATCH/DELETE /resources                 # 指派時檢查範圍鏈
 # storage、存放區、模板的端點見 §10.6
@@ -1097,6 +1155,7 @@ CREATE TABLE group_members (
   PRIMARY KEY (group_id, user_id)
 ) STRICT;
 -- group_admins 同構
+-- group_parents、group_below、group_members_all：子群組（v0.42），見 §2.12
 
 CREATE TABLE ssh_keys (
   id      INTEGER PRIMARY KEY,
@@ -1516,7 +1575,7 @@ v0.13 起，storage 底下每一層都是同一種東西。之前是三種：系
   同時是該群組存放區 `other_mode` 的**預設值與上限**，分別是 `rw`（不超過 group_mode）、`ro`、`none`。
   改成更嚴格時，該群組所有未封存的存放區一起降下來；會讓別的群組放在底下的存放區走不到時，拒絕這次修改。user group 沒有上限。
   （v0.13 起上限只看存放區自己的 group，不再看上層的 group：上層其他人進不去時，下層本來就受下一條限制。）
-- **必須走得到**：上層 `other_mode = none` 時，下層只能用同一個 group，或上層 group 某個成員自己的 user group（那位成員以成員身分進得了上層）。
+- **必須走得到**：上層 `other_mode = none` 時，下層只能用同一個 group、它的子群組（v0.42，§2.12：子群組的成員都是它的成員），或上層 group 某個成員（經由子群組的也算）自己的 user group（那位成員以成員身分進得了上層）。
 - **sticky bit**：底下有存放區的目錄加 sticky，成員無法改名或刪除那些目錄；
   副作用是該目錄這一層成員只能刪自己的檔案，子目錄內不受影響。
 
@@ -1541,7 +1600,7 @@ v0.13 起，storage 底下每一層都是同一種東西。之前是三種：系
 - **唯讀，可建立下層**：`group_mode = ro` 加上開放。NAS 上目錄是 `r-x`，不能直接在裡面放檔案，只能放在自己建的下層裡。
   下層目錄由 agent 以 root 建立（§10.4），所以上層不需要對這些人開放寫入。
 - `everyone` 只能用在其他人進得去的存放區（`other_mode ≠ none`）。之後其他人進不去了（改成 `none`，或 group 改成私密），自動降成 `members`。
-- **誰管理一個存放區**：它自己 group 的 owner 與 admins，以及 team admin。上層的管理者管不到別的 group 建在底下的存放區。
+- **誰管理一個存放區**：它自己 group 的 owner 與 admins，以及 team admin。上層的管理者管不到別的 group 建在底下的存放區；子群組的存放區例外，上層群組的 owner 與 admin 也管（v0.42，§2.12）。
   owner 與 admin 的差別：把存放區轉給別的 group 要兩邊的 owner（或 team admin），admin 不行。
 - **轉給別的 group 後自動修正權限**（v0.37）：目錄不搬，最上層目錄下一輪就改成新 group；但裡面原有的檔案還是舊 group，而讀寫既有檔案看的是檔案自己的 group（§10.7），新 group 的成員因此碰不到。所以轉移時自動排一次「修正權限」（§10.8），算是轉移的人申請的，做完通知轉移的人。存放區已經有工作在排或在跑時，接在那個工作後面（`then_repair`，和匯入後接著修正同一個機制）；已經排著的修正權限開始時才讀設定，不用再排；正在封存或刪除的不排。從垃圾桶還原到別的 group（§10.4）也一樣，還原完接著修正。
 
@@ -1846,7 +1905,7 @@ commit
   算出來都是同一個位置。伺服器以實際連線的位址比對，掛載時寫主機名稱或 IP 都一樣。
 - **查找成本與清單長度無關**：清單在核心裡是一棵依路徑分段的樹，所有節點放在同一張雜湊表。
   查找時沿著物件的路徑往下走，每一段查一次表，記住經過的最後一個節點，走出樹就停。
-  實測 7 筆與 100,007 筆的清單，每次查找檢查的表項數相同。
+  實測 10 筆與 100,010 筆的清單，每次查找檢查的表項數相同。
 - **寫入方式**：寫進 `/proc/fs/portal_nfs/nodes`，最後一行 `commit` 才整份取代舊清單。
   有任何一行不合法，或沒有 `commit`，舊清單維持不變。由 agent 依快照寫入（§10.4）。
 
@@ -1935,7 +1994,7 @@ root 不受這些規則限制：agent 就是用 root 建立節點目錄並設定
 - 依賴 `nfs.ko` 內部函式的名稱與簽名，核心升級要重新編譯並跑測試；Secure Boot 的機器要簽章（DKMS + MOK）。
 - 卸載時會等進行中的 NFS 呼叫結束，NAS 無回應時會卡住。
 
-**驗證狀態**：在核心 6.8 與 7.0 上，對 Linux `nfsd` 以 NFSv3、v4.1、v4.2 各跑過一輪自動測試（`kmod/portal_nfs/test/`，378 項），全部通過，包含 Ubuntu 22.04、24.04、26.04 的映像。從 portal 建存放區、agent 建目錄並寫入清單、到使用者在節點上讀寫的整條線，另有一份在 QEMU 裡跑的測試（`test/e2e-vm.sh`，67 項），同樣在核心 6.8 與 7.0 上通過。Synology 與 TrueNAS 實機、6.3 以前的核心、x86_64 以外的架構都還沒測。
+**驗證狀態**：在核心 6.8 與 7.0 上，對 Linux `nfsd` 以 NFSv3、v4.1、v4.2 各跑過一輪自動測試（`kmod/portal_nfs/test/`，378 項），全部通過，包含 Ubuntu 22.04、24.04、26.04 的映像。v0.42 加上子群組的情境後共 462 項，在最小 initramfs 的核心 6.8 與 7.0 上全部通過；Ubuntu 映像還沒用新版重跑。從 portal 建存放區、agent 建目錄並寫入清單、到使用者在節點上讀寫的整條線，另有一份在 QEMU 裡跑的測試（`test/e2e-vm.sh`，67 項），同樣在核心 6.8 與 7.0 上通過。Synology 與 TrueNAS 實機、6.3 以前的核心、x86_64 以外的架構都還沒測。
 
 **清單裡的目錄本身（v0.21）**
 
@@ -2077,7 +2136,7 @@ CREATE TABLE mount_points (                -- 掛載點；和 storage 沒有外�
   - 例外：自己所屬群組的存放區照樣看得到，即使上層是後來才關起來的。
   - team admin 與審核員（看得到全部群組的人）不受限制。
 - **總覽只放和我有關的**：我所屬群組的存放區，加上我**釘選**的（別人的公開資料集之類）。釘選存在伺服器，跟著帳號。數量跟著自己參與的專案走，不隨全站成長。
-- **建立**：走到要放的那一層按「在這裡建立」；從專案群組頁按「建立存放區」會帶著那個群組去選位置。不再有列出所有位置的下拉。帶著專案群組或草稿選位置時，別的群組的「其他人：無」存放區裡不出現這個按鈕，因為專案成員走不到（§10.2「必須走得到」）。移動存放區（v0.40，§10.4）也是這樣走，按鈕是「移到這裡」。
+- **建立**：走到要放的那一層按「在這裡建立」；從專案群組頁按「建立存放區」會帶著那個群組去選位置。不再有列出所有位置的下拉。帶著專案群組或草稿選位置時，別的群組的「其他人：無」存放區裡不出現這個按鈕，因為專案成員走不到（§10.2「必須走得到」）；帶著子群組時，上層群組的存放區裡照常出現（v0.42，§2.12）。移動存放區（v0.40，§10.4）也是這樣走，按鈕是「移到這裡」。
 - **索引**：`volumes(parent_id)`、`volumes(group_id)`。給節點的清單產生時間與存放區數量成正比（v0.15 前是平方）。實測 1 萬個專案（3 萬個存放區、1 萬個群組）：建立一個 7 ms，資料庫 8 MB。
 - **還沒做**：team 的任何異動都讓每台機器重新下載整份清單並巡過每個目錄。上萬個存放區時要改成只處理變動的部分。
 

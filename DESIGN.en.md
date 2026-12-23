@@ -136,6 +136,9 @@ line, the DB is the backstop:
     and the owner is locked; whatever is about resources (volumes, plans for servers and GPUs, quota, visibility,
     description) is as for any group, with one set of permission checks. As a meaning: what is for one
     person belongs to their user group, what is for everybody in the team belongs to team-everyone.
+11. **Subgroups** (v0.42, §2.12): a subgroup and the group above it are project groups of the same
+    team; a group has at most one group above it and is never below itself, however far down. A group
+    with subgroups is not deleted.
 
 ### 2.5 Deletion semantics
 
@@ -339,7 +342,7 @@ DELETE /drafts/{d}
 - The usage page (§10.11) follows the same rule.
 - This is what the portal shows, not a secret: `/etc/group` on the nodes lists every group and its members (`getent group`), directory names on the NAS go by the directories' modes, and `ls -l` shows group names. Do not put what nobody may know into a group's name.
 - Drafts go by their own rule (above): their owner, whoever manages groups, and once submitted whoever decides.
-- **The order of the list** (v0.40): the team's "Project groups" tab shows first the groups one owns, then those one is an admin of, then those one is a member of, then team-everyone (everybody is in it), and last those one only sees; by name within each.
+- **The order of the list** (v0.40): the team's "Project groups" tab shows first the groups one owns, then those one is an admin of, then those one is a member of, then team-everyone (everybody is in it), and last those one only sees; by name within each. Subgroups (v0.42, §2.12) are indented right below the group above them; one whose group above is not on the list goes by its own rank.
 - **Who somebody is** (v0.41): where an owner is shown, it reads `username(full name)`, e.g. `alice(Alice Wang)`; the username alone when there is no full name. That is the Owner column of the project group list, a draft's asker, "X's project" in a project page's heading, a user group's page, and the owner column of the file browser. Full names are on the team's user list already, for everybody in the team; student ids, email and phone stay hidden from plain members as before.
 
 **Joining a project group takes the person's yes (v0.38)**
@@ -520,6 +523,59 @@ CREATE TABLE identity_requests (id INTEGER PRIMARY KEY,
 CREATE UNIQUE INDEX identity_requests_pending ON identity_requests(identity_id, account_id) WHERE status = 'pending';
 ```
 
+### 2.12 Subgroups (v0.42)
+
+Use subgroups when a private project splits into teams whose data must stay apart. Example: the private project `antispoof` has a dataset team and a code team. Both teams get into the volumes of `antispoof`, but the dataset team cannot enter the code team's volumes, and the code team cannot enter the dataset team's.
+
+```
+AITech/Project0001/Antispoof/      antispoof        others: none; members = its own + both subgroups'
+├── Dataset/                       antispoof-data   others: none; the dataset team only
+└── Code/                          antispoof-code   others: none; the code team only
+```
+
+- **A subgroup is a project group** with a group above it on record (`group_parents`). It has its own gid, members, admins, owner, volumes and plans, and on the nodes it is an ordinary group.
+- **Members count upwards**:
+  - Whoever is in a subgroup is in the group above it too, and in the group above that, at any depth.
+  - On the nodes, the line of the group above in `/etc/group` lists them; the agent is unchanged.
+  - In the portal they count as members everywhere: access to volumes, creating where members may create, seeing private groups, plans for servers and GPUs.
+  - Not the other way: the group's own members are not put in its subgroups. To see a subgroup's data, add yourself to the subgroup.
+- **At most one group above**, so the groups form a tree, and no group goes below itself or one of its subgroups (triggers in the database refuse it).
+  - Two groups above, or a cycle, would mean nothing: members count upwards, so A and B as each other's subgroups would be one set of people.
+  - The link has a table of its own. Allowing several groups above later means lifting the limit, with no data to move.
+- **Project groups only**: user groups and team-everyone have no group above and are no group above. A group waiting for approval, or sent back, gets no subgroups.
+- **Who makes subgroups**: the owner and admins of the group above, and team admins.
+  - Whoever makes one becomes its owner and first member; a team admin may name another owner, as for any group.
+  - **Not reviewed**, even where the team reviews new projects (§2.9): it belongs to a project that was. It still counts toward its maker's `max_owned_groups`.
+  - Its visibility is that of the group above unless given.
+- **Who manages a subgroup**: its own owner and admins, and the owner and admins of the group above.
+  - The latter do for the subgroup what its owner does: admins, members, volumes, handing volumes over. At any depth.
+  - The latter also hand the subgroup to another user of the team as owner, within that user's `max_owned_groups`. A subgroup is not left without an owner.
+- **Volumes**: below a volume of the group above with others: none, a subgroup's volume may go (§10.2, "must be reachable").
+  - The subgroup's members are members of the group above, so they reach it; the subgroup's volume itself lets in its own members only.
+  - In the web pages, the other subgroups see its name and cannot open it, as `ls` on the NAS shows (§10.9).
+- **Moving**: team admins put a group below another project group, or back at the top. Refused while a volume would become unreachable, for example while a subgroup's volume still sits below a private volume of the group it was below.
+- **Deleting**: a group with subgroups is not deleted; delete or move its subgroups first. Once a subgroup is deleted, its members no longer count for the groups above through it.
+- **Group limit**: `max_groups_per_user` (§10.5) counts groups after expansion. Joining a subgroup joins the groups above it as well, and those count.
+- **Nodes and kernel module unchanged**:
+  - The node walks a path one directory at a time, and at every step the kernel module puts that directory's group in as primary gid (§10.7); the NAS checks one directory or file per request.
+  - So the project and the subgroup may both be past the first 16 supplementary groups and still be entered.
+  - Someone in the subgroup but not in the project is stopped at the project's directory, which is why members must count upwards.
+  - The module's suite (`kmod/portal_nfs/test/suite.sh`) has this case; it passes on kernels 6.8 and 7.0.
+  - An export with `subtree_check` makes the NAS also check every directory above, and then someone in more than 16 groups may be refused. Linux does not set it by default; this case has not been tested.
+
+```
+POST   /teams/{team}/groups   {…, parent}        # parent: id of the group above, making a subgroup; visibility defaults to the parent's
+PUT    /groups/{g}/parent     {parent: id|null}  # team admins: below another project group, or null for the top
+PUT    /groups/{g}/owner      {user}             # of a subgroup: also the owner and admins of the group above; not null
+GET    /groups/{g}                               # adds parent_id, parent (when visible), subgroups (the visible ones),
+                                                 # all_members (its own and its subgroups'); every group in lists has parent_id
+
+CREATE TABLE group_parents (group_id INTEGER PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+                            parent_id INTEGER NOT NULL REFERENCES groups(id)) STRICT;
+CREATE VIEW group_below (group_id, below_id) AS …       -- every group with every group below it, itself included
+CREATE VIEW group_members_all (group_id, user_id) AS …  -- its own members and those of all its subgroups; what the nodes get
+```
+
 ---
 
 ## 3. Roles & Permission Matrix
@@ -539,6 +595,8 @@ levels below within their scope.
 | Reassign resource.group_id (after dangling) | ✅ | ✅ | ✅ | | | |
 | Manage a group's admins list | ✅ | ✅ | ✅ | ✅ | | |
 | Invite members, take invitations back, take members out (§2.9, v0.38) | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| Make subgroups, hand a subgroup to another owner (§2.12, v0.42); then do for subgroups what owners do | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| Put a group below another project group, or back at the top (§2.12) | ✅ | ✅ | ✅ | | | |
 | Add members without asking them (`groups.add_members`) | ✅ | ✅ | ✅ | | | |
 | Accept or decline an invitation to a project group | | | | | | ✅ |
 | Manage the group's volumes: create, change access, archive, restore (§10.6) | ✅ | ✅ | ✅ | ✅ | ✅ | |
@@ -640,6 +698,7 @@ GET/POST/PATCH/DELETE /teams/{team}/groups       # user groups reject DELETE / g
                                                  # kind: user | everyone | normal
                                                  # name = the id (group name on the machines, ^[a-z_][a-z0-9_-]{0,31}$); display_name = free text with capitals, spaces, dots, CJK; the owner may change it
 PUT    /groups/{g}/members  /groups/{g}/admins  /groups/{g}/owner   # 422 for user groups and team-everyone (v0.32)
+PUT    /groups/{g}/parent                        # {parent: id|null}: the group above a subgroup (v0.42, §2.12); team admins
                                                  # adding members takes groups.add_members; others invite (v0.38, §2.9)
 GET/POST/PATCH/DELETE /resources                 # assignment checks the scope chain
 # endpoints for storages, volumes and templates: see §10.6
@@ -1214,6 +1273,7 @@ CREATE TABLE group_members (
   PRIMARY KEY (group_id, user_id)
 ) STRICT;
 -- group_admins is isomorphic
+-- group_parents, group_below, group_members_all: subgroups (v0.42), see §2.12
 
 CREATE TABLE ssh_keys (
   id      INTEGER PRIMARY KEY,
@@ -1709,8 +1769,9 @@ Example of use:
   level above: when others cannot enter the level above, the volume below is limited by the next
   rule anyway.)
 - **Must be reachable**: when the parent has `other_mode = none`, a volume below can only use the
-  same group, or the user group of one of the parent group's members (that member enters the
-  parent as a member).
+  same group, one of its subgroups (v0.42, §2.12: their members are its members), or the user group
+  of one of the parent group's members, through a subgroup or not (that member enters the parent as
+  a member).
 - **Sticky bit**: directories with volumes below get the sticky bit so members cannot rename
   or delete those directories. Side effect: at that one level members can delete
   only their own files; deeper levels are unaffected.
@@ -1748,7 +1809,8 @@ Other rules:
   no longer enter (changed to `none`, or the group made private), it drops to `members`
   automatically.
 - **Who manages a volume**: the owner and admins of its own group, and team admins. Those who
-  manage the level above have no say over a volume another group created below it.
+  manage the level above have no say over a volume another group created below it, except a
+  subgroup's: the owner and admins of the group above manage those too (v0.42, §2.12).
   The difference between owner and admin: handing a volume to another group takes the owner of
   both groups (or a team admin); an admin cannot.
 - **Handing a volume over repairs it** (v0.37): no directory moves, and its top directory gets the
@@ -2126,7 +2188,7 @@ commit
 - **Lookup cost does not depend on the length of the list**: in the kernel the list is a tree of
   path components, with all of its entries in one hash table. A lookup walks down along the
   object's path, one probe per component, remembers the last node it passed and stops where the
-  path leaves the tree. Measured with lists of 7 and of 100,007 lines, a lookup examines the
+  path leaves the tree. Measured with lists of 10 and of 100,010 lines, a lookup examines the
   same number of table entries.
 - **Writing it**: to `/proc/fs/portal_nfs/nodes`; a final line `commit` replaces the whole list
   at once. If any line is refused, or `commit` is missing, the old list stays in force. The
@@ -2241,7 +2303,7 @@ The last four live in `/sys/module/portal_nfs/parameters/` and can be changed at
   every kernel upgrade; Secure Boot machines need the module signed (DKMS + MOK).
 - Unloading waits for NFS calls in flight and hangs while the NAS does not answer.
 
-**Verification status**: on kernels 6.8 and 7.0, against Linux `nfsd` over NFSv3, v4.1 and v4.2, the automated suite in `kmod/portal_nfs/test/` (378 checks) passes completely, including on Ubuntu 22.04, 24.04 and 26.04 images. The whole line, from creating a volume in the portal through the agent creating directories and writing the list to a user reading and writing on the node, has its own test in QEMU (`test/e2e-vm.sh`, 67 checks), which passes on kernels 6.8 and 7.0 as well. Synology and TrueNAS hardware, kernels before 6.3 and architectures other than x86_64 have not been tested.
+**Verification status**: on kernels 6.8 and 7.0, against Linux `nfsd` over NFSv3, v4.1 and v4.2, the automated suite in `kmod/portal_nfs/test/` (378 checks) passes completely, including on Ubuntu 22.04, 24.04 and 26.04 images. With the subgroup case added in v0.42 it has 462 checks, which pass on kernels 6.8 and 7.0 in the minimal initramfs; the Ubuntu images have not been run again with it. The whole line, from creating a volume in the portal through the agent creating directories and writing the list to a user reading and writing on the node, has its own test in QEMU (`test/e2e-vm.sh`, 67 checks), which passes on kernels 6.8 and 7.0 as well. Synology and TrueNAS hardware, kernels before 6.3 and architectures other than x86_64 have not been tested.
 
 **The listed directories themselves (v0.21)**
 
@@ -2410,7 +2472,7 @@ There may be thousands of projects, so no page and no API hands out the whole tr
   - The exception: volumes of groups one is in stay there, even when a volume above was closed after they were made.
   - Team admins and reviewers (those who see every group) are not limited.
 - **The overview only holds what concerns me**: the volumes of the groups I am in, and the ones I **pinned** (somebody else's public dataset, say). Pins are kept on the server, per account. Its size follows one's own projects, not the size of the site.
-- **Creating**: walk to the level it belongs in and press "Create here"; "Create volume" on a project group's page takes that group along while the place is chosen. There is no drop-down of every place any more. While a place is chosen for a project group or a draft, the button does not show inside another group's volume with others: none, which the project's members could not reach (§10.2, "must be reachable"). Moving a volume (v0.40, §10.4) walks the same way, with "Move here" as the button.
+- **Creating**: walk to the level it belongs in and press "Create here"; "Create volume" on a project group's page takes that group along while the place is chosen. There is no drop-down of every place any more. While a place is chosen for a project group or a draft, the button does not show inside another group's volume with others: none, which the project's members could not reach (§10.2, "must be reachable"); for a subgroup it does show inside the volumes of the groups above it (v0.42, §2.12). Moving a volume (v0.40, §10.4) walks the same way, with "Move here" as the button.
 - **Indexes**: `volumes(parent_id)`, `volumes(group_id)`. Building the list for the nodes takes time proportional to the number of volumes (it was quadratic before v0.15). Measured with 10,000 projects (30,000 volumes, 10,000 groups): creating one takes 7 ms, the database is 8 MB.
 - **Not done yet**: any change in a team makes every machine fetch the whole list again and go through every directory. With tens of thousands of volumes this has to become work on what changed only.
 

@@ -93,6 +93,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0035_account_disabled",
         include_str!("../migrations/0035_account_disabled.sql"),
     ),
+    ("0036_subgroups", include_str!("../migrations/0036_subgroups.sql")),
 ];
 
 /// Read connections kept around; more are opened on demand and dropped afterwards.
@@ -657,6 +658,82 @@ mod tests {
         assert!(err(&conn, "INSERT INTO group_members (group_id, user_id) VALUES (100, 2)").contains("same team"));
         conn.execute_batch("INSERT INTO group_members (group_id, user_id) VALUES (100, 1)")
             .unwrap();
+    }
+
+    /// DESIGN §2.12 (v0.42): subgroups make a tree of project groups of one team; whoever is
+    /// in a subgroup is in every group above it.
+    #[test]
+    fn subgroups_make_a_tree() {
+        let conn = db();
+        conn.execute_batch(
+            "INSERT INTO users (id, team_id, username, uid, gid) VALUES (2, 1, 'bob', 5002, 5002), (3, 1, 'carol', 5003, 5003);
+             INSERT INTO groups (id, team_id, name, gid, kind) VALUES (100, 1, 'anti', 6501, 'normal'),
+               (101, 1, 'anti-data', 6502, 'normal'), (102, 1, 'anti-code', 6503, 'normal'), (103, 1, 'deep', 6504, 'normal');
+             INSERT INTO group_members (group_id, user_id) VALUES (100, 1), (101, 2), (102, 3), (103, 2);",
+        )
+        .unwrap();
+        let serial = || one::<i64>(&conn, "SELECT serial FROM teams WHERE id = 1");
+        let before = serial();
+        conn.execute_batch(
+            "INSERT INTO group_parents (group_id, parent_id) VALUES (101, 100), (102, 100), (103, 101);",
+        )
+        .unwrap();
+        assert!(serial() > before);
+        let members = |g: i64| {
+            one::<String>(
+                &conn,
+                &format!("SELECT group_concat(user_id) FROM (SELECT user_id FROM group_members_all WHERE group_id = {g} ORDER BY user_id)"),
+            )
+        };
+        assert_eq!(members(100), "1,2,3");
+        assert_eq!(members(101), "2");
+        assert_eq!(members(102), "3");
+        assert_eq!(
+            one::<i64>(&conn, "SELECT count(*) FROM group_below WHERE group_id = 100"),
+            4
+        );
+        // One group above at most, never below itself however far down, only project groups of the team.
+        assert!(err(
+            &conn,
+            "INSERT INTO group_parents (group_id, parent_id) VALUES (101, 102)"
+        )
+        .contains("UNIQUE"));
+        assert!(err(&conn, "UPDATE group_parents SET parent_id = 102 WHERE group_id = 101").contains("delete the row"));
+        assert!(err(
+            &conn,
+            "INSERT INTO group_parents (group_id, parent_id) VALUES (100, 103)"
+        )
+        .contains("below itself"));
+        assert!(err(
+            &conn,
+            "INSERT INTO group_parents (group_id, parent_id) VALUES (100, 100)"
+        )
+        .contains("below itself"));
+        let own = one::<i64>(&conn, "SELECT id FROM groups WHERE kind = 'user' AND user_id = 1");
+        assert!(err(
+            &conn,
+            &format!("INSERT INTO group_parents (group_id, parent_id) VALUES ({own}, 100)")
+        )
+        .contains("project groups"));
+        conn.execute_batch(
+            "INSERT INTO teams (id, org_id, name) VALUES (2, 1, 'cvlab');
+             INSERT INTO team_ranges (team_id, kind, lo, hi) VALUES (2, 'gid', 6500, 6599);
+             INSERT INTO groups (id, team_id, name, gid, kind) VALUES (200, 2, 'vision', 6501, 'normal');",
+        )
+        .unwrap();
+        assert!(err(
+            &conn,
+            "INSERT INTO group_parents (group_id, parent_id) VALUES (200, 100)"
+        )
+        .contains("same team"));
+        // A group with subgroups is not deleted alone; a subgroup is, and its members leave the groups above.
+        assert!(err(&conn, "DELETE FROM groups WHERE id = 101").contains("FOREIGN KEY"));
+        conn.execute_batch("DELETE FROM groups WHERE id = 103; DELETE FROM groups WHERE id = 101;")
+            .unwrap();
+        assert_eq!(members(100), "1,3");
+        // Deleting the whole team takes the tree with it.
+        conn.execute_batch("DELETE FROM teams WHERE id = 1").unwrap();
+        assert_eq!(one::<i64>(&conn, "SELECT count(*) FROM group_parents"), 0);
     }
 
     #[test]

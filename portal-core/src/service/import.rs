@@ -149,11 +149,12 @@ impl ImportService {
                     NewGroup {
                         name: g.name.clone(),
                         display_name: String::new(),
-                        visibility: Default::default(),
+                        visibility: None,
                         gid: Some(g.gid),
                         owner: None,
                         description: String::new(),
                         quota: None,
+                        parent: None,
                     },
                 )?;
                 out.created_groups.push(g.name.clone());

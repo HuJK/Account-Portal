@@ -484,6 +484,7 @@ fn management() -> Router<AppRef> {
         .route("/groups/{group}/admins", put(people::group_admins))
         .route("/groups/{group}/planners", put(people::group_planners))
         .route("/groups/{group}/owner", put(people::group_owner))
+        .route("/groups/{group}/parent", put(people::group_parent))
         // generic resources (§2.4 invariant 8): not started
         .route("/resources", any(todo))
         // machine tokens

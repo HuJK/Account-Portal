@@ -272,7 +272,18 @@ pub trait Store {
     fn group_update(&mut self, id: GroupId, name: &str, gid: Gid) -> Result<()>;
     fn group_set_owner(&mut self, id: GroupId, owner: Option<UserId>) -> Result<()>;
     fn group_delete(&mut self, id: GroupId) -> Result<()>;
+    /// The group's own members, by username: the list that is edited.
     fn group_members(&self, id: GroupId) -> Result<Vec<UserId>>;
+    /// Who is in the group: its own members and those of its subgroups at any depth
+    /// (DESIGN §2.12), by username. This is what the machines get.
+    fn group_members_all(&self, id: GroupId) -> Result<Vec<UserId>>;
+    /// The group and every group below it, at any depth.
+    fn group_below(&self, id: GroupId) -> Result<Vec<GroupId>>;
+    /// Its subgroups one level down, by name.
+    fn group_children(&self, id: GroupId) -> Result<Vec<Group>>;
+    /// Puts a project group below another one, or (`None`) at the top. The database refuses
+    /// a group below itself and the special groups.
+    fn group_set_parent(&mut self, id: GroupId, parent: Option<GroupId>) -> Result<()>;
     fn group_set_members(&mut self, id: GroupId, members: &[UserId]) -> Result<()>;
     fn group_admins(&self, id: GroupId) -> Result<Vec<UserId>>;
     fn group_set_admins(&mut self, id: GroupId, admins: &[UserId]) -> Result<()>;
@@ -290,11 +301,12 @@ pub trait Store {
     /// members; leaving the group takes it away.
     fn group_entitled(&self, id: GroupId, entitlement: &str) -> Result<Vec<UserId>>;
     fn group_set_entitled(&mut self, id: GroupId, entitlement: &str, users: &[UserId]) -> Result<()>;
-    /// (group, member) pairs of a whole team, for the snapshot.
+    /// (group, member) pairs of a whole team, for the snapshot: members of subgroups count
+    /// for the groups above them.
     fn memberships_of_team(&self, team: TeamId) -> Result<Vec<(GroupId, UserId)>>;
     /// Normal groups the user owns.
     fn groups_owned_count(&self, user: UserId) -> Result<u32>;
-    /// Groups the user is a member of.
+    /// Groups the user is in, those they are in through a subgroup too.
     fn memberships_count(&self, user: UserId) -> Result<u32>;
     fn users_with_primary_gid(&self, team: TeamId, gid: Gid) -> Result<Vec<UserId>>;
     fn group_roles(&self, users: &[UserId]) -> Result<GroupRoles>;

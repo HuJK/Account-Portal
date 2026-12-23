@@ -22,8 +22,8 @@ pub struct NewGroup {
     pub name: String,
     /// What people call it: free text, may be empty.
     pub display_name: String,
-    /// Default `other_mode` of its volumes.
-    pub visibility: Visibility,
+    /// Default `other_mode` of its volumes. `None`: that of the group above, or public_read.
+    pub visibility: Option<Visibility>,
     /// `None` → lowest free gid in range. Admins only.
     pub gid: Option<u32>,
     /// Username. Admins only; a user creating a project owns it.
@@ -34,6 +34,9 @@ pub struct NewGroup {
     /// limit. More than the default, or no limit, is for an admin to give, or for whoever
     /// approves the project to see and decide.
     pub quota: Option<u64>,
+    /// Make it a subgroup of this project group (DESIGN §2.12): whoever manages that one may,
+    /// and it is not reviewed.
+    pub parent: Option<GroupId>,
 }
 
 /// What a new project may use when nobody says: 1 TiB.
@@ -94,6 +97,12 @@ pub struct GroupDetail {
     pub planners: Vec<String>,
     /// Asked in, not yet answered (DESIGN §2.4).
     pub invited: Vec<String>,
+    /// Everybody in it: `members` and the members of its subgroups (DESIGN §2.12).
+    pub all_members: Vec<String>,
+    /// The group above, when the asker may see it.
+    pub parent: Option<Group>,
+    /// Its subgroups one level down that the asker may see.
+    pub subgroups: Vec<Group>,
 }
 
 /// An invitation as the person asked sees it.
@@ -203,12 +212,23 @@ impl GroupService {
             GroupKind::Normal { owner } => owner.map(name).transpose()?,
         };
         let names = |ids: Vec<UserId>| ids.into_iter().map(name).collect::<Result<Vec<_>>>();
+        let all = Self::sees_all(actor, scope);
+        let seen = |g: &Group| Self::may_see(actor, all, g.id, g.visibility == Visibility::Private);
+        let parent = match group.parent {
+            Some(p) => Some(cx.store.group_get(p)?).filter(seen),
+            None => None,
+        };
+        let mut subgroups = cx.store.group_children(id)?;
+        subgroups.retain(seen);
         Ok(GroupDetail {
             owner,
             admins: names(cx.store.group_admins(id)?)?,
             members: names(cx.store.group_members(id)?)?,
             planners: names(cx.store.group_entitled(id, PLANS)?)?,
             invited: names(cx.store.invitations_of_group(id)?.into_iter().map(|i| i.user).collect())?,
+            all_members: names(cx.store.group_members_all(id)?)?,
+            parent,
+            subgroups,
             group,
         })
     }
@@ -216,11 +236,17 @@ impl GroupService {
     /// Team admins create any group. Everybody else creates a project of their own: they
     /// become the owner and the first member, the gid is allocated, and `max_owned_groups`
     /// caps how many they may hold so the gid range cannot be drained (DESIGN §10.1).
+    /// With `parent` it is a subgroup, made by whoever manages that group and not reviewed
+    /// (DESIGN §2.12).
     pub fn create(cx: &mut Cx<'_>, actor: &Actor, team: TeamId, new: NewGroup) -> Result<Group> {
         let team = cx.store.team_get(team)?;
         let scope = TeamScope {
             org: team.org_id,
             team: team.id,
+        };
+        let parent = match new.parent {
+            Some(p) => Some(Self::check_parent(cx, actor, &team, scope, p)?),
+            None => None,
         };
         let mut join = None;
         let owner = if authorize(actor, Action::ManageGroups(scope)).is_ok() {
@@ -229,13 +255,16 @@ impl GroupService {
                 None => None,
             }
         } else {
-            authorize(actor, Action::CreateOwnGroup { team: team.id })?;
+            if parent.is_none() {
+                authorize(actor, Action::CreateOwnGroup { team: team.id })?;
+            }
             let me = actor.user_in(team.id).ok_or(DomainError::Forbidden)?;
             if new.gid.is_some() || new.owner.is_some() {
                 return Err(DomainError::Forbidden);
             }
-            // Where new projects are reviewed they are drafted and submitted (DESIGN §2.9).
-            if team.group_approval {
+            // Where new projects are reviewed they are drafted and submitted (DESIGN §2.9); a
+            // subgroup is part of a project that was.
+            if team.group_approval && parent.is_none() {
                 return conflict("this team reviews new projects: draft the project and submit it for review");
             }
             Self::check_owner_limits(cx, &team, me)?;
@@ -245,6 +274,9 @@ impl GroupService {
 
         let name = GroupName::new(new.name)?;
         let shown = display_name(&new.display_name)?;
+        let visibility = new
+            .visibility
+            .unwrap_or_else(|| parent.as_ref().map(|p| p.visibility).unwrap_or_default());
         let limit = match new.quota {
             None => Some(DEFAULT_GROUP_QUOTA),
             Some(bytes) => quota(bytes)?,
@@ -260,23 +292,80 @@ impl GroupService {
             &team,
             &name,
             &shown,
-            new.visibility,
+            visibility,
             new.gid,
             owner,
             join.as_slice(),
             &description(&new.description)?,
             limit,
         )?;
+        if let Some(p) = &parent {
+            cx.store.group_set_parent(id, Some(p.id))?;
+        }
         let made = cx.store.group_get(id)?;
         cx.audit(
             actor,
             AuditScope::Team(scope),
             "group.create",
             Self::target(&team, name.as_str()),
-            json!({ "gid": made.gid.0, "display_name": shown, "visibility": new.visibility.as_str(),
-                    "owner": owner.map(|o| o.0), "joined": join.is_some() }),
+            json!({ "gid": made.gid.0, "display_name": shown, "visibility": visibility.as_str(),
+                    "owner": owner.map(|o| o.0), "joined": join.is_some(),
+                    "parent": parent.as_ref().map(|p| p.name.as_str()) }),
         )?;
         Ok(made)
+    }
+
+    /// A group that may get a subgroup from the actor: a live project group of the team
+    /// they see and manage.
+    fn check_parent(cx: &Cx<'_>, actor: &Actor, team: &Team, scope: TeamScope, id: GroupId) -> Result<Group> {
+        let p = cx.store.group_get(id)?;
+        if p.team_id != team.id {
+            return Err(DomainError::NotFound(format!("group {}", id.0)));
+        }
+        Self::check_visible(actor, scope, &p)?;
+        authorize(actor, Action::ManageSubgroups { scope, group: id })?;
+        if !matches!(p.kind, GroupKind::Normal { .. }) {
+            return invalid("only a project group has subgroups: not a user group, not team-everyone");
+        }
+        match p.status {
+            GroupStatus::Active => Ok(p),
+            GroupStatus::Pending => conflict(format!("project group {} is waiting for approval", p.name.as_str())),
+            GroupStatus::Rejected => conflict(format!("project group {} was not approved", p.name.as_str())),
+        }
+    }
+
+    /// Puts a project group below another one, or (`None`) at the top (DESIGN §2.12): for
+    /// whoever manages the team's groups. Refused when it would end up below itself, or when a
+    /// volume would become unreachable because its group's members are no longer in the
+    /// group of the volume above.
+    pub fn set_parent(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, parent: Option<GroupId>) -> Result<GroupDetail> {
+        let (group, team, scope) = Self::load(cx, id)?;
+        authorize(actor, Action::ManageGroups(scope))?;
+        Self::check_not_special(&group)?;
+        if group.parent == parent {
+            return Self::get(cx, actor, id);
+        }
+        let above = match parent {
+            Some(p) => {
+                let p = Self::check_parent(cx, actor, &team, scope, p)?;
+                if cx.store.group_below(id)?.contains(&p.id) {
+                    return invalid("a group cannot go below itself or one of its subgroups");
+                }
+                Some(p)
+            }
+            None => None,
+        };
+        cx.store.group_set_parent(id, parent)?;
+        VolumeService::check_all_reachable(cx, team.id)?;
+        cx.audit(
+            actor,
+            AuditScope::Team(scope),
+            "group.set_parent",
+            Self::target(&team, group.name.as_str()),
+            json!({ "parent": above.as_ref().map(|p| p.name.as_str()),
+                    "was": group.parent.map(|p| cx.store.group_get(p).map(|g| g.name.as_str().to_string())).transpose()? }),
+        )?;
+        Self::get(cx, actor, id)
     }
 
     /// What keeps `user` from owning one more project: `max_owned_groups`, so the gid range
@@ -451,14 +540,31 @@ impl GroupService {
         cx.store.group_get(id)
     }
 
+    /// Team admins give any project an owner. Whoever manages the group above a subgroup
+    /// gives it one of the team's users, within that user's `max_owned_groups` (DESIGN §2.12).
     pub fn set_owner(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, owner: Option<&str>) -> Result<GroupDetail> {
         let (group, team, scope) = Self::load(cx, id)?;
-        authorize(actor, Action::ManageGroups(scope))?;
+        let admin = authorize(actor, Action::ManageGroups(scope)).is_ok();
+        if !admin {
+            let parent = group.parent.ok_or(DomainError::Forbidden)?;
+            authorize(actor, Action::ManageSubgroups { scope, group: parent })?;
+        }
         Self::check_not_special(&group)?;
         let owner_id = match owner {
             Some(name) => Some(Self::resolve(cx, team.id, &[name.to_string()])?.remove(0).id),
-            None => None,
+            None if admin => None,
+            None => return invalid("a subgroup keeps an owner: name who takes it over"),
         };
+        if !admin {
+            if let Some(o) = owner_id.filter(|o| group.kind != GroupKind::Normal { owner: Some(*o) }) {
+                if cx.store.groups_owned_count(o)? >= team.max_owned_groups {
+                    return conflict(format!(
+                        "a user may own at most {} groups in this team",
+                        team.max_owned_groups
+                    ));
+                }
+            }
+        }
         cx.store.group_set_owner(id, owner_id)?;
         cx.audit(
             actor,
@@ -550,13 +656,27 @@ impl GroupService {
         Self::write_members(cx, actor, &group, &team, scope, &users)
     }
 
-    fn check_room(cx: &Cx<'_>, team: &Team, users: &[&User]) -> Result<()> {
+    /// Joining a subgroup is joining the groups above it as well (DESIGN §2.12), so those
+    /// count too.
+    fn check_room(cx: &Cx<'_>, team: &Team, group: &Group, users: &[&User]) -> Result<()> {
         let Some(limit) = team.max_groups_per_user else {
             return Ok(());
         };
+        let mut chain = vec![group.id];
+        let mut at = group.parent;
+        while let Some(p) = at.filter(|p| !chain.contains(p)) {
+            chain.push(p);
+            at = cx.store.group_get(p)?.parent;
+        }
         let mut over = Vec::new();
         for user in users {
-            if cx.store.memberships_count(user.id)? >= limit {
+            let mut gained = 0;
+            for g in &chain {
+                if !cx.store.group_members_all(*g)?.contains(&user.id) {
+                    gained += 1;
+                }
+            }
+            if gained > 0 && cx.store.memberships_count(user.id)? + gained > limit {
                 over.push(user.username.as_str().to_string());
             }
         }
@@ -581,6 +701,7 @@ impl GroupService {
         Self::check_room(
             cx,
             team,
+            group,
             &users.iter().filter(|u| !before.contains(&u.id)).collect::<Vec<_>>(),
         )?;
         let ids: Vec<UserId> = users.iter().map(|u| u.id).collect();
@@ -755,7 +876,7 @@ impl GroupService {
     pub fn accept(cx: &mut Cx<'_>, actor: &Actor, id: GroupId) -> Result<Group> {
         let (group, team, scope, me, invitation) = Self::my_invitation(cx, actor, id)?;
         Self::check_not_special(&group)?;
-        Self::check_room(cx, &team, &[&me])?;
+        Self::check_room(cx, &team, &group, &[&me])?;
         let mut members = cx.store.group_members(id)?;
         members.push(me.id);
         cx.store.group_set_members(id, &members)?;
@@ -840,6 +961,13 @@ impl GroupService {
             GroupKind::User { .. } => return invalid("a user group goes away with its user"),
             GroupKind::Everyone => return invalid("team-everyone lives as long as its team"),
             GroupKind::Normal { .. } => {}
+        }
+        let below = cx.store.group_children(id)?;
+        if !below.is_empty() {
+            return conflict(format!(
+                "the group has subgroups; delete them or move them elsewhere first: {:?}",
+                below.iter().map(|g| g.name.as_str()).collect::<Vec<_>>()
+            ));
         }
         // Archived ones do not block: their records stay and lose the group.
         let volumes = cx.store.volumes_of_group(id)?;

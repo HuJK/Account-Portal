@@ -169,6 +169,12 @@ pub enum Action {
     },
     /// Put people in any project group of the team without asking them.
     AddMembers(TeamScope),
+    /// Make subgroups of `group` and give them owners (DESIGN §2.12): its owner and admins.
+    /// They then do for the subgroups what owners do, as `owner_of` says.
+    ManageSubgroups {
+        scope: TeamScope,
+        group: GroupId,
+    },
     ManageVolumes {
         scope: TeamScope,
         group: GroupId,
@@ -241,7 +247,9 @@ pub fn authorize(actor: &Actor, action: Action) -> Result<()> {
         Action::ApproveGroups(s) => may(&s, Permission::GroupsApprove),
         Action::ManageRoles(s) => team_admin(&s),
         Action::EditGroupAdmins { scope, group } => team_admin(&scope) || owner(&group),
-        Action::EditMembers { scope, group } => team_admin(&scope) || owner(&group) || actor.admin_of.contains(&group),
+        Action::EditMembers { scope, group } | Action::ManageSubgroups { scope, group } => {
+            team_admin(&scope) || owner(&group) || actor.admin_of.contains(&group)
+        }
         Action::ManageVolumes { scope, group } => {
             team_admin(&scope) || owner(&group) || actor.admin_of.contains(&group)
         }
@@ -390,6 +398,19 @@ mod tests {
             (&group_admin, Action::TransferVolume { scope, group: g }, false),
             (&member, Action::ManageVolumes { scope, group: g }, false),
             (&member, Action::EditMembers { scope, group: g }, false),
+            // subgroups: whoever manages the group (§2.12)
+            (&group_owner, Action::ManageSubgroups { scope, group: g }, true),
+            (&group_admin, Action::ManageSubgroups { scope, group: g }, true),
+            (&team_admin, Action::ManageSubgroups { scope, group: g }, true),
+            (&member, Action::ManageSubgroups { scope, group: g }, false),
+            (
+                &group_owner,
+                Action::ManageSubgroups {
+                    scope,
+                    group: GroupId(101),
+                },
+                false,
+            ),
             // adding without asking: team admins, not the group's own managers (§2.4)
             (&team_admin, Action::AddMembers(scope), true),
             (&team_admin, Action::AddMembers(other), false),

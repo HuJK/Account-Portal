@@ -71,6 +71,14 @@ fn json(text: String) -> serde_json::Value {
     serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}))
 }
 
+/// `below(g)`: the group `?1` and every group below it (DESIGN §2.12), walked down from it
+/// rather than read from the view, which would work out the whole tree.
+const BELOW: &str = "WITH RECURSIVE below(g) AS (SELECT ?1 \
+                     UNION SELECT p.group_id FROM group_parents p JOIN below ON p.parent_id = below.g)";
+/// `above(g)`: the groups user `?1` is in and every group above those.
+const ABOVE: &str = "WITH RECURSIVE above(g) AS (SELECT group_id FROM group_members WHERE user_id = ?1 \
+                     UNION SELECT p.parent_id FROM group_parents p JOIN above ON p.group_id = above.g)";
+
 fn placeholders(n: usize) -> String {
     vec!["?"; n].join(",")
 }
@@ -165,7 +173,8 @@ fn user(r: &Row<'_>) -> rusqlite::Result<User> {
 // The last one tells team-everyone, which the database keeps as a normal group its team names.
 const GROUP: &str = "id, team_id, name, gid, kind, user_id, owner_user_id, display_name, visibility, status, \
                      status_reason, description, quota_bytes, \
-                     EXISTS (SELECT 1 FROM teams WHERE teams.everyone_group_id = groups.id)";
+                     EXISTS (SELECT 1 FROM teams WHERE teams.everyone_group_id = groups.id), \
+                     (SELECT parent_id FROM group_parents WHERE group_parents.group_id = groups.id)";
 
 fn group(r: &Row<'_>) -> rusqlite::Result<Group> {
     let kind: String = r.get(4)?;
@@ -193,6 +202,7 @@ fn group(r: &Row<'_>) -> rusqlite::Result<Group> {
         status_reason: r.get(10)?,
         description: r.get(11)?,
         quota: r.get::<_, Option<i64>>(12)?.map(|b| b.max(0) as u64),
+        parent: r.get::<_, Option<i64>>(14)?.map(GroupId),
     })
 }
 
@@ -1125,6 +1135,42 @@ impl Store for SqliteStore<'_> {
         )?;
         Ok(ids.into_iter().map(UserId).collect())
     }
+    fn group_members_all(&self, id: GroupId) -> Result<Vec<UserId>> {
+        let ids = self.ids(
+            &format!(
+                "{BELOW} SELECT DISTINCT m.user_id, u.username FROM group_members m JOIN below b ON b.g = m.group_id \
+                 JOIN users u ON u.id = m.user_id ORDER BY u.username"
+            ),
+            [id.0],
+        )?;
+        Ok(ids.into_iter().map(UserId).collect())
+    }
+    fn group_below(&self, id: GroupId) -> Result<Vec<GroupId>> {
+        let ids = self.ids(&format!("{BELOW} SELECT g FROM below ORDER BY g"), [id.0])?;
+        Ok(ids.into_iter().map(GroupId).collect())
+    }
+    fn group_children(&self, id: GroupId) -> Result<Vec<Group>> {
+        self.rows(
+            &format!(
+                "SELECT {GROUP} FROM groups WHERE id IN (SELECT group_id FROM group_parents WHERE parent_id = ?1) ORDER BY name"
+            ),
+            [id.0],
+            group,
+        )
+    }
+    fn group_set_parent(&mut self, id: GroupId, parent: Option<GroupId>) -> Result<()> {
+        if self.group_get(id)?.parent == parent {
+            return Ok(());
+        }
+        self.exec("DELETE FROM group_parents WHERE group_id = ?1", [id.0])?;
+        if let Some(p) = parent {
+            self.exec(
+                "INSERT INTO group_parents (group_id, parent_id) VALUES (?1, ?2)",
+                [id.0, p.0],
+            )?;
+        }
+        Ok(())
+    }
     fn group_set_members(&mut self, id: GroupId, members: &[UserId]) -> Result<()> {
         // Only the difference is written, so an unchanged list does not bump the serial.
         let have: BTreeSet<i64> = self.group_members(id)?.into_iter().map(|u| u.0).collect();
@@ -1215,7 +1261,7 @@ impl Store for SqliteStore<'_> {
     }
     fn memberships_of_team(&self, team: TeamId) -> Result<Vec<(GroupId, UserId)>> {
         self.rows(
-            "SELECT m.group_id, m.user_id FROM group_members m JOIN groups g ON g.id = m.group_id WHERE g.team_id = ?1",
+            "SELECT m.group_id, m.user_id FROM group_members_all m JOIN groups g ON g.id = m.group_id WHERE g.team_id = ?1",
             [team.0],
             |r| Ok((GroupId(r.get(0)?), UserId(r.get(1)?))),
         )
@@ -1229,10 +1275,8 @@ impl Store for SqliteStore<'_> {
         .map_err(db)
     }
     fn memberships_count(&self, user: UserId) -> Result<u32> {
-        self.one("SELECT count(*) FROM group_members WHERE user_id = ?1", [user.0], |r| {
-            r.get(0)
-        })
-        .map_err(db)
+        self.one(&format!("{ABOVE} SELECT count(*) FROM above"), [user.0], |r| r.get(0))
+            .map_err(db)
     }
     fn users_with_primary_gid(&self, team: TeamId, gid: Gid) -> Result<Vec<UserId>> {
         let ids = self.ids(
@@ -1250,14 +1294,33 @@ impl Store for SqliteStore<'_> {
         let set = |sql: String| -> Result<BTreeSet<GroupId>> {
             Ok(self.ids(&sql, args())?.into_iter().map(GroupId).collect())
         };
-        let mut member_of = set(format!("SELECT group_id FROM group_members WHERE user_id IN ({list})"))?;
+        // Their groups and every group above those (DESIGN §2.12), walked up from them.
+        let mut member_of = set(format!(
+            "WITH RECURSIVE above(g) AS (SELECT group_id FROM group_members WHERE user_id IN ({list}) \
+             UNION SELECT p.parent_id FROM group_parents p JOIN above ON p.group_id = above.g) SELECT g FROM above"
+        ))?;
         // The primary group counts as membership, as it does on the machines.
         member_of.extend(set(format!(
             "SELECT g.id FROM groups g JOIN users u ON u.team_id = g.team_id AND u.gid = g.gid WHERE u.id IN ({list})"
         ))?);
+        // Whoever manages a group does for its subgroups what their owners do (DESIGN §2.12).
+        let mut owner_of = set(format!("SELECT id FROM groups WHERE owner_user_id IN ({list})"))?;
+        let admin_of = set(format!("SELECT group_id FROM group_admins WHERE user_id IN ({list})"))?;
+        let managed: Vec<i64> = owner_of.iter().chain(&admin_of).map(|g| g.0).collect();
+        if !managed.is_empty() {
+            let below = self.ids(
+                &format!(
+                    "WITH RECURSIVE d(g) AS (SELECT group_id FROM group_parents WHERE parent_id IN ({}) \
+                     UNION SELECT p.group_id FROM group_parents p JOIN d ON p.parent_id = d.g) SELECT g FROM d",
+                    placeholders(managed.len())
+                ),
+                params_from_iter(managed.iter()),
+            )?;
+            owner_of.extend(below.into_iter().map(GroupId));
+        }
         Ok(GroupRoles {
-            owner_of: set(format!("SELECT id FROM groups WHERE owner_user_id IN ({list})"))?,
-            admin_of: set(format!("SELECT group_id FROM group_admins WHERE user_id IN ({list})"))?,
+            owner_of,
+            admin_of,
             plans_of: set(format!(
                 "SELECT group_id FROM group_entitlements WHERE entitlement = 'plans' AND user_id IN ({list})"
             ))?,

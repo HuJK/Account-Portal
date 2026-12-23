@@ -183,11 +183,12 @@ fn label(g: &Group) -> String {
     }
 }
 
-/// The users a holder stands for: a user's own group is that user, any other group its members.
+/// The users a holder stands for: a user's own group is that user, any other group its members,
+/// those of its subgroups included (DESIGN §2.12).
 pub fn holder_users(store: &dyn Store, group: GroupId) -> Result<Vec<UserId>> {
     match store.group_get(group)?.kind {
         GroupKind::User { user_id } => Ok(vec![user_id]),
-        GroupKind::Everyone | GroupKind::Normal { .. } => store.group_members(group),
+        GroupKind::Everyone | GroupKind::Normal { .. } => store.group_members_all(group),
     }
 }
 

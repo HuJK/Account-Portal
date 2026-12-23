@@ -703,8 +703,9 @@ impl VolumeService {
     }
 
     /// A volume must be reachable: below a parent that others cannot enter, only the
-    /// parent's own group gets in, and so does a member's own user group, since that member
-    /// passes through the parent as a member (DESIGN §10.2).
+    /// parent's own group gets in, and so do its subgroups, whose members are in it too
+    /// (DESIGN §2.12), and a member's own user group, since that member passes through the
+    /// parent as a member (DESIGN §10.2).
     fn check_reachable(
         cx: &Cx<'_>,
         parent_other: OtherMode,
@@ -714,12 +715,34 @@ impl VolumeService {
         if parent_other != OtherMode::None || parent_group == child_group {
             return Ok(());
         }
+        if cx.store.group_below(parent_group)?.contains(&child_group) {
+            return Ok(());
+        }
         if let GroupKind::User { user_id } = cx.store.group_get(child_group)?.kind {
-            if cx.store.group_members(parent_group)?.contains(&user_id) {
+            if cx.store.group_members_all(parent_group)?.contains(&user_id) {
                 return Ok(());
             }
         }
-        invalid("below a volume with other_mode none, a volume must use the same group or the user group of one of its members")
+        invalid("below a volume with other_mode none, a volume must use the same group, one of its subgroups, or the user group of one of its members")
+    }
+
+    /// After who is in which group changed shape (a subgroup moved, DESIGN §2.12): every
+    /// live volume of the team must still be reachable from the one above it.
+    pub(crate) fn check_all_reachable(cx: &Cx<'_>, team: TeamId) -> Result<()> {
+        for storage in cx.store.storage_list(team)? {
+            let volumes = cx.store.volumes_of_storage(storage.id)?;
+            let by_id: std::collections::BTreeMap<VolumeId, &Volume> = volumes.iter().map(|v| (v.id, v)).collect();
+            for v in volumes.iter().filter(|v| !v.is_archived()) {
+                let (Some(group), Some(parent)) = (v.group, v.parent.and_then(|p| by_id.get(&p))) else {
+                    continue;
+                };
+                if let Some(pg) = parent.group.filter(|_| !parent.is_archived()) {
+                    Self::check_reachable(cx, parent.other_mode, pg, group)
+                        .map_err(|_| DomainError::Conflict(format!("{} would become unreachable", v.path)))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Only an approved group exists on the machines, so only that can be given volumes.

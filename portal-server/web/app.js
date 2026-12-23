@@ -1780,12 +1780,25 @@ async function teamGroups(t, admin) {
   const rank = (g) => (me.owner_of.includes(g.id) ? 0 : me.admin_of.includes(g.id) ? 1 : g.kind === 'everyone' ? 3
     : me.member_of.includes(g.id) ? 2 : 4);
   groups.sort((a, b) => rank(a) - rank(b));
-  const rows = groups.map((g) => {
+  // Subgroups (DESIGN §2.12) right below the group above them, indented, in the same order;
+  // one whose group above is not on the list stands on its own.
+  const listed = new Set(groups.map((g) => g.id));
+  const under = new Map();
+  for (const g of groups) {
+    const p = listed.has(g.parent_id) ? g.parent_id : null;
+    if (!under.has(p)) under.set(p, []);
+    under.get(p).push(g);
+  }
+  const tree = [];
+  const walk = (p, depth) => { for (const g of under.get(p) || []) { tree.push([g, depth]); walk(g.id, depth + 1); } };
+  walk(null, 0);
+  const rows = tree.map(([g, depth]) => {
+    const title = g.display_name ? [link(`/groups/${g.id}`, g.display_name), h('div', { class: 'muted small' }, mono(g.name))] : link(`/groups/${g.id}`, mono(g.name));
     const row = rowLink(`/groups/${g.id}`,
-      h('td', null, g.display_name ? [link(`/groups/${g.id}`, g.display_name), h('div', { class: 'muted small' }, mono(g.name))] : link(`/groups/${g.id}`, mono(g.name))),
+      h('td', depth ? { style: `padding-left: ${0.75 + depth * 1.5}rem` } : null, depth ? h('div', { class: 'row nowrap' }, h('span', { class: 'faint' }, '↳'), h('div', null, title)) : title),
       h('td', { class: 'num' }, g.gid),
       h('td', null, g.kind === 'user' ? badge('user group') : g.kind === 'everyone' ? badge(tr('team-everyone：所有人', 'team-everyone: everybody'), 'ok')
-        : [badge(tr('專案', 'project'), 'accent'), ' ', statusBadge(g), g.visibility === 'private' ? [' ', privateBadge()] : null]),
+        : [badge(g.parent_id ? tr('子群組', 'subgroup') : tr('專案', 'project'), 'accent'), ' ', statusBadge(g), g.visibility === 'private' ? [' ', privateBadge()] : null]),
       h('td', null, g.kind === 'everyone' ? 'root' : g.owner_user_id ? names.get(g.owner_user_id) ?? `#${g.owner_user_id}` : h('span', { class: 'faint' }, '—')),
       h('td', null, me.owner_of.includes(g.id) ? badge('owner', 'accent') : me.admin_of.includes(g.id) ? badge('admin', 'accent') : me.member_of.includes(g.id) ? badge(tr('成員', 'member')) : null));
     row.dataset.user = g.kind === 'user' ? '1' : '';
@@ -2444,21 +2457,30 @@ async function projectPage({ g, d }) {
   const fullNames = new Map(users.map((u) => [u.username, u.full_name]));
   const who = (name) => personLabel(name, fullNames.get(name));
   const badges = d ? [draftBadge(d)]
-    : [isUserGroup ? badge('user group') : isEveryone ? badge(tr('team-everyone：所有人', 'team-everyone: everybody'), 'ok') : badge(tr('專案', 'project'), 'accent'), statusBadge(g),
+    : [isUserGroup ? badge('user group') : isEveryone ? badge(tr('team-everyone：所有人', 'team-everyone: everybody'), 'ok')
+      : badge(g.parent_id ? tr('子群組', 'subgroup') : tr('專案', 'project'), 'accent'), statusBadge(g),
       owner ? badge(tr('你可以管理', 'you manage it'), 'accent') : manager ? badge(tr('你是 admin', 'you are admin'), 'accent')
         : g && (me.plans_of || []).includes(g.id) ? badge(tr('你可以申請計畫', 'you may ask for plans'), 'accent') : null];
   const out = [
     h('datalist', { id: dl }, users.map((u) => h('option', { value: u.username }, u.full_name || ''))),
     pageHead(groupLabel(p), { crumbs: [link(`/teams/${t.id}`, t.name), link(`/teams/${t.id}/groups`, tr('專案群組', 'Project groups'))],
-      sub: [mono(p.name), g ? ` · gid ${g.gid}` : null, isEveryone ? tr(' · owner root', ' · owner root') : (p.owner ? tr(` · ${who(p.owner)} 的專案`, ` · ${who(p.owner)}'s project`) : null)],
+      sub: [mono(p.name), g ? ` · gid ${g.gid}` : null, isEveryone ? tr(' · owner root', ' · owner root') : (p.owner ? tr(` · ${who(p.owner)} 的專案`, ` · ${who(p.owner)}'s project`) : null),
+        g && g.parent_id ? [' · ', g.parent ? [tr('子群組，屬於 ', 'subgroup of '), link(`/groups/${g.parent.id}`, groupLabel(g.parent))] : tr('子群組', 'subgroup')] : null],
       actions: badges }),
   ];
   if (d) out.push(...draftNotices(d));
   const actions = d ? draftActions(d, t) : groupActions(g, t, admin);
+  if (g && g.kind === 'normal' && manager && g.status === 'active') {
+    actions.unshift(h('button', { type: 'button', onclick: () => subgroupDialog(g, t) }, tr('新增子群組', 'Add subgroup')));
+  }
   if (actions.length) out.push(h('div', { class: 'row' }, ...actions));
   out.push(h('div', { class: 'grid2' }, projectSettings({ g, d, t, admin, owner, who }), projectMembers({ g, d, t, manager, dl, who })));
   // Who manages a special group nobody changes (DESIGN §2.4).
+  if (g && g.kind === 'normal' && (g.subgroups || []).length) out.push(projectSubgroups({ g, users }));
   if (g && g.kind === 'normal') {
+    // A subgroup's owner is given by whoever manages the group above it (DESIGN §2.12).
+    const aboveManager = !!g.parent_id && (me.owner_of.includes(g.parent_id) || me.admin_of.includes(g.parent_id));
+    const groupsOfTeam = admin ? await api('GET', `/teams/${t.id}/groups`).catch(() => []) : [];
     const memberEditor = (title, list, editable, path, sub) => panel(title, { sub },
       nameChips(list, editable, (next) => api('PUT', path, { users: next }), dl));
     const members = 'dl-project-members';
@@ -2468,9 +2490,10 @@ async function projectPage({ g, d }) {
       panel(tr('可以申請計畫', 'May ask for plans'), { sub: tr('owner 與 admin 本來就可以；這裡另外讓成員代表專案申請、編輯、結束伺服器與 GPU 的計畫。只能選成員，離開專案就失去。',
         'The owner and admins may anyway; these members may also ask for the project\'s plans of servers and GPUs, and edit and end them. Members only; leaving takes it away.') },
       nameChips(g.planners || [], manager, (next) => api('PUT', `/groups/${g.id}/planners`, { users: next }), members)),
-      admin ? panel('Owner', { sub: tr('owner 可以管理 admin 與存放區', 'The owner manages admins and volumes') }, makeForm({
+      admin || aboveManager ? panel('Owner', { sub: tr('owner 可以管理 admin 與存放區', 'The owner manages admins and volumes') }, makeForm({
         columns: 1,
-        fields: [{ name: 'owner', label: tr('改成', 'Change to'), list: dl, value: g.owner ?? '', placeholder: tr('留空表示沒有 owner', 'Leave empty for no owner') }],
+        fields: [{ name: 'owner', label: tr('改成', 'Change to'), list: dl, value: g.owner ?? '',
+          placeholder: admin ? tr('留空表示沒有 owner', 'Leave empty for no owner') : 'username' }],
         submitText: tr('變更', 'Change'),
         onSubmit: async (v) => {
           await api('PUT', `/groups/${g.id}/owner`, { user: v.owner || null });
@@ -2478,7 +2501,8 @@ async function projectPage({ g, d }) {
           await refresh();
           toast(tr('已變更 owner', 'Owner changed'));
         },
-      })) : h('div')));
+      })) : h('div'),
+      admin ? parentPanel(g, groupsOfTeam) : null));
   }
   if (d || volumes) out.push(projectVolumes({ g, d, volumes, storages, manager }));
   if (usage) out.push(groupUsagePanel(g, t, usage));
@@ -2681,9 +2705,72 @@ function projectMembers({ g, d, t, manager, dl, who }) {
     h('span', null, tr('你被邀請加入這個專案群組。', 'You are invited to this project group.')),
     h('button', { class: 'small primary', type: 'button', onclick: () => acceptInvitation(g.id, groupLabel(g)) }, tr('接受', 'Accept')),
     h('button', { class: 'small', type: 'button', onclick: () => declineInvitation(g.id, groupLabel(g)) }, tr('拒絕', 'Decline'))) : null;
+  // Whoever is in a subgroup is in this group too, on the nodes as well (DESIGN §2.12).
+  const via = (g.all_members || []).filter((x) => !list.includes(x));
+  const viaChips = via.length ? h('div', { class: 'stack' },
+    h('div', { class: 'muted small' }, tr(`經由子群組（${via.length} 人，在子群組裡加減）：`, `Through subgroups (${via.length}; added and taken out there):`)),
+    h('div', { class: 'chips' }, via.map((name) => h('span', { class: 'chip static' }, name)))) : null;
   return panel(tr('成員', 'Members'), {
-    sub: tr(`${n} 人；節點上這個群組的成員。加入要對方接受邀請`, `${n} ${n === 1 ? 'member' : 'members'}; members of this group on the nodes. People join by accepting an invitation`),
-  }, answer, chips, invitedChips, invite, force);
+    sub: via.length
+      ? tr(`${n} 人，加上經由子群組的 ${via.length} 人，都是節點上這個群組的成員。加入要對方接受邀請`,
+        `${n} ${n === 1 ? 'member' : 'members'}, and ${via.length} through subgroups, all of them members of this group on the nodes. People join by accepting an invitation`)
+      : tr(`${n} 人；節點上這個群組的成員。加入要對方接受邀請`, `${n} ${n === 1 ? 'member' : 'members'}; members of this group on the nodes. People join by accepting an invitation`),
+  }, answer, chips, viaChips, invitedChips, invite, force);
+}
+
+/** The subgroups one level down (DESIGN §2.12): their people are in this group too, their own
+ *  volumes only theirs. */
+function projectSubgroups({ g, users }) {
+  const byId = new Map(users.map((u) => [u.id, personLabel(u.username, u.full_name)]));
+  const rows = g.subgroups.map((x) => rowLink(`/groups/${x.id}`,
+    h('td', null, x.display_name ? [link(`/groups/${x.id}`, x.display_name), h('div', { class: 'muted small' }, mono(x.name))] : link(`/groups/${x.id}`, mono(x.name))),
+    h('td', null, x.owner_user_id ? byId.get(x.owner_user_id) ?? `#${x.owner_user_id}` : h('span', { class: 'faint' }, '—')),
+    h('td', null, statusBadge(x), x.visibility === 'private' ? [' ', privateBadge()] : null)));
+  return panel(tr('子群組', 'Subgroups'), {
+    flush: true,
+    sub: tr(`子群組的成員也是「${groupLabel(g)}」的成員，進得去它的存放區；子群組自己的存放區，只有那個子群組的人進得去。`,
+      `Whoever is in a subgroup is in "${groupLabel(g)}" too and gets into its volumes; a subgroup's own volumes are for its own people only.`),
+  }, table([tr('子群組', 'Subgroup'), 'Owner', tr('狀態', 'Status')], rows));
+}
+
+/** Makes a subgroup of `g`: whoever manages `g` may, and it is not reviewed (DESIGN §2.12). */
+function subgroupDialog(g, t) {
+  const fields = GROUP_NAME_FIELDS.map((f) => (f.name === 'visibility' ? { ...f, value: g.visibility } : f));
+  const dlg = formDialog({
+    title: tr(`在「${groupLabel(g)}」底下新增子群組`, `Add a subgroup to "${groupLabel(g)}"`),
+    intro: tr(`子群組的成員也會是「${groupLabel(g)}」的成員：節點上「${g.name}」會列出他們，「${groupLabel(g)}」的存放區他們進得去。子群組自己的存放區，只有子群組的成員進得去，其他子群組的人進不去。你會成為它的 owner 和第一個成員；「${groupLabel(g)}」的 owner 與 admin 也能管理它。不用審核。`,
+      `Whoever is in the subgroup is in "${groupLabel(g)}" too: on the nodes "${g.name}" lists them, and they get into the volumes of "${groupLabel(g)}". The subgroup's own volumes are for its members only; other subgroups do not get in. You become its owner and first member; the owner and admins of "${groupLabel(g)}" manage it as well. It is not reviewed.`),
+    fields: [...fields, descriptionField()], columns: 1, submitText: tr('建立', 'Create'),
+    onSubmit: async (v) => {
+      checkGroupId(v.name);
+      const made = await api('POST', `/teams/${t.id}/groups`, { name: v.name, display_name: v.display_name, visibility: v.visibility,
+        description: v.description || '', parent: g.id });
+      await loadMe();
+      toast(tr(`已建立子群組 ${made.name}`, `Created the subgroup ${made.name}`));
+      go(`/groups/${made.id}`);
+    },
+  });
+  autoId(dlg.querySelector('form'));
+}
+
+/** Team admins put a project group below another one, or at the top (DESIGN §2.12). */
+function parentPanel(g, groups) {
+  const options = [['', tr('（最上層，不是子群組）', '(top level, not a subgroup)')],
+    ...groups.filter((x) => x.kind === 'normal' && x.id !== g.id && x.status === 'active').map((x) => [String(x.id), `${groupLabel(x)}（${x.name}）`])];
+  return panel(tr('上層群組', 'Group above'), {
+    sub: tr('放到別的專案群組底下，成員就也算那個群組的成員。會讓某個存放區走不到時不能移。',
+      'Below another project group, its members count as members of that one too. Refused while a volume would become unreachable.'),
+  }, makeForm({
+    columns: 1,
+    fields: [{ name: 'parent', label: tr('改成', 'Change to'), type: 'select', value: g.parent_id ? String(g.parent_id) : '', options }],
+    submitText: tr('變更', 'Change'),
+    onSubmit: async (v) => {
+      await api('PUT', `/groups/${g.id}/parent`, { parent: v.parent ? Number(v.parent) : null });
+      await loadMe();
+      await refresh();
+      toast(tr('已變更上層群組', 'Group above changed'));
+    },
+  }));
 }
 
 /** The volumes: a draft's planned ones, a group's real ones; the same way to add one. */
@@ -2863,10 +2950,14 @@ function levelPanel({ t, storage, parent, groups, templates, canCreate }) {
   const nowhere = !!m && (storage.id !== m.storage.id || (parent ? parent.id : null) === (m.parent_id ?? null)
     || (parent && (parent.id === m.id || parent.path.startsWith(`${m.path}/`))));
   // Below a volume that lets nobody else in, a project's volume could never be reached,
-  // unless it is of the same project (DESIGN §10.2). A user group may be one of its
-  // members': the server says.
+  // unless it is of the same project or one of its subgroups (DESIGN §10.2, §2.12). A user
+  // group may be one of its members': the server says.
+  const within = (x, top) => {
+    for (let n = 0; x && n < 32; x = groups.find((y) => y.id === x.parent_id), n++) if (x.id === top) return true;
+    return false;
+  };
   const closed = !!(want && parent && parent.other_mode === 'none'
-    && (want.draft || (want.group && want.group.kind !== 'user' && want.group.id !== parent.group_id)));
+    && (want.draft || (want.group && want.group.kind !== 'user' && !within(want.group, parent.group_id))));
   const create = m ? (canCreate && !closed && !nowhere ? h('button', { class: 'primary', type: 'button', onclick: () => moveVolumeDialog(m, { storage, parent }) }, tr('移到這裡', 'Move here')) : null)
     : canCreate && !closed ? h('button', { class: 'primary', type: 'button', onclick: () => {
     const place = { storage, volume: parent };
