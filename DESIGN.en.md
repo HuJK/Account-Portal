@@ -553,7 +553,12 @@ AITech/Project0001/Antispoof/      antispoof        others: none; members = its 
 - **Volumes**: below a volume of the group above with others: none, a subgroup's volume may go (§10.2, "must be reachable").
   - The subgroup's members are members of the group above, so they reach it; the subgroup's volume itself lets in its own members only.
   - In the web pages, the other subgroups see its name and cannot open it, as `ls` on the NAS shows (§10.9).
-- **Moving**: team admins put a group below another project group, or back at the top. Refused while a volume would become unreachable, for example while a subgroup's volume still sits below a private volume of the group it was below.
+- **Going below another group takes both sides**: the owner of this group, and an owner or admin of the group above; a team admin alone will do.
+  - On this group's side an admin is not enough: once below, the managers above do what its owner does, which is not an admin's to give away.
+  - In the web pages: "Add an existing group" on the page of the group above, or "Group above" on the group's own page.
+  - Once below, its members count as members of the group above without being asked; their running personal containers restart in 5 minutes, as when added directly.
+- **Leaving takes either side**: the owner of this group, or an owner or admin of the group above (who do what its owners do anyway), as leaving a group needs nobody's yes. It goes back to the top level, and its members' containers restart at once.
+- **Refused while a volume would become unreachable**, on going below another group and on leaving: for example while a subgroup's volume still sits below a private volume of the group it was below.
 - **Deleting**: a group with subgroups is not deleted; delete or move its subgroups first. Once a subgroup is deleted, its members no longer count for the groups above through it.
 - **Group limit**: `max_groups_per_user` (§10.5) counts groups after expansion. Joining a subgroup joins the groups above it as well, and those count.
 - **Nodes and kernel module unchanged**:
@@ -565,7 +570,8 @@ AITech/Project0001/Antispoof/      antispoof        others: none; members = its 
 
 ```
 POST   /teams/{team}/groups   {…, parent}        # parent: id of the group above, making a subgroup; visibility defaults to the parent's
-PUT    /groups/{g}/parent     {parent: id|null}  # team admins: below another project group, or null for the top
+PUT    /groups/{g}/parent     {parent: id|null}  # below another project group: the owner of this group and an owner or admin
+                                                 # of the new group above; null for the top: either side; team admins either way
 PUT    /groups/{g}/owner      {user}             # of a subgroup: also the owner and admins of the group above; not null
 GET    /groups/{g}                               # adds parent_id, parent (when visible), subgroups (the visible ones),
                                                  # all_members (its own and its subgroups'); every group in lists has parent_id
@@ -596,7 +602,8 @@ levels below within their scope.
 | Manage a group's admins list | ✅ | ✅ | ✅ | ✅ | | |
 | Invite members, take invitations back, take members out (§2.9, v0.38) | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | Make subgroups, hand a subgroup to another owner (§2.12, v0.42); then do for subgroups what owners do | ✅ | ✅ | ✅ | ✅ | ✅ | |
-| Put a group below another project group, or back at the top (§2.12) | ✅ | ✅ | ✅ | | | |
+| Put a group below another project group (§2.12) | ✅ | ✅ | ✅ | ✅ (both sides: the owner of this group, and an owner or admin of the new group above) | the new group above's side | |
+| Take a subgroup back to the top (§2.12) | ✅ | ✅ | ✅ | ✅ (of the subgroup or of the group above) | ✅ (of the group above) | |
 | Add members without asking them (`groups.add_members`) | ✅ | ✅ | ✅ | | | |
 | Accept or decline an invitation to a project group | | | | | | ✅ |
 | Manage the group's volumes: create, change access, archive, restore (§10.6) | ✅ | ✅ | ✅ | ✅ | ✅ | |
@@ -698,7 +705,7 @@ GET/POST/PATCH/DELETE /teams/{team}/groups       # user groups reject DELETE / g
                                                  # kind: user | everyone | normal
                                                  # name = the id (group name on the machines, ^[a-z_][a-z0-9_-]{0,31}$); display_name = free text with capitals, spaces, dots, CJK; the owner may change it
 PUT    /groups/{g}/members  /groups/{g}/admins  /groups/{g}/owner   # 422 for user groups and team-everyone (v0.32)
-PUT    /groups/{g}/parent                        # {parent: id|null}: the group above a subgroup (v0.42, §2.12); team admins
+PUT    /groups/{g}/parent                        # {parent: id|null}: the group above a subgroup (v0.42, §2.12); going below takes both sides, leaving either
                                                  # adding members takes groups.add_members; others invite (v0.38, §2.9)
 GET/POST/PATCH/DELETE /resources                 # assignment checks the scope chain
 # endpoints for storages, volumes and templates: see §10.6

@@ -5715,9 +5715,25 @@ async fn subgroups() {
         .await
         .is(422);
 
-    // moving groups: team admins; never below itself; not while a volume would be cut off
+    // going below a group takes both sides: the group's owner and a manager of the group
+    // above; an admin of the group is not enough, as the managers above get to own it
     let parent = |id: i64| format!("{}/parent", group(id));
-    t.put(&parent(other), &alice_s, json!({ "parent": anti })).await.is(403);
+    let dans = t
+        .post(&groups, &t.root, json!({ "name": "dans", "owner": "dan" }))
+        .await
+        .ok()
+        .id();
+    t.put(&format!("{}/admins", group(dans)), &dan_s, json!({ "users": ["erin"] }))
+        .await
+        .ok();
+    t.put(&parent(dans), &dan_s, json!({ "parent": anti })).await.is(403);
+    t.put(&parent(dans), &erin_s, json!({ "parent": anti })).await.is(403);
+    let r = t.put(&parent(other), &alice_s, json!({ "parent": anti })).await.ok();
+    assert_eq!(r.body["parent"]["name"], "antispoof");
+    // leaving takes either side: the managers above count as its owners
+    let r = t.put(&parent(other), &erin_s, json!({ "parent": null })).await.ok();
+    assert_eq!(r.body["parent_id"], Value::Null);
+    // never below itself; not while a volume would be cut off
     t.put(&parent(anti), &t.root, json!({ "parent": data })).await.is(422);
     let r = t.put(&parent(data), &t.root, json!({ "parent": null })).await.is(409);
     assert!(r.body["error"]

@@ -2470,17 +2470,28 @@ async function projectPage({ g, d }) {
   ];
   if (d) out.push(...draftNotices(d));
   const actions = d ? draftActions(d, t) : groupActions(g, t, admin);
+  // The groups that may go below or above this one (DESIGN §2.12): the server decides, this
+  // only keeps the lists short. Going below a group takes its owner and a manager above.
+  const others = g && g.kind === 'normal' && manager
+    ? (await api('GET', `/teams/${t.id}/groups${admin ? '' : '?mine=1'}`).catch(() => [])).filter((x) => x.kind === 'normal' && x.status === 'active' && x.id !== g.id)
+    : [];
+  const above = new Set();
+  for (let x = g; x && x.parent_id && !above.has(x.parent_id); x = others.find((y) => y.id === x.parent_id)) above.add(x.parent_id);
+  const joinable = others.filter((x) => x.parent_id !== g.id && !above.has(x.id) && (admin || me.owner_of.includes(x.id)));
   if (g && g.kind === 'normal' && manager && g.status === 'active') {
+    if (joinable.length) actions.unshift(h('button', { type: 'button', onclick: () => joinDialog(g, joinable) }, tr('加入現有群組', 'Add an existing group')));
     actions.unshift(h('button', { type: 'button', onclick: () => subgroupDialog(g, t) }, tr('新增子群組', 'Add subgroup')));
   }
   if (actions.length) out.push(h('div', { class: 'row' }, ...actions));
   out.push(h('div', { class: 'grid2' }, projectSettings({ g, d, t, admin, owner, who }), projectMembers({ g, d, t, manager, dl, who })));
   // Who manages a special group nobody changes (DESIGN §2.4).
-  if (g && g.kind === 'normal' && (g.subgroups || []).length) out.push(projectSubgroups({ g, users }));
+  if (g && g.kind === 'normal' && (g.subgroups || []).length) out.push(projectSubgroups({ g, users, manager }));
   if (g && g.kind === 'normal') {
     // A subgroup's owner is given by whoever manages the group above it (DESIGN §2.12).
     const aboveManager = !!g.parent_id && (me.owner_of.includes(g.parent_id) || me.admin_of.includes(g.parent_id));
-    const groupsOfTeam = admin ? await api('GET', `/teams/${t.id}/groups`).catch(() => []) : [];
+    // Where it may go: below a group one manages, or a team admin anywhere; its own subgroups
+    // never. The group above now stays on the list, so the form shows it.
+    const places = others.filter((x) => x.parent_id !== g.id && (admin || x.id === g.parent_id || me.owner_of.includes(x.id) || me.admin_of.includes(x.id)));
     const memberEditor = (title, list, editable, path, sub) => panel(title, { sub },
       nameChips(list, editable, (next) => api('PUT', path, { users: next }), dl));
     const members = 'dl-project-members';
@@ -2502,7 +2513,7 @@ async function projectPage({ g, d }) {
           toast(tr('已變更 owner', 'Owner changed'));
         },
       })) : h('div'),
-      admin ? parentPanel(g, groupsOfTeam) : null));
+      owner && (admin || g.parent_id || places.length) ? parentPanel(g, places) : null));
   }
   if (d || volumes) out.push(projectVolumes({ g, d, volumes, storages, manager }));
   if (usage) out.push(groupUsagePanel(g, t, usage));
@@ -2720,17 +2731,43 @@ function projectMembers({ g, d, t, manager, dl, who }) {
 
 /** The subgroups one level down (DESIGN §2.12): their people are in this group too, their own
  *  volumes only theirs. */
-function projectSubgroups({ g, users }) {
+function projectSubgroups({ g, users, manager }) {
   const byId = new Map(users.map((u) => [u.id, personLabel(u.username, u.full_name)]));
+  // Leaving takes either side: whoever manages this group takes a subgroup out.
+  const takeOut = (x) => confirmAction({
+    title: tr(`把「${groupLabel(x)}」移出「${groupLabel(g)}」？`, `Take "${groupLabel(x)}" out of "${groupLabel(g)}"?`), confirmText: tr('移出', 'Take out'),
+    message: tr(`它會回到最上層，成員不再經由它算「${groupLabel(g)}」的成員，運行中的個人容器會立刻重啟。它還有存放區在「${groupLabel(g)}」的私密存放區底下時不能移出。`,
+      `It goes back to the top level; its members no longer count as members of "${groupLabel(g)}" through it, and their running personal containers restart at once. Refused while it has volumes below a private volume of "${groupLabel(g)}".`),
+    onConfirm: () => act(async () => { await api('PUT', `/groups/${x.id}/parent`, { parent: null }); await loadMe(); }, tr(`已移出 ${x.name}`, `Took ${x.name} out`)),
+  });
   const rows = g.subgroups.map((x) => rowLink(`/groups/${x.id}`,
     h('td', null, x.display_name ? [link(`/groups/${x.id}`, x.display_name), h('div', { class: 'muted small' }, mono(x.name))] : link(`/groups/${x.id}`, mono(x.name))),
     h('td', null, x.owner_user_id ? byId.get(x.owner_user_id) ?? `#${x.owner_user_id}` : h('span', { class: 'faint' }, '—')),
-    h('td', null, statusBadge(x), x.visibility === 'private' ? [' ', privateBadge()] : null)));
+    h('td', null, statusBadge(x), x.visibility === 'private' ? [' ', privateBadge()] : null),
+    h('td', { class: 'actions' }, manager ? h('button', { class: 'small ghost', type: 'button', onclick: (ev) => { ev.stopPropagation(); takeOut(x); } }, tr('移出', 'Take out')) : null)));
   return panel(tr('子群組', 'Subgroups'), {
     flush: true,
     sub: tr(`子群組的成員也是「${groupLabel(g)}」的成員，進得去它的存放區；子群組自己的存放區，只有那個子群組的人進得去。`,
       `Whoever is in a subgroup is in "${groupLabel(g)}" too and gets into its volumes; a subgroup's own volumes are for its own people only.`),
-  }, table([tr('子群組', 'Subgroup'), 'Owner', tr('狀態', 'Status')], rows));
+  }, table([tr('子群組', 'Subgroup'), 'Owner', tr('狀態', 'Status'), ''], rows));
+}
+
+/** Puts an existing group below `g`: one the asker owns, as going below takes both sides. */
+function joinDialog(g, groups) {
+  formDialog({
+    title: tr(`把現有群組加到「${groupLabel(g)}」底下`, `Put an existing group below "${groupLabel(g)}"`),
+    intro: tr(`要兩邊都有權限：那個群組的 owner，加上「${groupLabel(g)}」的 owner 或 admin。加入後，它的成員也是「${groupLabel(g)}」的成員，不用另外同意，運行中的個人容器和直接加入一樣 5 分鐘後重啟；「${groupLabel(g)}」的 owner 與 admin 對它有 owner 的權限。`,
+      `It takes both sides: the owner of that group, and an owner or admin of "${groupLabel(g)}". Once below, its members are members of "${groupLabel(g)}" too without being asked, and their running personal containers restart in 5 minutes as when added directly; the owner and admins of "${groupLabel(g)}" do for it what its owner does.`),
+    columns: 1, submitText: tr('加入', 'Add'),
+    fields: [{ name: 'group', label: tr('群組', 'Group'), type: 'select', wide: true,
+      options: groups.map((x) => [String(x.id), `${groupLabel(x)}（${x.name}）${x.parent_id ? tr('，現在在別的群組底下', ', now below another group') : ''}`]) }],
+    onSubmit: async (v) => {
+      await api('PUT', `/groups/${v.group}/parent`, { parent: g.id });
+      await loadMe();
+      await refresh();
+      toast(tr('已加到底下', 'Put below'));
+    },
+  });
 }
 
 /** Makes a subgroup of `g`: whoever manages `g` may, and it is not reviewed (DESIGN §2.12). */
@@ -2753,13 +2790,14 @@ function subgroupDialog(g, t) {
   autoId(dlg.querySelector('form'));
 }
 
-/** Team admins put a project group below another one, or at the top (DESIGN §2.12). */
+/** Its owner puts a project group below one they manage, or at the top; team admins below any
+ *  (DESIGN §2.12). */
 function parentPanel(g, groups) {
   const options = [['', tr('（最上層，不是子群組）', '(top level, not a subgroup)')],
     ...groups.filter((x) => x.kind === 'normal' && x.id !== g.id && x.status === 'active').map((x) => [String(x.id), `${groupLabel(x)}（${x.name}）`])];
   return panel(tr('上層群組', 'Group above'), {
-    sub: tr('放到別的專案群組底下，成員就也算那個群組的成員。會讓某個存放區走不到時不能移。',
-      'Below another project group, its members count as members of that one too. Refused while a volume would become unreachable.'),
+    sub: tr('放到別的專案群組底下，成員就也算那個群組的成員。要兩邊都有權限：這個群組的 owner，加上那個群組的 owner 或 admin；移回最上層只要一邊。會讓某個存放區走不到時不能移。',
+      'Below another project group, its members count as members of that one too. It takes both sides: the owner of this group, and an owner or admin of that one; back to the top takes either. Refused while a volume would become unreachable.'),
   }, makeForm({
     columns: 1,
     fields: [{ name: 'parent', label: tr('改成', 'Change to'), type: 'select', value: g.parent_id ? String(g.parent_id) : '', options }],

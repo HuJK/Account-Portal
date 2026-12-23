@@ -500,7 +500,12 @@ AITech/Project0001/Antispoof/      antispoof        其他人：無；成員 = �
 - **存放區**：上層群組的「其他人：無」存放區底下，可以放子群組的存放區（§10.2「必須走得到」）。
   - 子群組的成員都是上層的成員，所以走得到；子群組的存放區本身，只有子群組的成員進得去。
   - 網頁上，其他子群組的人只看得到名稱、點不進去，和在 NAS 上 `ls` 的結果一樣（§10.9）。
-- **搬動**：team admin 可以把群組放到別的專案群組底下，或移回最上層。會讓某個存放區走不到時拒絕，例如子群組的存放區還在原本上層的私密存放區底下。
+- **掛到別的群組底下要兩邊都有權限**：這個群組的 owner，加上上層群組的 owner 或 admin；team admin 一個人就可以。
+  - 這個群組那一邊要 owner、admin 不夠：掛上去之後，上層的管理者會取得它的 owner 權限，admin 不能替 owner 做這個決定。
+  - 網頁上，在上層群組頁按「加入現有群組」，或在群組自己的頁面改「上層群組」。
+  - 掛上去之後，它的成員不用另外同意就算上層的成員；運行中的個人容器和直接加入一樣，5 分鐘後重啟。
+- **移出只要一邊**：這個群組的 owner，或上層群組的 owner、admin（他們本來就對它有 owner 的權限），和離開群組不需要同意一樣。移出後它回到最上層，成員的容器立刻重啟。
+- **會讓存放區走不到時拒絕**：掛到別處或移出時都檢查，例如子群組的存放區還在原本上層的私密存放區底下。
 - **刪除**：還有子群組的群組不能刪，要先刪掉或移走子群組。子群組刪掉後，它的成員不再經由它算上層的成員。
 - **群組數上限**：`max_groups_per_user`（§10.5）算的是展開後的群組數。加入子群組等於同時加入它的上層，一起算。
 - **節點與核心模組不用改**：
@@ -512,7 +517,8 @@ AITech/Project0001/Antispoof/      antispoof        其他人：無；成員 = �
 
 ```
 POST   /teams/{team}/groups   {…, parent}        # parent：上層群組的 id，開子群組；沒給 visibility 時照上層
-PUT    /groups/{g}/parent     {parent: id|null}  # team admin：放到別的專案群組底下，或 null 回到最上層
+PUT    /groups/{g}/parent     {parent: id|null}  # 放到別的專案群組底下：這個群組的 owner 加上新上層的 owner 或 admin；
+                                                 # null 回到最上層：任一邊；team admin 都可以
 PUT    /groups/{g}/owner      {user}             # 子群組：上層群組的 owner 與 admin 也可以，不能給 null
 GET    /groups/{g}                               # 多了 parent_id、parent（看得到時）、subgroups（看得到的）、
                                                  # all_members（自己的成員加上子群組的成員）；清單裡的每個群組都有 parent_id
@@ -542,7 +548,8 @@ CREATE VIEW group_members_all (group_id, user_id) AS …  -- 自己的成員加�
 | 管理 group admins 名單 | ✅ | ✅ | ✅ | ✅ | | |
 | 邀請成員、撤回邀請、移出成員（§2.9，v0.38） | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | 開子群組、把子群組交給別人當 owner（§2.12，v0.42）；之後對子群組有 owner 的權限 | ✅ | ✅ | ✅ | ✅ | ✅ | |
-| 把群組放到別的專案群組底下或移回最上層（§2.12） | ✅ | ✅ | ✅ | | | |
+| 把群組放到別的專案群組底下（§2.12） | ✅ | ✅ | ✅ | ✅（要兩邊：這個群組的 owner，加上新上層的 owner 或 admin） | 新上層那一邊 | |
+| 把子群組移回最上層（§2.12） | ✅ | ✅ | ✅ | ✅（子群組或上層的 owner） | ✅（上層的 admin） | |
 | 不經同意直接加入成員（`groups.add_members`） | ✅ | ✅ | ✅ | | | |
 | 接受或拒絕加入專案群組的邀請 | | | | | | ✅ |
 | 管理 group 的存放區：建立、改權限、封存、解除封存（§10.6） | ✅ | ✅ | ✅ | ✅ | ✅ | |
@@ -631,7 +638,7 @@ GET/POST/PATCH/DELETE /teams/{team}/groups       # user group 拒絕 DELETE/改 
                                                  # kind：user | everyone | normal
                                                  # name = id（節點上的群組名稱，^[a-z_][a-z0-9_-]{0,31}$）；display_name = 名稱，可有大寫、空白、. 與中文，owner 也能改
 PUT    /groups/{g}/members  /groups/{g}/admins  /groups/{g}/owner   # user group 與 team-everyone 一律 422（v0.32）
-PUT    /groups/{g}/parent                        # {parent: id|null}：子群組的上層（v0.42，§2.12）；team admin
+PUT    /groups/{g}/parent                        # {parent: id|null}：子群組的上層（v0.42，§2.12）；掛上去要兩邊都有權限，移出任一邊
                                                  # members 加人要 groups.add_members，其他人用邀請（v0.38，§2.9）
 GET/POST/PATCH/DELETE /resources                 # 指派時檢查範圍鏈
 # storage、存放區、模板的端點見 §10.6

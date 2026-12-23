@@ -334,13 +334,18 @@ impl GroupService {
         }
     }
 
-    /// Puts a project group below another one, or (`None`) at the top (DESIGN §2.12): for
-    /// whoever manages the team's groups. Refused when it would end up below itself, or when a
-    /// volume would become unreachable because its group's members are no longer in the
-    /// group of the volume above.
+    /// Puts a project group below another one, or (`None`) at the top (DESIGN §2.12). Going
+    /// below a group takes both sides: the group's owner, since the managers above will do what
+    /// its owner does, and whoever manages the group above (checked in [`Self::check_parent`]),
+    /// which gets its members. Leaving takes either side, and the managers above already count
+    /// as its owners. Whoever manages the team's groups does either alone. Refused when it would
+    /// end up below itself, or when a volume would become unreachable because its group's
+    /// members are no longer in the group of the volume above.
     pub fn set_parent(cx: &mut Cx<'_>, actor: &Actor, id: GroupId, parent: Option<GroupId>) -> Result<GroupDetail> {
         let (group, team, scope) = Self::load(cx, id)?;
-        authorize(actor, Action::ManageGroups(scope))?;
+        if authorize(actor, Action::ManageGroups(scope)).is_err() {
+            authorize(actor, Action::EditGroupAdmins { scope, group: id })?;
+        }
         Self::check_not_special(&group)?;
         if group.parent == parent {
             return Self::get(cx, actor, id);
