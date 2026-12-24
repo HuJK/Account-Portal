@@ -235,6 +235,9 @@ dialog {
 }
 dialog::backdrop { background: rgb(10 15 12 / 45%); }
 dialog.wide { width: min(760px, calc(100vw - 32px)); }
+/* Dialogs open with showModal(). One left open but no longer modal (seen in Chrome on prod; the
+   cause is not known) would sit below the page's foot: it stays on screen instead. */
+dialog[open]:not(:modal) { position: fixed; inset: 0; margin: auto; z-index: 40; }
 
 /* The "?" beside "Create project": the team's notes on projects. */
 button.help {

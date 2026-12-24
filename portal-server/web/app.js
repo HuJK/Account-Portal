@@ -563,6 +563,9 @@ const dropHashQuery = () => history.replaceState(null, '', '#' + currentPath());
  *  new one is built, so nothing flashes and the page keeps its height. */
 async function render(inPlace = false) {
   const mine = ++seq;
+  // Every dialog is modal while it is open; one that is not any more (seen in Chrome on prod; the
+  // cause is not known) was left behind by an earlier page and goes.
+  for (const d of document.querySelectorAll('dialog')) if (!d.matches(':modal')) d.remove();
   const reg = /^\/register\/(\d+)$/.exec(currentPath());
   if (reg) {
     if (!me) await loadMe().catch(() => null);
