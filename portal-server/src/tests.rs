@@ -8799,7 +8799,11 @@ async fn closed_volumes_are_not_looked_into() {
         .id();
     let groups = format!("/api/v1/teams/{team}/groups");
     let secret = t
-        .post(&groups, &alice_s, json!({ "name": "secret", "visibility": "private" }))
+        .post(
+            &groups,
+            &alice_s,
+            json!({ "name": "secret", "display_name": "Hush", "visibility": "private" }),
+        )
         .await
         .ok()
         .id();
@@ -8839,6 +8843,16 @@ async fn closed_volumes_are_not_looked_into() {
     assert_eq!(row(&top, "Pub")["enters"], true);
     let found = t.get(&format!("{root}?q=inner"), &carol_s).await.ok().body;
     assert_eq!(found["total"], 0);
+    // nor which project it is, when the project is private (DESIGN §2.9), not even by searching
+    let s = row(&top, "Secret");
+    assert_eq!(
+        (&s["group_hidden"], &s["group"], &s["group_label"], &s["group_id"]),
+        (&json!(true), &Value::Null, &Value::Null, &Value::Null)
+    );
+    let p = row(&top, "Pub");
+    assert_eq!((&p["group_hidden"], &p["group_label"]), (&json!(false), &json!("open")));
+    assert_eq!(t.get(&format!("{root}?q=hush"), &carol_s).await.ok().body["total"], 0);
+    assert_eq!(t.get(&format!("{root}?q=open"), &carol_s).await.ok().body["total"], 1);
     t.get(&format!("/api/v1/volumes/{sec}"), &carol_s).await.is(403);
     t.get(&format!("{root}?parent={sec}"), &carol_s).await.is(403);
     t.get(&format!("/api/v1/volumes/{sec}/jobs"), &carol_s).await.is(403);
@@ -8858,6 +8872,8 @@ async fn closed_volumes_are_not_looked_into() {
             (json!(true), json!(1))
         );
         assert_eq!(t.get(&format!("{root}?q=inner"), who).await.ok().body["total"], 1);
+        assert_eq!(t.get(&format!("{root}?q=hush"), who).await.ok().body["total"], 2);
+        assert_eq!(row(&top, "Secret")["group_label"], "Hush");
         t.get(&format!("/api/v1/volumes/{inner}"), who).await.ok();
         t.get(&format!("{root}?parent={sec}"), who).await.ok();
     }

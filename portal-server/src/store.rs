@@ -1919,12 +1919,22 @@ impl Store for SqliteStore<'_> {
             wher.push("v.child_policy <> 'managers' AND v.child_owner = 'project'".into());
         }
         if let Some(text) = &q.text {
-            wher.push(
-                "(v.name LIKE ?1 ESCAPE '\\' OR v.path LIKE ?1 ESCAPE '\\' OR g.name LIKE ?1 ESCAPE '\\' \
-                 OR g.display_name LIKE ?1 ESCAPE '\\')"
-                    .replace("?1", &format!("?{}", args.len() + 1)),
-            );
+            // A private group the asker may not see is not found by its names.
+            let seen = match &q.named {
+                Some(_) => "(g.visibility <> 'private' OR g.id IN (SELECT value FROM json_each(?{named})))",
+                None => "1",
+            };
+            let (text_at, named) = (args.len() + 1, args.len() + 2);
+            let seen = seen.replace("{named}", &named.to_string());
+            wher.push(format!(
+                "(v.name LIKE ?{text_at} ESCAPE '\\' OR v.path LIKE ?{text_at} ESCAPE '\\' \
+                 OR ({seen} AND (g.name LIKE ?{text_at} ESCAPE '\\' OR g.display_name LIKE ?{text_at} ESCAPE '\\')))"
+            ));
             args.push(Value::Text(format!("%{}%", like(text))));
+            if let Some(named) = &q.named {
+                let ids: Vec<i64> = named.iter().map(|g| g.0).collect();
+                args.push(Value::Text(serde_json::to_string(&ids).unwrap_or_default()));
+            }
         }
         if let Some(groups) = &q.groups {
             wher.push("v.group_id IN (SELECT value FROM json_each(?))".into());

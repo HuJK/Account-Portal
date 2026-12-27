@@ -3011,7 +3011,7 @@ function levelPanel({ t, storage, parent, groups, templates, canCreate }) {
       const open = v.enters !== false;
       return (open ? (...cells) => rowLink(`/volumes/${v.id}`, ...cells) : closedRow)(
         h('td', null, open ? link(`/volumes/${v.id}`, name) : closedName(name), v.archived_at ? [' ', badge(tr('已封存', 'archived'), 'danger')] : null),
-        h('td', null, v.group_label || '—'),
+        h('td', null, v.group_hidden ? h('span', { class: 'muted' }, tr('其他專案', 'Other project')) : v.group_label || '—'),
         h('td', null, v.archived_at ? '—' : badge(ACCESS_BADGE[v.access][0], ACCESS_BADGE[v.access][1])),
         h('td', { class: 'num' }, v.child_count || ''),
         h('td', { class: 'actions' }, open ? star(v) : null));

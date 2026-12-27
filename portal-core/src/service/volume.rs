@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use portal_types::jobs::JobKind;
+use portal_types::storage::Visibility;
 use serde_json::json;
 
 use crate::authz::{authorize, Action, Actor, TeamScope};
@@ -475,6 +476,9 @@ pub struct Listed {
     /// Live volumes directly below it; 0 for one they may not look inside.
     pub children: u64,
     pub pinned: bool,
+    /// Its group is a private one they may not see (DESIGN §2.9): `group` is left out and
+    /// it reads "another project".
+    pub group_hidden: bool,
 }
 
 /// One row of the overview: a volume of a group the person is in, or one they pinned.
@@ -1414,10 +1418,12 @@ impl VolumeService {
             .collect();
         groups.sort();
         groups.dedup();
+        let sees_all = GroupService::sees_all(actor, scope);
         let (rows, total) = cx.store.volume_page(&VolumeQuery {
             storage: storage.id,
             place,
             text: text.map(str::to_string),
+            named: (!sees_all).then(|| groups.clone()),
             groups: ask.mine.then_some(groups),
             open: ask.open,
             archived: ask.archived,
@@ -1434,12 +1440,16 @@ impl VolumeService {
             .into_iter()
             .map(|r| {
                 let enters = inside.enters(&r.volume);
+                let group_hidden = r.group.as_ref().is_some_and(|g| {
+                    !GroupService::may_see(actor, sees_all, g.id, g.visibility == Visibility::Private)
+                });
                 Listed {
                     access: mine.access(&r.volume, r.group.as_ref()),
                     enters,
                     pinned: pins.contains(&r.volume.id),
                     children: if enters { r.children } else { 0 },
-                    group: r.group,
+                    group: if group_hidden { None } else { r.group },
+                    group_hidden,
                     volume: r.volume,
                 }
             })
@@ -1480,6 +1490,7 @@ impl VolumeService {
             pinned,
             children,
             group,
+            group_hidden: false,
             volume,
         };
         Ok((listed, storage, above))
@@ -1550,6 +1561,7 @@ impl VolumeService {
                     pinned: pins.contains(&volume.id),
                     children: 0,
                     group,
+                    group_hidden: false,
                     volume,
                 },
             });

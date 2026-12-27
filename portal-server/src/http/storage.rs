@@ -335,6 +335,11 @@ fn listed(l: &Listed) -> Value {
     } else {
         g.display_name.as_str()
     }));
+    if l.group_hidden {
+        // A private group they may not see (DESIGN §2.9): not even which one.
+        v["group_id"] = Value::Null;
+    }
+    v["group_hidden"] = json!(l.group_hidden);
     v["access"] = json!(views::access(l.access));
     v["enters"] = json!(l.enters);
     v["child_count"] = json!(l.children);

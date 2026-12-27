@@ -41,6 +41,9 @@ pub struct VolumeQuery {
     pub place: VolumePlace,
     /// Name, path or group contains this, whatever the case.
     pub text: Option<String>,
+    /// The text matches a private group's names only for these groups, the ones the asker
+    /// may see; `None`: any group's.
+    pub named: Option<Vec<GroupId>>,
     /// Only volumes of these groups.
     pub groups: Option<Vec<GroupId>>,
     /// Only places a project's volume can be created in by more than its managers.
