@@ -277,14 +277,26 @@ function slugify(text) {
   return s.slice(0, 32).replace(/-+$/, '');
 }
 
-/** The id field follows the display name as it is typed, until somebody types into the id. */
+/** A private project's id, which says nothing on the machines (DESIGN §2.9): proj- and 8 random letters or digits. */
+function privateId() {
+  const abc = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  return 'proj-' + Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => abc[b % abc.length]).join('');
+}
+
+/** The id field follows the display name as it is typed, or is a private id while the visibility is
+ * private, until somebody types into the id. */
 function autoId(form) {
   const shown = form.elements.display_name;
   const id = form.elements.name;
+  const vis = form.elements.visibility;
   if (!shown || !id) return;
   let manual = id.value !== '';
+  const hidden = privateId();
+  const fill = () => { if (!manual) id.value = vis && vis.value === 'private' ? hidden : slugify(shown.value); };
   id.addEventListener('input', () => { manual = id.value !== ''; });
-  shown.addEventListener('input', () => { if (!manual) id.value = slugify(shown.value); });
+  shown.addEventListener('input', fill);
+  if (vis) vis.addEventListener('input', fill);
+  fill();
 }
 
 function checkGroupId(id) {
@@ -321,9 +333,11 @@ const descriptionField = (value = '') => ({ name: 'description', label: tr('用�
   placeholder: tr('例：Taiwanese ASR 的訓練資料與模型', 'e.g. training data and models for Taiwanese ASR') });
 const quotaField = (bytes, hint) => ({ name: 'quota', label: tr('容量上限（0 = 不限）', 'Quota (0 = no limit)'),
   value: bytes == null ? `${DEFAULT_QUOTA_GB} GB` : bytes === 0 ? '0' : sizeInput(bytes), placeholder: '1024 GB', hint });
+const ID_HINT = tr('節點上的群組名稱，誰都看得到（getent group）；私密專案預設填 proj- 加亂碼',
+  'The group name on the machines, which anyone there can see (getent group); a private project gets proj- and random letters');
 const GROUP_NAME_FIELDS = [
   { name: 'display_name', label: tr('名稱', 'Name'), required: true, wide: true },
-  { name: 'name', label: 'id', required: true, wide: true },
+  { name: 'name', label: 'id', required: true, wide: true, hint: ID_HINT },
   { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: 'private', options: VIS_OPTIONS, wide: true },
 ];
 
@@ -3424,7 +3438,7 @@ function createVolumeDialog({ t, places, groups, templates, group, name, onCreat
     places.length > 1 ? { name: 'place', label: tr('位置', 'Where'), type: 'select', wide: true, value: 0, options: places.map((x, i) => [i, placeLabel(x)]) } : null,
     { name: 'group', label: tr('專案群組', 'Project group'), type: 'select', wide: true, value: defaultGroup(places[0]), options: groupOptions },
     { name: 'g_display', label: tr('新專案群組的名稱', 'Name of the new project group'), wide: true },
-    { name: 'g_id', label: tr('新專案群組的 id', 'Id of the new project group'), wide: true },
+    { name: 'g_id', label: tr('新專案群組的 id', 'Id of the new project group'), wide: true, hint: ID_HINT },
     { name: 'g_vis', label: tr('可見度', 'Visibility'), type: 'select', value: 'private', options: VIS_OPTIONS, wide: true },
     { name: 'name', label: tr('存放區名稱', 'Volume name'), required: true, wide: true },
     { name: 'template', label: tr('模板', 'Template'), type: 'select', wide: true, value: defaultTemplate(places[0]),
@@ -3453,6 +3467,7 @@ function createVolumeDialog({ t, places, groups, templates, group, name, onCreat
   const form = dlg.querySelector('form');
   const el = form.elements;
   const touched = new Set();
+  const hiddenId = privateId();
   for (const k of ['group', 'name', 'template', 'g_id']) el[k].addEventListener('input', () => touched.add(k));
   const place = () => places[Number(el.place ? el.place.value : 0)];
   const sync = (changed) => {
@@ -3462,7 +3477,7 @@ function createVolumeDialog({ t, places, groups, templates, group, name, onCreat
     }
     const fresh = el.group.value === NEW;
     for (const k of ['g_display', 'g_id', 'g_vis']) el[k].closest('label').style.display = fresh ? '' : 'none';
-    if (fresh && !touched.has('g_id')) el.g_id.value = slugify(el.g_display.value);
+    if (fresh && !touched.has('g_id')) el.g_id.value = el.g_vis.value === 'private' ? hiddenId : slugify(el.g_display.value);
     if (!touched.has('name')) {
       const g = groups.find((x) => String(x.id) === el.group.value);
       el.name.value = fresh ? defaultVolumeName({ name: el.g_display.value }) : g ? defaultVolumeName(g) : '';
