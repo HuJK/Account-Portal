@@ -22,7 +22,7 @@ pub struct NewGroup {
     pub name: String,
     /// What people call it: free text, may be empty.
     pub display_name: String,
-    /// Default `other_mode` of its volumes. `None`: that of the group above, or public_read.
+    /// Default `other_mode` of its volumes. `None`: that of the group above, or private.
     pub visibility: Option<Visibility>,
     /// `None` → lowest free gid in range. Admins only.
     pub gid: Option<u32>,

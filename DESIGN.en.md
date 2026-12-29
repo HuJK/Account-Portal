@@ -1767,7 +1767,8 @@ Example of use:
 - **Defaults**: group members read and write; others get what the group's visibility says. A
   volume that belongs to a personal user group has no visibility, and others' access follows the
   level above.
-- **Group visibility** (v0.12): `public`, `public_read` (default) or `private`. It is both the
+- **Group visibility** (v0.12): `public`, `public_read` or `private` (the default for a new project
+  since v0.42, before that `public_read`; team-everyone and imported groups stay `public_read`). It is both the
   **default and the ceiling** for `other_mode` on the group's volumes: `rw` (never above
   group_mode), `ro` and `none` respectively. Making it stricter brings every unarchived volume of
   the group down with it; if that would leave a volume another group has below them unreachable,

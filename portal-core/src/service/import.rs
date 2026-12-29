@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use portal_types::import::{CommitRequest, CommitResult, ImportInput, ImportPlan, ImportTarget, ItemAction};
+use portal_types::storage::Visibility;
 use serde_json::{json, Map, Value};
 
 use crate::authz::{authorize, Action, Actor, TeamScope};
@@ -149,7 +150,8 @@ impl ImportService {
                     NewGroup {
                         name: g.name.clone(),
                         display_name: String::new(),
-                        visibility: None,
+                        // What a node already has stays visible, as it was before v0.42.
+                        visibility: Some(Visibility::PublicRead),
                         gid: Some(g.gid),
                         owner: None,
                         description: String::new(),

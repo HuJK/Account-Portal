@@ -324,7 +324,7 @@ const quotaField = (bytes, hint) => ({ name: 'quota', label: tr('容量上限（
 const GROUP_NAME_FIELDS = [
   { name: 'display_name', label: tr('名稱', 'Name'), required: true, wide: true },
   { name: 'name', label: 'id', required: true, wide: true },
-  { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: 'public_read', options: VIS_OPTIONS, wide: true },
+  { name: 'visibility', label: tr('可見度', 'Visibility'), type: 'select', value: 'private', options: VIS_OPTIONS, wide: true },
 ];
 
 function readForm(form, fields) {
@@ -3425,7 +3425,7 @@ function createVolumeDialog({ t, places, groups, templates, group, name, onCreat
     { name: 'group', label: tr('專案群組', 'Project group'), type: 'select', wide: true, value: defaultGroup(places[0]), options: groupOptions },
     { name: 'g_display', label: tr('新專案群組的名稱', 'Name of the new project group'), wide: true },
     { name: 'g_id', label: tr('新專案群組的 id', 'Id of the new project group'), wide: true },
-    { name: 'g_vis', label: tr('可見度', 'Visibility'), type: 'select', value: 'public_read', options: VIS_OPTIONS, wide: true },
+    { name: 'g_vis', label: tr('可見度', 'Visibility'), type: 'select', value: 'private', options: VIS_OPTIONS, wide: true },
     { name: 'name', label: tr('存放區名稱', 'Volume name'), required: true, wide: true },
     { name: 'template', label: tr('模板', 'Template'), type: 'select', wide: true, value: defaultTemplate(places[0]),
       options: [['', tr('不用模板', 'No template')], ...templates.map((x) => [x.key, x.name])] },

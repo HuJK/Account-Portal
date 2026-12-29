@@ -46,9 +46,9 @@ pub enum Visibility {
     /// Everybody may read and write.
     Public,
     /// Everybody may read.
-    #[default]
     PublicRead,
     /// Only the group.
+    #[default]
     Private,
 }
 

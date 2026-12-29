@@ -1,5 +1,6 @@
 //! Orgs and teams, including the id ranges of a team (DESIGN §2.3, §2.5, §3).
 
+use portal_types::storage::Visibility;
 use serde_json::json;
 
 use crate::authz::{authorize, Action, Actor, TeamScope};
@@ -164,7 +165,9 @@ impl TeamService {
         })?;
         let id = cx.store.team_insert(org, &new.name)?;
         cx.store.team_set_ranges(id, &ranges)?;
-        let everyone = cx.store.group_insert(id, EVERYONE, "", Default::default(), gid, None)?;
+        let everyone = cx
+            .store
+            .group_insert(id, EVERYONE, "", Visibility::PublicRead, gid, None)?;
         cx.store.team_set_everyone(id, everyone)?;
         cx.audit(
             actor,

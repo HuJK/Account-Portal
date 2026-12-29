@@ -144,6 +144,25 @@ impl T {
                 obj.insert("student_id".into(), json!(sid.to_string()));
             }
         }
+        // A new project is private unless told (v0.42). Tests written before that, and not
+        // about it, get the old public_read; `post_as_is` sends the body untouched.
+        let project = path.starts_with("/api/v1/teams/") && (path.ends_with("/groups") || path.ends_with("/drafts"));
+        if let Some(obj) = body.as_object_mut() {
+            // a subgroup takes the visibility of the group above
+            let made = if project && !obj.contains_key("parent") {
+                Some(obj)
+            } else if project {
+                None
+            } else {
+                obj.get_mut("new_group").and_then(Value::as_object_mut)
+            };
+            if let Some(g) = made {
+                g.entry("visibility").or_insert(json!("public_read"));
+            }
+        }
+        self.call("POST", path, token, body).await
+    }
+    async fn post_as_is(&self, path: &str, token: &str, body: Value) -> Reply {
         self.call("POST", path, token, body).await
     }
 
@@ -8967,4 +8986,56 @@ async fn disabling_an_account() {
         .await
         .is(409);
     t.delete(&boss, &t.root).await.is(204);
+}
+
+/// A new project is private unless its maker picks otherwise (v0.42, DESIGN §10.2): made by an
+/// admin, asked for as a draft, or made along with a volume. A subgroup takes the visibility of
+/// the group above; team-everyone stays public_read.
+#[tokio::test]
+async fn new_projects_are_private() {
+    let t = T::new().await;
+    let (_, team) = t.team().await;
+    let (_, alice) = t.member(team, "alice").await;
+    let tree = t.tree(team).await;
+    let groups = format!("/api/v1/teams/{team}/groups");
+
+    let made = t.post_as_is(&groups, &t.root, json!({ "name": "quiet" })).await.is(201);
+    assert_eq!(made.body["visibility"], "private");
+    let asked = t
+        .post_as_is(
+            &format!("/api/v1/teams/{team}/drafts"),
+            &alice,
+            json!({ "name": "asked" }),
+        )
+        .await
+        .is(201);
+    assert_eq!(asked.body["visibility"], "private");
+    t.post_as_is(
+        &tree.code,
+        &alice,
+        json!({ "name": "Mine", "new_group": { "name": "mine" } }),
+    )
+    .await
+    .is(201);
+    let open = t
+        .post_as_is(&groups, &t.root, json!({ "name": "open", "visibility": "public_read" }))
+        .await
+        .is(201)
+        .id();
+    let sub = t
+        .post_as_is(&groups, &t.root, json!({ "name": "open-sub", "parent": open }))
+        .await
+        .is(201);
+    assert_eq!(sub.body["visibility"], "public_read");
+
+    let all = t.get(&groups, &t.root).await.ok().body;
+    let vis = |name: &str| {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"] == name)
+            .map(|g| g["visibility"].clone())
+    };
+    assert_eq!(vis("mine"), Some(json!("private")));
+    assert_eq!(vis("team-everyone"), Some(json!("public_read")));
 }
